@@ -43,6 +43,11 @@ import {
   isCurrentHydration,
   runWithHydrationSuppressed,
 } from "./blockEditorHydration"
+import {
+  encodeEmptyParagraphMarkers,
+  prepareBlocksForMarkdownExport,
+  restoreEmptyParagraphs,
+} from "./emptyParagraphRoundtrip"
 
 export function BlockEditor({
   initialMarkdown,
@@ -233,7 +238,9 @@ export function BlockEditor({
     ;(async () => {
       const pre = preprocessWikilinks(initialMarkdown)
       const parsed = (await editor.tryParseMarkdownToBlocks(pre)) as PartialBlock[]
-      const hydrated = hydrateWikilinkBlocks(parsed)
+      const hydrated = restoreEmptyParagraphs(
+        hydrateWikilinkBlocks(parsed),
+      ) as PartialBlock[]
       // A newer docKey may have taken over while the parse awaited (file
       // switch, external reload bumping docRev). Mutating the editor now
       // would load this stale parse's blocks into the new document. The
@@ -493,12 +500,14 @@ export function BlockEditor({
           // Keep the auto-rename commitment signal fresh on structural edits
           // too (e.g. the Enter that adds the block after the heading).
           publishHeadingCommit()
-          const md = await editor.blocksToMarkdownLossy()
+          const md = await editor.blocksToMarkdownLossy(
+            prepareBlocksForMarkdownExport(editor.document) as never,
+          )
           if (!canEmitHydrationChange(hydrationGate.current, generation)) return
           // The export path emits our wikilinks as bracketed text already
           // (via the inline spec's toExternalHTML); the postprocess only
           // matters if BlockNote's HTML→markdown step escapes a bracket.
-          const out = postprocessWikilinks(md)
+          const out = encodeEmptyParagraphMarkers(postprocessWikilinks(md))
           if (out !== lastEmitted.current) {
             lastEmitted.current = out
             onChangeMarkdown(out)

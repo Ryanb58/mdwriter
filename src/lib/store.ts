@@ -20,7 +20,13 @@ import type {
   AiPermissionRequest,
   AgentBusyDetail,
 } from "./ipc"
-import { analyzeDocument, type DocumentRisk } from "./documentAnalysis"
+import {
+  analyzeDocument,
+  fingerprintDocument,
+  preserveRisks,
+  type DocumentRisk,
+} from "./documentAnalysis"
+import { parseDoc } from "./doc"
 
 export type EditorMode = "block" | "raw"
 
@@ -264,6 +270,13 @@ export type AppStore = {
     diskDigest?: string | null,
   ): void
   editOpenDoc(nextText: string): void
+  /**
+   * Bring `openDoc.markdownRisks` up to date with `openDoc.text` now.
+   * Local edits defer the risk scan (`RISK_ANALYSIS_DELAY_MS`); every gate
+   * that decides on risks calls this first, so it never reads a stale list.
+   * A no-op when nothing is pending.
+   */
+  flushMarkdownRisks(): void
   requestEditorMode(mode: EditorMode): "changed" | "blocked"
   overrideBlockModeForCurrentDoc(): void
   remapBlockModeOverride(from: string, to: string): void
@@ -811,9 +824,39 @@ export function legacyPersistedSlice(legacy: Record<string, unknown>): Partial<P
   return out
 }
 
+/**
+ * Local edits run the cheap parts of document analysis synchronously
+ * (fingerprint — the block-mode override is keyed by it — and the frontmatter
+ * parse error) and defer the Markdown risk scan, which is linear in the whole
+ * document, until typing pauses. Opening/reloading a document analyzes
+ * synchronously, and every consumer that *decides* on risks
+ * (`requestEditorMode("block")`, `overrideBlockModeForCurrentDoc`) flushes
+ * first. Only the passive compatibility banner can trail by up to this delay.
+ */
+export const RISK_ANALYSIS_DELAY_MS = 250
+let riskAnalysisPending = false
+let riskAnalysisTimer: ReturnType<typeof setTimeout> | null = null
+
+function cancelRiskAnalysis(): void {
+  riskAnalysisPending = false
+  if (riskAnalysisTimer !== null) {
+    clearTimeout(riskAnalysisTimer)
+    riskAnalysisTimer = null
+  }
+}
+
+function scheduleRiskAnalysis(): void {
+  riskAnalysisPending = true
+  if (riskAnalysisTimer !== null) clearTimeout(riskAnalysisTimer)
+  riskAnalysisTimer = setTimeout(() => {
+    riskAnalysisTimer = null
+    useStore.getState().flushMarkdownRisks()
+  }, RISK_ANALYSIS_DELAY_MS)
+}
+
 export const useStore = create<AppStore>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       rootPath: null,
       tree: null,
       startupRestoring: true,
@@ -945,6 +988,8 @@ export const useStore = create<AppStore>()(
         }),
       setOpenDoc: (doc) =>
         set((s) => {
+          // The caller hands over a fully analyzed document (or none).
+          cancelRiskAnalysis()
           // Any prior editor selection refers to the buffer being replaced
           // (file switch or watcher reload), so it can't stay attached to the
           // AI composer — drop it.
@@ -964,6 +1009,7 @@ export const useStore = create<AppStore>()(
       patchOpenDoc: (patch) =>
         set((s) => (s.openDoc ? { openDoc: { ...s.openDoc, ...patch } } : s)),
       openAnalyzedDocument: (path, text, _source, diskDigest = null) => {
+        cancelRiskAnalysis()
         const analysis = analyzeDocument(path, text)
         set((s) => {
           const existingOverride = s.blockModeOverrides[path]
@@ -985,6 +1031,11 @@ export const useStore = create<AppStore>()(
             dirty: false,
             savedAt: null,
             ...analysis,
+            // A reload with the same risks keeps the array identity.
+            markdownRisks:
+              s.openDoc?.path === path
+                ? preserveRisks(s.openDoc.markdownRisks, analysis.markdownRisks)
+                : analysis.markdownRisks,
             saveStatus: "clean",
             saveError: null,
             diskDigest,
@@ -1020,7 +1071,13 @@ export const useStore = create<AppStore>()(
         set((s) => {
           const doc = s.openDoc
           if (!doc || doc.text === nextText) return s
-          const analysis = analyzeDocument(doc.path, nextText)
+          // Cheap, synchronous part of the analysis. `markdownRisks` keeps
+          // its previous value (and identity) until the deferred scan runs.
+          const analysis = {
+            parseError: parseDoc(nextText).parseError,
+            contentFingerprint: fingerprintDocument(nextText),
+          }
+          scheduleRiskAnalysis()
           const hadActiveOverride = s.blockModeOverrides[doc.path] === doc.contentFingerprint
           let blockModeOverrides = s.blockModeOverrides
           if (hadActiveOverride) {
@@ -1050,7 +1107,21 @@ export const useStore = create<AppStore>()(
             blockModeOverrides,
           }
         }),
+      flushMarkdownRisks: () => {
+        if (!riskAnalysisPending) return
+        cancelRiskAnalysis()
+        set((s) => {
+          const doc = s.openDoc
+          if (!doc) return s
+          const analysis = analyzeDocument(doc.path, doc.text)
+          const markdownRisks = preserveRisks(doc.markdownRisks, analysis.markdownRisks)
+          if (markdownRisks === doc.markdownRisks && analysis.parseError === doc.parseError) return s
+          return { openDoc: { ...doc, parseError: analysis.parseError, markdownRisks } }
+        })
+      },
       requestEditorMode: (mode) => {
+        // The raw→block gate must judge the text as it is right now.
+        if (mode === "block") get().flushMarkdownRisks()
         let result: "changed" | "blocked" = "changed"
         set((s) => {
           if (mode === "raw") {
@@ -1069,7 +1140,8 @@ export const useStore = create<AppStore>()(
         })
         return result
       },
-      overrideBlockModeForCurrentDoc: () =>
+      overrideBlockModeForCurrentDoc: () => {
+        get().flushMarkdownRisks()
         set((s) => {
           const doc = s.openDoc
           if (!doc || doc.markdownRisks.length === 0) return s
@@ -1080,7 +1152,8 @@ export const useStore = create<AppStore>()(
               [doc.path]: doc.contentFingerprint,
             },
           }
-        }),
+        })
+      },
       remapBlockModeOverride: (from, to) =>
         set((s) => {
           let changed = false
@@ -1094,7 +1167,13 @@ export const useStore = create<AppStore>()(
         }),
       setLoadError: (loadError) => set({ loadError }),
       setSaveConflict: (saveConflict) => set({ saveConflict }),
-      bumpDocRev: () => set((s) => ({ docRev: s.docRev + 1 })),
+      bumpDocRev: () => {
+        // `docRev` marks an external replacement of the buffer ("Apply to
+        // note", reloads): analyze it now, like any other reload, instead of
+        // waiting for the typing debounce.
+        get().flushMarkdownRisks()
+        set((s) => ({ docRev: s.docRev + 1 }))
+      },
       setRightPaneTab: (tab) => set({ rightPaneTab: tab }),
       setFocusMode: (v) => set({ focusMode: v }),
       setSettingsOpen: (open) => set({ settingsOpen: open }),

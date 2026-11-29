@@ -1,8 +1,8 @@
 import { BlockNoteSchema, createCodeBlockSpec } from "@blocknote/core"
-import { codeBlockOptions } from "@blocknote/code-block"
 import { createReactInlineContentSpec } from "@blocknote/react"
 import type { VaultNote } from "../../lib/vaultNotes"
 import { resolveLinkTarget } from "../../lib/wikilinkResolve"
+import { getShikiHighlighter, SUPPORTED_CODE_LANGUAGES } from "../../lib/shikiHighlighter"
 import { wikilinkTooltip } from "./linkAffordance"
 
 /**
@@ -67,13 +67,21 @@ export const wikilinkInlineSpec = createReactInlineContentSpec(
 
 /**
  * BlockNote schema that adds the wikilink inline content type and overrides
- * the default codeBlock with a Shiki-backed variant from `@blocknote/code-block`
- * so fenced markdown blocks (```python …```) render with syntax highlighting.
+ * the default codeBlock with a Shiki-backed variant so fenced markdown blocks
+ * (```python …```) render with syntax highlighting. The highlighter
+ * (`lib/shikiHighlighter`) loads each grammar on first use, so only the
+ * languages actually present in open notes are ever downloaded/parsed.
  *
  * Uses the `.extend()` builder pattern recommended in the BlockNote docs
  * (https://www.blocknotejs.org/docs/features/blocks/code-blocks) — additive,
  * so defaults for unmentioned block / inline-content specs stay in place.
  */
+export const codeBlockOptions = {
+  defaultLanguage: "javascript",
+  supportedLanguages: SUPPORTED_CODE_LANGUAGES,
+  createHighlighter: getShikiHighlighter,
+}
+
 export const editorSchema = BlockNoteSchema.create().extend({
   blockSpecs: {
     codeBlock: createCodeBlockSpec(codeBlockOptions),

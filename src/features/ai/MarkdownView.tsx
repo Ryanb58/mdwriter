@@ -1,12 +1,11 @@
 import { useState, useMemo, useCallback, isValidElement, type ReactNode } from "react"
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown"
 import remarkGfm from "remark-gfm"
-import rehypeHighlight from "rehype-highlight"
 import { Check, Copy, ArrowsClockwise, Plus, Eye, FilePlus } from "@phosphor-icons/react"
 import { useStore } from "../../lib/store"
 import { applyToOpenDoc, type ApplyOp } from "./applyToNote"
 import { DiffModal } from "./DiffModal"
-import "highlight.js/styles/github-dark.css"
+import { ShikiCode } from "./ShikiCode"
 import { revealPath } from "../tree/treeLoader"
 
 /**
@@ -59,7 +58,6 @@ export function MarkdownView({ text }: { text: string }) {
     <div className="md-assistant text-text">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
-        rehypePlugins={[[rehypeHighlight, { detect: true, ignoreMissing: true }]]}
         components={components}
         urlTransform={(url) => url.startsWith("mdwriter:") ? url : defaultUrlTransform(url)}
       >
@@ -274,7 +272,7 @@ function CodeBlock({ children }: { children: ReactNode }) {
   return (
     <div className="relative my-2 group">
       <pre className="bg-elevated border border-border rounded-md overflow-x-auto text-[12px] leading-relaxed p-3 pr-9 font-mono">
-        {children}
+        <ShikiCode code={text} language={language} fallback={children} />
       </pre>
       {language && (
         <span className="absolute top-1.5 left-2 text-[10px] uppercase tracking-[0.14em] text-text-subtle pointer-events-none select-none">
@@ -402,6 +400,6 @@ function extractCodeText(node: ReactNode): { text: string; language: string | nu
     }
   }
   walk(node)
-  // Strip the trailing newline rehype-highlight tends to add.
+  // Strip the trailing newline react-markdown keeps at the end of a fence.
   return { text: text.replace(/\n$/, ""), language }
 }

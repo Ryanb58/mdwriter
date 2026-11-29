@@ -21,7 +21,10 @@ import {
   saveImage,
   readClipboardImageAsPng,
   MAX_IMAGE_BYTES,
+  MAX_NUMBERED_ATTEMPTS,
+  MAX_RANDOM_ATTEMPTS,
 } from "../imagePaste"
+import { bytesToBase64 } from "../ipc"
 
 describe("mimeToExt", () => {
   it("maps supported image MIME types", () => {
@@ -255,7 +258,46 @@ describe("saveImage", () => {
     expect(invoke).not.toHaveBeenCalled()
   })
 
-  it("gives up after 4 collisions", async () => {
+  // 4.S8: templates without {rand} ({note}, {date}) collide on every paste
+  // into the same note/day. The old cap of 4 attempts failed the 5th paste.
+  it("keeps numbering past the 5th collision for {note} templates", async () => {
+    const taken = new Set(["/Vault/assets/note.png"])
+    for (let i = 1; i <= 9; i++) taken.add(`/Vault/assets/note-${i}.png`)
+    vi.mocked(invoke).mockImplementation(async (_cmd, args) => {
+      const path = (args as { path: string }).path
+      if (taken.has(path)) throw { kind: "Io", message: `already exists: ${path}` }
+    })
+    const result = await saveImage({
+      bytes: new Uint8Array([0]),
+      mime: "image/png",
+      vaultRoot: "/Vault",
+      docPath: "/Vault/note.md",
+      location: "vault-assets",
+      template: "{note}",
+    })
+    expect(result.relativePath).toBe("assets/note-10.png")
+    expect(invoke).toHaveBeenCalledTimes(11)
+  })
+
+  it("falls back to a random suffix once numbered suffixes are exhausted", async () => {
+    vi.mocked(invoke).mockImplementation(async (_cmd, args) => {
+      const path = (args as { path: string }).path
+      if (!path.includes("-rnd")) throw { kind: "Io", message: `already exists: ${path}` }
+    })
+    const result = await saveImage({
+      bytes: new Uint8Array([0]),
+      mime: "image/png",
+      vaultRoot: "/Vault",
+      docPath: "/Vault/note.md",
+      location: "vault-assets",
+      template: "{note}",
+      rand: () => "rnd",
+    })
+    expect(result.relativePath).toBe("assets/note-rnd.png")
+    expect(invoke).toHaveBeenCalledTimes(MAX_NUMBERED_ATTEMPTS + 1)
+  })
+
+  it("gives up after numbered and random suffixes all collide", async () => {
     vi.mocked(invoke).mockRejectedValue({ kind: "Io", message: "already exists: x" })
     await expect(
       saveImage({
@@ -269,7 +311,7 @@ describe("saveImage", () => {
         rand: () => "a3f1",
       }),
     ).rejects.toThrow(/unique filename/i)
-    expect(invoke).toHaveBeenCalledTimes(4)
+    expect(invoke).toHaveBeenCalledTimes(MAX_NUMBERED_ATTEMPTS + MAX_RANDOM_ATTEMPTS)
   })
 
   it("rethrows non-collision write errors immediately", async () => {
@@ -337,32 +379,77 @@ describe("readClipboardImageAsPng", () => {
           ? rgba()
           : Promise.resolve(rgba ?? new Uint8Array(0)),
       size: () => (typeof size === "function" ? size() : Promise.resolve(size)),
+      close: vi.fn(() => Promise.resolve()),
     }
   }
+
+  // jsdom has no ImageData; a minimal stand-in that records what it adopted.
+  class FakeImageData {
+    static last: FakeImageData | null = null
+    constructor(
+      public data: Uint8ClampedArray,
+      public width: number,
+      public height: number,
+    ) {
+      FakeImageData.last = this
+    }
+  }
+
+  function stubCanvas(opts: { toBlob?: (cb: (b: Blob | null) => void) => void } = {}) {
+    const fakeCtx = { putImageData: vi.fn(), createImageData: vi.fn() }
+    const sizes: Array<[number, number]> = []
+    const canvas = {
+      _w: 0,
+      _h: 0,
+      get width() { return this._w },
+      set width(v: number) { this._w = v; sizes.push([this._w, this._h]) },
+      get height() { return this._h },
+      set height(v: number) { this._h = v; sizes.push([this._w, this._h]) },
+      getContext: () => fakeCtx,
+      toBlob:
+        opts.toBlob ??
+        ((cb: (b: Blob | null) => void) => cb(new Blob([new Uint8Array([137, 80, 78, 71])]))),
+    }
+    const spy = vi
+      .spyOn(document, "createElement")
+      .mockReturnValue(canvas as unknown as HTMLCanvasElement)
+    return { canvas, fakeCtx, sizes, restore: () => spy.mockRestore() }
+  }
+
+  beforeEach(() => {
+    vi.stubGlobal("ImageData", FakeImageData)
+    FakeImageData.last = null
+    return () => vi.unstubAllGlobals()
+  })
 
   it("returns null when no image is on the clipboard", async () => {
     readImage.mockRejectedValue(new Error("no image"))
     expect(await readClipboardImageAsPng()).toBeNull()
   })
 
-  it("returns null for a zero-dimension image", async () => {
-    readImage.mockResolvedValue(fakeImage({ size: { width: 0, height: 0 } }))
+  it("returns null for a zero-dimension image and still closes the native handle", async () => {
+    const img = fakeImage({ size: { width: 0, height: 0 } })
+    readImage.mockResolvedValue(img)
     expect(await readClipboardImageAsPng()).toBeNull()
+    expect(img.close).toHaveBeenCalledTimes(1)
   })
 
-  it("throws when the RGBA buffer length doesn't match the dimensions", async () => {
-    readImage.mockResolvedValue(
-      fakeImage({ size: { width: 2, height: 2 }, rgba: new Uint8Array(8) }), // expected 16
-    )
+  it("throws when the RGBA buffer length doesn't match the dimensions (and closes)", async () => {
+    const img = fakeImage({ size: { width: 2, height: 2 }, rgba: new Uint8Array(8) }) // expected 16
+    readImage.mockResolvedValue(img)
     await expect(readClipboardImageAsPng()).rejects.toThrow(/malformed/i)
+    expect(img.close).toHaveBeenCalledTimes(1)
   })
 
-  it("throws when reading the image data fails", async () => {
-    readImage.mockResolvedValue({
+  it("throws when reading the image data fails (and closes)", async () => {
+    const img = {
       rgba: () => Promise.reject(new Error("boom")),
       size: () => Promise.resolve({ width: 1, height: 1 }),
-    })
+      close: vi.fn(() => Promise.resolve()),
+    }
+    readImage.mockResolvedValue(img)
     await expect(readClipboardImageAsPng()).rejects.toThrow(/Failed to read clipboard image/i)
+    expect(img.close).toHaveBeenCalledTimes(1)
   })
 
   it("throws when the image exceeds the pixel cap", async () => {
@@ -372,31 +459,55 @@ describe("readClipboardImageAsPng", () => {
     await expect(readClipboardImageAsPng()).rejects.toThrow(/too large/i)
   })
 
-  it("encodes a valid RGBA buffer to PNG bytes", async () => {
-    // Stub the canvas pipeline (jsdom has no real 2D/encode backend).
-    const fakeCtx = {
-      createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) }),
-      putImageData: vi.fn(),
-    }
-    const canvas = {
-      width: 0,
-      height: 0,
-      getContext: () => fakeCtx,
-      toBlob: (cb: (b: Blob | null) => void) =>
-        cb(new Blob([new Uint8Array([137, 80, 78, 71])])),
-    }
-    const spy = vi
-      .spyOn(document, "createElement")
-      .mockReturnValue(canvas as unknown as HTMLCanvasElement)
+  it("a failing close() does not mask the result", async () => {
+    const img = fakeImage({ size: { width: 0, height: 0 } })
+    img.close.mockImplementation(() => Promise.reject(new Error("already closed")))
+    readImage.mockResolvedValue(img)
+    expect(await readClipboardImageAsPng()).toBeNull()
+  })
+
+  it("encodes a valid RGBA buffer to PNG bytes without copying the pixels", async () => {
+    const { fakeCtx, sizes, canvas, restore } = stubCanvas()
     try {
-      readImage.mockResolvedValue(
-        fakeImage({ size: { width: 1, height: 1 }, rgba: new Uint8Array(4) }),
-      )
+      const rgba = new Uint8Array([1, 2, 3, 4])
+      const img = fakeImage({ size: { width: 1, height: 1 }, rgba })
+      readImage.mockResolvedValue(img)
       const out = await readClipboardImageAsPng()
       expect(out).toBeInstanceOf(Uint8Array)
       expect(out!.length).toBeGreaterThan(0)
+      // ImageData adopts a view over the IPC buffer: no second RGBA copy.
+      expect(FakeImageData.last).not.toBeNull()
+      expect(FakeImageData.last!.data.buffer).toBe(rgba.buffer)
+      expect(fakeCtx.createImageData).not.toHaveBeenCalled()
+      expect(fakeCtx.putImageData).toHaveBeenCalledWith(FakeImageData.last, 0, 0)
+      // Canvas backing store is released after encoding.
+      expect(sizes[1]).toEqual([1, 1])
+      expect(canvas.width).toBe(0)
+      expect(canvas.height).toBe(0)
+      expect(img.close).toHaveBeenCalledTimes(1)
     } finally {
-      spy.mockRestore()
+      restore()
     }
+  })
+
+  it("zeroes the canvas and closes the handle when PNG encoding fails", async () => {
+    const { canvas, restore } = stubCanvas({ toBlob: (cb) => cb(null) })
+    try {
+      const img = fakeImage({ size: { width: 1, height: 1 }, rgba: new Uint8Array(4) })
+      readImage.mockResolvedValue(img)
+      await expect(readClipboardImageAsPng()).rejects.toThrow(/re-encode/i)
+      expect(canvas.width).toBe(0)
+      expect(canvas.height).toBe(0)
+      expect(img.close).toHaveBeenCalledTimes(1)
+    } finally {
+      restore()
+    }
+  })
+})
+
+describe("bytesToBase64", () => {
+  it("encodes bytes without the data-URL prefix", async () => {
+    expect(await bytesToBase64(new Uint8Array([104, 105]))).toBe("aGk=")
+    expect(await bytesToBase64(new Uint8Array([]))).toBe("")
   })
 })

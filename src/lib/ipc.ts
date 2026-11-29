@@ -273,6 +273,23 @@ type SkillMetaRaw = {
   vault_rel_path: string | null
 }
 
+/**
+ * Base64-encode bytes for the JSON IPC. FileReader.readAsDataURL is the
+ * fastest browser path to base64 for a Blob; strip the `data:…;base64,`
+ * prefix the reader adds.
+ */
+export function bytesToBase64(bytes: Uint8Array): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const result = reader.result as string
+      resolve(result.slice(result.indexOf(",") + 1))
+    }
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(new Blob([bytes as BlobPart]))
+  })
+}
+
 export const ipc = {
   listTree: (root: string, options?: TreeOptions) =>
     invoke<TreeNode>("list_tree", { root, options: options ?? null }),
@@ -295,30 +312,13 @@ export const ipc = {
   renamePath: (from: string, to: string) => invoke<void>("rename_path", { from, to }),
   trashPath: (path: string) => invoke<void>("trash_path", { path }),
   // Tauri's IPC JSON-encodes args, so a multi-megabyte Uint8Array sent
-  // as a number array stalls on big pastes. FileReader.readAsDataURL
-  // is the fastest browser path to base64 for a Blob.
+  // as a number array stalls on big pastes — send base64 instead.
   writeImage: async (path: string, bytes: Uint8Array): Promise<void> => {
-    const bytesB64 = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader()
-      reader.onload = () => {
-        const result = reader.result as string
-        resolve(result.slice(result.indexOf(",") + 1))
-      }
-      reader.onerror = () => reject(reader.error)
-      reader.readAsDataURL(new Blob([bytes as BlobPart]))
-    })
+    const bytesB64 = await bytesToBase64(bytes)
     return invoke<void>("write_image", { path, bytesB64 })
   },
   importFile: async (path: string, bytes: Uint8Array): Promise<void> => {
-    const bytesB64 = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader()
-      reader.onload = () => {
-        const result = reader.result as string
-        resolve(result.slice(result.indexOf(",") + 1))
-      }
-      reader.onerror = () => reject(reader.error)
-      reader.readAsDataURL(new Blob([bytes as BlobPart]))
-    })
+    const bytesB64 = await bytesToBase64(bytes)
     return invoke<void>("import_file", { path, bytesB64 })
   },
   searchVault: (root: string, query: string, options?: SearchOptions): Promise<SearchResult> =>

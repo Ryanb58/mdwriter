@@ -27,6 +27,7 @@ import {
   type DocumentRisk,
 } from "./documentAnalysis"
 import { parseDoc } from "./doc"
+import { pathIsWithin, remapPath } from "./paths"
 
 export type EditorMode = "block" | "raw"
 
@@ -503,17 +504,8 @@ function pickMostRecent(chats: Record<string, Chat>): string | null {
   return ids[0]
 }
 
-function remapPath(path: string, fromRoot: string, toRoot: string): string | null {
-  if (path === fromRoot) return toRoot
-  for (const sep of ["/", "\\"]) {
-    const prefix = fromRoot + sep
-    if (path.startsWith(prefix)) return toRoot + sep + path.slice(prefix.length)
-  }
-  return null
-}
-
 function isUnderAny(path: string, roots: readonly string[]): boolean {
-  return roots.some((root) => remapPath(path, root, root) !== null)
+  return roots.some((root) => pathIsWithin(path, root))
 }
 
 /**

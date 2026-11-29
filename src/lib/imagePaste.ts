@@ -31,7 +31,13 @@ const DEFAULT_TEMPLATE = "{date}-{time}-{rand}"
 // eslint-disable-next-line no-control-regex
 const ILLEGAL_CHARS = /[<>:"/\\|?*\x00-\x1f]/g
 
-const MAX_ATTEMPTS = 4
+// Collision handling for `saveImage`. Templates without `{rand}` (e.g.
+// `{note}` or `{date}`) collide on every paste into the same note/day, so the
+// numbered `-1`, `-2`, … suffixes must cover a realistic number of pastes.
+// Past that, fall back to random suffixes so a paste never hard-fails just
+// because the folder is crowded.
+export const MAX_NUMBERED_ATTEMPTS = 100
+export const MAX_RANDOM_ATTEMPTS = 8
 
 // Guard the base64 round-trip (FileReader.readAsDataURL → invoke). Pasted
 // screenshots are well under this; anything larger is almost certainly a
@@ -211,8 +217,15 @@ export async function saveImage(input: SaveImageInput): Promise<SaveImageResult>
     rand: input.rand,
   })
 
-  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-    const suffix = attempt === 0 ? "" : `-${attempt}`
+  const randomSuffix = input.rand ?? (() => randHex() + randHex())
+  const total = MAX_NUMBERED_ATTEMPTS + MAX_RANDOM_ATTEMPTS
+  for (let attempt = 0; attempt < total; attempt++) {
+    const suffix =
+      attempt === 0
+        ? ""
+        : attempt < MAX_NUMBERED_ATTEMPTS
+          ? `-${attempt}`
+          : `-${randomSuffix()}`
     const absolutePath = joinPath(dir, withSuffix(baseFilename, suffix))
     try {
       await ipc.writeImage(absolutePath, input.bytes)
@@ -247,6 +260,19 @@ export async function readClipboardImageAsPng(): Promise<Uint8Array | null> {
     return null
   }
 
+  // `readImage()` returns a Tauri `Resource` backed by a native RGBA buffer
+  // in the Rust resource table. It is only freed by `close()` (or app exit),
+  // so release it on every path — success, early return, or throw.
+  try {
+    return await encodeClipboardImage(image)
+  } finally {
+    await image.close?.().catch(() => {})
+  }
+}
+
+async function encodeClipboardImage(
+  image: Awaited<ReturnType<typeof readImage>>,
+): Promise<Uint8Array | null> {
   let rgba: Awaited<ReturnType<typeof image.rgba>>
   let size: Awaited<ReturnType<typeof image.size>>
   try {
@@ -269,28 +295,38 @@ export async function readClipboardImageAsPng(): Promise<Uint8Array | null> {
   // the native read handed us a truncated/garbage buffer — bail loudly rather
   // than writing a corrupt PNG.
   const expectedLen = size.width * size.height * 4
-  const rgbaBytes = new Uint8ClampedArray(rgba)
-  if (rgbaBytes.length === 0) return null
-  if (rgbaBytes.length !== expectedLen) {
+  if (rgba.length === 0) return null
+  if (rgba.length !== expectedLen) {
     throw new Error(
-      `Clipboard image data is malformed (got ${rgbaBytes.length} bytes, expected ${expectedLen})`,
+      `Clipboard image data is malformed (got ${rgba.length} bytes, expected ${expectedLen})`,
     )
   }
 
-  const canvas = document.createElement("canvas")
-  canvas.width = size.width
-  canvas.height = size.height
-  const ctx = canvas.getContext("2d")
-  if (!ctx) throw new Error("Couldn't get a 2D canvas context to encode the image")
-  const imageData = ctx.createImageData(size.width, size.height)
-  imageData.data.set(rgbaBytes)
-  ctx.putImageData(imageData, 0, 0)
+  // Wrap the IPC buffer in a clamped *view* (no copy) and hand it straight to
+  // the ImageData constructor, which adopts the buffer rather than allocating
+  // a second W×H×4 block the way `createImageData` + `data.set` did.
+  const pixels = new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength)
+  const imageData = new ImageData(pixels, size.width, size.height)
 
-  const blob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob((b) => resolve(b), "image/png"),
-  )
-  if (!blob) throw new Error("Couldn't re-encode the clipboard image as PNG")
-  const out = new Uint8Array(await blob.arrayBuffer())
-  if (out.length === 0) throw new Error("PNG re-encode produced no data")
-  return out
+  const canvas = document.createElement("canvas")
+  try {
+    canvas.width = size.width
+    canvas.height = size.height
+    const ctx = canvas.getContext("2d")
+    if (!ctx) throw new Error("Couldn't get a 2D canvas context to encode the image")
+    ctx.putImageData(imageData, 0, 0)
+
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((b) => resolve(b), "image/png"),
+    )
+    if (!blob) throw new Error("Couldn't re-encode the clipboard image as PNG")
+    const out = new Uint8Array(await blob.arrayBuffer())
+    if (out.length === 0) throw new Error("PNG re-encode produced no data")
+    return out
+  } finally {
+    // A detached canvas keeps its W×H×4 backing store until GC. Shrinking it
+    // to 0×0 releases that memory immediately.
+    canvas.width = 0
+    canvas.height = 0
+  }
 }

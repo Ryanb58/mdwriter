@@ -1,4 +1,3 @@
-import { useEffect } from "react"
 import { Robot, SlidersHorizontal } from "@phosphor-icons/react"
 import { useStore } from "./lib/store"
 import { EmptyFolderState } from "./features/folder/EmptyFolderState"
@@ -7,6 +6,7 @@ import { TreePane } from "./features/tree/TreePane"
 import { useTreeShortcuts } from "./features/tree/useTreeShortcuts"
 import { DndModals } from "./features/tree/DndModals"
 import { EditorPane } from "./features/editor/EditorPane"
+import { useEditorPreload } from "./features/editor/useEditorPreload"
 import { SaveConflictDialog } from "./features/editor/SaveConflictDialog"
 import { AiPanel } from "./features/ai/AiPanel"
 import { PropertiesPane } from "./features/properties/PropertiesPane"
@@ -41,12 +41,9 @@ export default function App() {
   const rootPath = useStore((s) => s.rootPath)
   const startupRestoring = useStore((s) => s.startupRestoring)
 
-  // Warm the heavy editor-vendor chunk (BlockNote + markdown rendering)
-  // right after first paint so it's ready by the time a document opens.
-  // It's lazy-imported (EditorPane / ChatView) to stay off the critical path.
-  useEffect(() => {
-    void import("./features/editor/BlockEditor")
-  }, [])
+  // Warm the preferred editor's lazy chunk once a vault is open and the
+  // browser is idle (BlockEditor, or RawEditor for raw-mode users).
+  useEditorPreload()
 
   if (!rootPath) {
     // While startup restore is still deciding whether a recent vault can be

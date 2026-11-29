@@ -666,6 +666,10 @@ export const persistedStorageForTests = persistedStorage
  */
 export function syncSharedPersistedState(): void {
   const disk = persistedStorage.readShared()
+  const patch = normalizeSharedPersisted(disk, useStore.getState())
+  // Nothing to adopt: skip the setState entirely so subscribers don't re-run
+  // and persist doesn't rewrite on every focus / notification.
+  if (Object.keys(patch).length === 0) return
   useStore.setState((current) => normalizeSharedPersisted(disk, current))
 }
 
@@ -857,9 +861,19 @@ export const useStore = create<AppStore>()(
       setTree: (tree) => set({ tree }),
       setRecent: (list) => set({ recentFolders: list }),
       setSelected: (path) =>
-        set({
-          selectedPath: path,
-          selectedPaths: path ? new Set([path]) : new Set(),
+        set((s) => {
+          // Re-selecting the current single selection is a no-op: return the
+          // same state so zustand skips listeners.
+          if (
+            s.selectedPath === path &&
+            (path ? s.selectedPaths.size === 1 && s.selectedPaths.has(path) : s.selectedPaths.size === 0)
+          ) {
+            return s
+          }
+          return {
+            selectedPath: path,
+            selectedPaths: path ? new Set([path]) : new Set(),
+          }
         }),
       setSelectedPaths: (paths, anchor) =>
         set({
@@ -869,14 +883,17 @@ export const useStore = create<AppStore>()(
         }),
       toggleFolderExpanded: (path, expanded) =>
         set((s) => {
+          const has = s.expandedFolders.has(path)
+          const want = expanded ?? !has
+          if (want === has) return s
           const next = new Set(s.expandedFolders)
-          const want = expanded ?? !next.has(path)
           if (want) next.add(path)
           else next.delete(path)
           return { expandedFolders: next }
         }),
       setFolderLoading: (path, loading) =>
         set((s) => {
+          if (s.loadingFolders.has(path) === loading) return s
           const next = new Set(s.loadingFolders)
           if (loading) next.add(path)
           else next.delete(path)
@@ -885,7 +902,7 @@ export const useStore = create<AppStore>()(
       setFolderLoadError: (path, message) =>
         set((s) => {
           if (message === null) {
-            if (!(path in s.folderLoadErrors)) return {}
+            if (!(path in s.folderLoadErrors)) return s
             const { [path]: _removed, ...rest } = s.folderLoadErrors
             void _removed
             return { folderLoadErrors: rest }
@@ -897,9 +914,11 @@ export const useStore = create<AppStore>()(
       clearFolderLoadState: () =>
         set({ loadingFolders: new Set<string>(), folderLoadErrors: {} }),
       pinPath: (path) =>
-        set((s) => s.pinnedPaths.includes(path) ? {} : { pinnedPaths: [...s.pinnedPaths, path] }),
+        set((s) => s.pinnedPaths.includes(path) ? s : { pinnedPaths: [...s.pinnedPaths, path] }),
       unpinPath: (path) =>
-        set((s) => ({ pinnedPaths: s.pinnedPaths.filter((p) => p !== path) })),
+        set((s) => (s.pinnedPaths.includes(path)
+          ? { pinnedPaths: s.pinnedPaths.filter((p) => p !== path) }
+          : s)),
       togglePinnedPath: (path) =>
         set((s) => s.pinnedPaths.includes(path)
           ? { pinnedPaths: s.pinnedPaths.filter((p) => p !== path) }
@@ -917,12 +936,12 @@ export const useStore = create<AppStore>()(
               next.push(remapped)
             }
           }
-          return changed ? { pinnedPaths: next } : {}
+          return changed ? { pinnedPaths: next } : s
         }),
       removePinnedUnder: (paths) =>
         set((s) => {
           const next = s.pinnedPaths.filter((p) => !isUnderAny(p, paths))
-          return next.length === s.pinnedPaths.length ? {} : { pinnedPaths: next }
+          return next.length === s.pinnedPaths.length ? s : { pinnedPaths: next }
         }),
       setOpenDoc: (doc) =>
         set((s) => {
@@ -943,7 +962,7 @@ export const useStore = create<AppStore>()(
           return next
         }),
       patchOpenDoc: (patch) =>
-        set((s) => (s.openDoc ? { openDoc: { ...s.openDoc, ...patch } } : {})),
+        set((s) => (s.openDoc ? { openDoc: { ...s.openDoc, ...patch } } : s)),
       openAnalyzedDocument: (path, text, _source, diskDigest = null) => {
         const analysis = analyzeDocument(path, text)
         set((s) => {
@@ -1000,7 +1019,7 @@ export const useStore = create<AppStore>()(
       editOpenDoc: (nextText) =>
         set((s) => {
           const doc = s.openDoc
-          if (!doc || doc.text === nextText) return {}
+          if (!doc || doc.text === nextText) return s
           const analysis = analyzeDocument(doc.path, nextText)
           const hadActiveOverride = s.blockModeOverrides[doc.path] === doc.contentFingerprint
           let blockModeOverrides = s.blockModeOverrides
@@ -1053,7 +1072,7 @@ export const useStore = create<AppStore>()(
       overrideBlockModeForCurrentDoc: () =>
         set((s) => {
           const doc = s.openDoc
-          if (!doc || doc.markdownRisks.length === 0) return {}
+          if (!doc || doc.markdownRisks.length === 0) return s
           return {
             editorMode: "block",
             blockModeOverrides: {
@@ -1071,7 +1090,7 @@ export const useStore = create<AppStore>()(
             if (remapped !== path) changed = true
             next[remapped] = fingerprint
           }
-          return changed ? { blockModeOverrides: next } : {}
+          return changed ? { blockModeOverrides: next } : s
         }),
       setLoadError: (loadError) => set({ loadError }),
       setSaveConflict: (saveConflict) => set({ saveConflict }),
@@ -1086,7 +1105,7 @@ export const useStore = create<AppStore>()(
       setBlockTextIndex: (index) => set({ blockTextIndex: index }),
       setPendingCursorAtEnd: (path) => set({ pendingCursorAtEnd: path }),
       setHeadingCommittedPath: (path) =>
-        set((s) => (s.headingCommittedPath === path ? {} : { headingCommittedPath: path })),
+        set((s) => (s.headingCommittedPath === path ? s : { headingCommittedPath: path })),
 
       setAiAgent: (id) =>
         set((s) => {
@@ -1253,11 +1272,14 @@ export const useStore = create<AppStore>()(
       consumeAiSkillInsertRequest: () => set({ aiSkillInsertRequest: null }),
       setEditorSelection: (s) =>
         set((state) => {
-          if (!s || !s.text) return { editorSelection: null }
+          if (!s || !s.text) return state.editorSelection === null ? state : { editorSelection: null }
           // Re-attach on the next non-empty selection so the user can recover
           // from a previous dismissal by simply re-selecting.
           const prev = state.editorSelection
           const sameContent = prev && prev.text === s.text && prev.sourcePath === s.sourcePath
+          // Same selection pushed again (every cursor move does this): keep the
+          // identical object so subscribers and persist see a no-op.
+          if (sameContent) return state
           return {
             editorSelection: {
               text: s.text,
@@ -1267,7 +1289,7 @@ export const useStore = create<AppStore>()(
           }
         }),
       detachEditorSelection: () =>
-        set((s) => (s.editorSelection ? { editorSelection: { ...s.editorSelection, attached: false } } : {})),
+        set((s) => (s.editorSelection?.attached ? { editorSelection: { ...s.editorSelection, attached: false } } : s)),
     }),
     {
       // The scoped storage below derives its own keys per persisted field and

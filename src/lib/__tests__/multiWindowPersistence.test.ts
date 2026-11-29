@@ -798,7 +798,25 @@ describe("the live store against another window's writes", () => {
     expect(
       JSON.parse(localStorage.getItem(`${SHARED_PREFIX}settings`) as string),
     ).toMatchObject({ theme: "dark" })
-    // The window still catches up rather than sitting on its stale copy.
+    // Writes that change no persisted reference no longer touch storage at all
+    // (1B1 — that is the keystroke hot path), so they are no longer the channel
+    // that adopts another window's change. `useSharedPersistSync` is: the
+    // storage event / broadcast / focus all land here.
+    syncSharedPersistedState()
+    expect(useStore.getState().settings.theme).toBe("dark")
+  })
+
+  it("adopts another window's change on this window's next persisted change", async () => {
+    // The no-notification fallback: once this window changes anything
+    // persisted, the full reconciling pass runs and defers to disk for every
+    // key it did not touch, then schedules adoption.
+    otherWindowWrites("settings", { ...DEFAULT_SETTINGS, theme: "dark" })
+    useStore.setState({ rootPath: "/vault" })
+    useStore.getState().pinPath("/vault/a.md")
+
+    expect(
+      JSON.parse(localStorage.getItem(`${SHARED_PREFIX}settings`) as string),
+    ).toMatchObject({ theme: "dark" })
     await vi.waitFor(() => expect(useStore.getState().settings.theme).toBe("dark"))
   })
 

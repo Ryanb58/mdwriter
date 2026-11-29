@@ -180,12 +180,14 @@ export function createScopedPersistStorage<S extends object>(
       return null
     }
   }
-  const write = (key: string, value: string) => {
+  const write = (key: string, value: string): boolean => {
     try {
       storage.setItem(key, value)
+      return true
     } catch {
       // Storage is best-effort: a quota or private-mode failure must not
       // propagate out of a `setState`.
+      return false
     }
   }
   const drop = (key: string) => {
@@ -316,6 +318,8 @@ export function createScopedPersistStorage<S extends object>(
   }
 
   const getItem = (): StorageValue<S> | null => {
+    // Hydration rewrites `base`; the next write must reconcile in full.
+    settled = null
     claimWindowSlot()
     const legacy = readLegacy()
     const state: Partial<S> = {}
@@ -351,13 +355,52 @@ export function createScopedPersistStorage<S extends object>(
     return { state: state as S, version }
   }
 
+  /**
+   * Reference cache for the keystroke fast path. zustand calls `setItem` on
+   * *every* `setState`, and the store's state is immutable, so a persisted key
+   * whose value is the same reference as last time serializes to the same text.
+   *
+   * `settled` is non-null only after a write that left this window, disk and
+   * `base` agreeing on every key it saw (no merge or deferral pending). In that
+   * state a write carrying the identical references has nothing to contribute:
+   * the full pass would either find disk unchanged (no-op) or find another
+   * window's newer entry and defer to it — and that adoption is
+   * `sharedPersistSync`'s job, not the keystroke's. Any reference change, merge,
+   * hydration, re-read or removal drops back to the full reconciling pass.
+   */
+  let settled: { state: Partial<S>; version: number | undefined } | null = null
+  /** Last serialization per key, reused while the reference is unchanged. */
+  const textCache = new Map<string, { ref: unknown; text: string | null }>()
+
+  const serializeKey = (sk: string, ref: unknown): string | null => {
+    const cached = textCache.get(sk)
+    if (cached && cached.ref === ref) return cached.text
+    const text = serialize(ref)
+    textCache.set(sk, { ref, text })
+    return text
+  }
+
+  const unchangedSinceSettled = (value: StorageValue<S>): boolean => {
+    if (!settled || settled.version !== value.version) return false
+    const state = value.state
+    if (!state) return false
+    for (const key of keys) {
+      if (state[key] !== settled.state[key]) return false
+    }
+    return true
+  }
+
   const setItem = (_name: string, value: StorageValue<S>) => {
+    if (unchangedSinceSettled(value)) return
+    settled = null
+
     const changedShared: string[] = []
     let merged = false
+    let diverged = false
 
     for (const key of keys) {
       const sk = storageKey(key)
-      const mineText = serialize(value.state?.[key])
+      const mineText = serializeKey(sk, value.state?.[key])
       const diskText = read(sk)
       // No ancestor yet (the entry was absent when this window hydrated): the
       // value we are holding right now is the honest one, because the first
@@ -410,18 +453,29 @@ export function createScopedPersistStorage<S extends object>(
         // Not already correct on disk (the usual case is that it is, because
         // nothing changed at all).
         if (nextText === null) drop(sk)
-        else write(sk, nextText)
+        else if (!write(sk, nextText)) diverged = true
         if (scopes[key] === "shared") changedShared.push(String(key))
       }
       if (holdsInMemory) {
         if (nextText === null) base.delete(sk)
         else base.set(sk, nextText)
+      } else {
+        diverged = true
       }
     }
 
     if (value.version !== undefined) {
       const versionText = serialize(value.version)
-      if (versionText !== null && versionText !== read(VERSION_KEY)) write(VERSION_KEY, versionText)
+      if (versionText !== null && versionText !== read(VERSION_KEY)) {
+        if (!write(VERSION_KEY, versionText)) diverged = true
+      }
+    }
+
+    // Only a write that left disk, memory and `base` in agreement may arm the
+    // fast path; anything pending keeps every later write on the full pass
+    // (which is idempotent), exactly as before the cache existed.
+    if (!merged && !diverged && value.state) {
+      settled = { state: { ...value.state }, version: value.version }
     }
 
     if (changedShared.length > 0) options.onSharedWrite?.(changedShared)
@@ -429,6 +483,7 @@ export function createScopedPersistStorage<S extends object>(
   }
 
   const removeItem = () => {
+    settled = null
     for (const key of keys) {
       const sk = storageKey(key)
       drop(sk)
@@ -440,6 +495,9 @@ export function createScopedPersistStorage<S extends object>(
   }
 
   const readShared = (): Partial<S> => {
+    // Re-reading moves `base` to whatever is on disk now; until this window's
+    // state is known to match it again, writes take the full pass.
+    settled = null
     const out: Partial<S> = {}
     for (const key of keys) {
       if (scopes[key] !== "shared") continue

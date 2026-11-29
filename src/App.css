@@ -512,57 +512,23 @@ body {
   text-decoration-color: var(--color-accent);
 }
 
-/* highlight.js loads its own .hljs-* color classes from
-   `highlight.js/styles/github-dark.css`. Light theme overrides land below so
-   the chosen palette tracks app theme — kept terse, only the tokens that
-   actually appear in typical chat code blocks. */
-html.light .md-assistant .hljs,
-html[data-theme="light"] .md-assistant .hljs,
-:root:not(.dark):not([data-theme="dark"]) .md-assistant .hljs {
-  color: var(--color-text);
+/* Assistant code blocks are tokenised by Shiki (`features/ai/ShikiCode.tsx`)
+   with both GitHub themes at once: every token carries `--shiki-dark` and
+   `--shiki-light` (plus optional font-style/weight/decoration variants), so
+   the full palette — not a hand-picked subset — follows the app theme. */
+.md-assistant .shiki-token {
+  color: var(--shiki-dark);
+  font-style: var(--shiki-dark-font-style, inherit);
+  font-weight: var(--shiki-dark-font-weight, inherit);
+  text-decoration: var(--shiki-dark-text-decoration, inherit);
 }
-html.light .md-assistant .hljs-comment,
-html[data-theme="light"] .md-assistant .hljs-comment,
-:root:not(.dark):not([data-theme="dark"]) .md-assistant .hljs-comment,
-html.light .md-assistant .hljs-quote,
-html[data-theme="light"] .md-assistant .hljs-quote,
-:root:not(.dark):not([data-theme="dark"]) .md-assistant .hljs-quote {
-  color: var(--color-text-subtle);
-  font-style: italic;
-}
-html.light .md-assistant .hljs-keyword,
-html[data-theme="light"] .md-assistant .hljs-keyword,
-:root:not(.dark):not([data-theme="dark"]) .md-assistant .hljs-keyword,
-html.light .md-assistant .hljs-built_in,
-html[data-theme="light"] .md-assistant .hljs-built_in,
-:root:not(.dark):not([data-theme="dark"]) .md-assistant .hljs-built_in {
-  color: oklch(0.45 0.18 280);
-  font-weight: 600;
-}
-html.light .md-assistant .hljs-string,
-html[data-theme="light"] .md-assistant .hljs-string,
-:root:not(.dark):not([data-theme="dark"]) .md-assistant .hljs-string,
-html.light .md-assistant .hljs-attr,
-html[data-theme="light"] .md-assistant .hljs-attr,
-:root:not(.dark):not([data-theme="dark"]) .md-assistant .hljs-attr {
-  color: oklch(0.45 0.15 150);
-}
-html.light .md-assistant .hljs-number,
-html[data-theme="light"] .md-assistant .hljs-number,
-:root:not(.dark):not([data-theme="dark"]) .md-assistant .hljs-number,
-html.light .md-assistant .hljs-literal,
-html[data-theme="light"] .md-assistant .hljs-literal,
-:root:not(.dark):not([data-theme="dark"]) .md-assistant .hljs-literal {
-  color: oklch(0.50 0.17 50);
-}
-html.light .md-assistant .hljs-title,
-html[data-theme="light"] .md-assistant .hljs-title,
-:root:not(.dark):not([data-theme="dark"]) .md-assistant .hljs-title,
-html.light .md-assistant .hljs-name,
-html[data-theme="light"] .md-assistant .hljs-name,
-:root:not(.dark):not([data-theme="dark"]) .md-assistant .hljs-name {
-  color: oklch(0.50 0.17 245);
-  font-weight: 600;
+html.light .md-assistant .shiki-token,
+html[data-theme="light"] .md-assistant .shiki-token,
+:root:not(.dark):not([data-theme="dark"]) .md-assistant .shiki-token {
+  color: var(--shiki-light);
+  font-style: var(--shiki-light-font-style, inherit);
+  font-weight: var(--shiki-light-font-weight, inherit);
+  text-decoration: var(--shiki-light-text-decoration, inherit);
 }
 
 /* Search-result jump flash. The overlay is appended to <body> with absolute

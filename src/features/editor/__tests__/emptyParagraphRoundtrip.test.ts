@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { BlockNoteEditor } from "@blocknote/core"
 import { describe, expect, it } from "vitest"
 import {

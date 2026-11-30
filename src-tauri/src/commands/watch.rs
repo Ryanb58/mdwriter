@@ -1,11 +1,13 @@
+use super::fs::run_blocking;
 use crate::errors::{AppError, Result};
 use crate::state::AppState;
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use notify_debouncer_full::{new_debouncer, DebouncedEvent, Debouncer, FileIdMap};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tauri::{Emitter, Manager, State};
+use tauri::{Emitter, Manager};
 
 #[derive(Serialize, Clone, Debug)]
 pub struct VaultChangeEvent {
@@ -13,25 +15,39 @@ pub struct VaultChangeEvent {
 }
 
 #[tauri::command]
-pub fn start_watcher<R: tauri::Runtime>(
+pub async fn start_watcher<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
-    state: State<'_, AppState>,
     root: PathBuf,
 ) -> Result<()> {
+    // Everything below blocks: `canonicalize` (can hang on a dead mount), the
+    // backend's initial recursive walk that registers one inotify watch per
+    // directory, and dropping a replaced watcher (FSEvents joins its run-loop
+    // thread). None of it may run on the main thread.
+    let app = window.app_handle().clone();
+    let label = window.label().to_string();
+    run_blocking(move || start_watcher_blocking(&app, &label, &root)).await
+}
+
+fn start_watcher_blocking<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    label: &str,
+    root: &Path,
+) -> Result<()> {
+    let state = app.state::<AppState>();
     // `root` arrives from the webview like any other path argument, so it gets
     // the same treatment: a window may only watch inside the vault it has open.
     // Without this a second window could subscribe to FS notifications for a
     // directory it has no scope over (existence/activity probing), which is the
     // one path-taking command that used to skip the check.
     let root = state
-        .get_or_create(window.label())
-        .ensure_within_active_vault(&root)?;
-    let app_for_emit = window.app_handle().clone();
+        .get_or_create(label)
+        .ensure_within_active_vault(root)?;
+    let app_for_emit = app.clone();
     // The window that asked for the watch is the only window that should hear
     // about it: it may be the only one on this vault, and another window's tree
     // must not refresh (or reload its open doc) because of a change under a
     // vault it doesn't have open.
-    let label_for_emit = window.label().to_string();
+    let label_for_emit = label.to_string();
     let root_for_filter = root.clone();
     let mut debouncer = new_debouncer(
         Duration::from_millis(150),
@@ -44,13 +60,7 @@ pub fn start_watcher<R: tauri::Runtime>(
                     return;
                 }
             };
-            let mut paths: Vec<PathBuf> = Vec::new();
-            for DebouncedEvent { event, .. } in events {
-                for p in event.paths {
-                    if should_ignore(&p, &root_for_filter) { continue; }
-                    paths.push(p);
-                }
-            }
+            let paths = changed_paths(events, &root_for_filter);
             if !paths.is_empty() {
                 log::debug!("vault-changed: {} path(s)", paths.len());
                 // Addressed, not broadcast. Tauri still delivers to listeners
@@ -69,18 +79,27 @@ pub fn start_watcher<R: tauri::Runtime>(
         },
     ).map_err(|e| AppError::Watcher(e.to_string()))?;
 
+    // Recursive on every platform, including Linux. notify's inotify backend
+    // has no exclusion hook: a `Recursive` watch registers every directory,
+    // `.git`/`node_modules`/`target` included. Skipping them would mean
+    // watching each directory `NonRecursive` ourselves and adding watches for
+    // new directories from inside the event callback — but files created in
+    // a new folder before its watch lands are then silently missed (the
+    // creating `mkdir -p a/b && echo > a/b/c.md` race), and the callback would
+    // have to reach back into the `Debouncer` it is running under. Losing
+    // edits is worse than spending watch descriptors, so events under those
+    // folders are filtered in `should_ignore` instead.
     debouncer.watcher().watch(&root, RecursiveMode::Recursive)
         .map_err(|e| AppError::Watcher(e.to_string()))?;
 
     // Swap only once the new watcher is fully wired — building it first
     // means a failed start can't leave the previous watcher already dropped.
-    // The old debouncer (if any) is dropped by the assignment.
     //
     // Note: `active_vault` is NOT written here, only read (to validate `root`
     // above). `list_tree` is the single authority for vault scope; a watcher
     // restart must not be able to redefine which paths the fs commands consider
     // in-bounds.
-    store_watcher(state.inner(), window.label(), debouncer);
+    store_watcher(state.inner(), label, debouncer);
 
     log::info!("watching vault: {}", root.display());
     Ok(())
@@ -90,20 +109,65 @@ pub fn start_watcher<R: tauri::Runtime>(
 /// previous watcher. Before this was label-scoped, a second window starting a
 /// watch dropped the first window's debouncer and it silently stopped receiving
 /// `vault-changed` (reference behavior S3.1).
+///
+/// The previous debouncer is taken out under the lock and dropped only after
+/// the guard is released: tearing a watcher down can block (FSEvents joins its
+/// run-loop thread), and holding the window's watcher mutex meanwhile would
+/// stall every other caller that touches it.
 fn store_watcher(
     state: &AppState,
     label: &str,
     debouncer: Debouncer<RecommendedWatcher, FileIdMap>,
 ) {
-    *state.get_or_create(label).watcher.lock().unwrap() = Some(debouncer);
+    let previous = state
+        .get_or_create(label)
+        .watcher
+        .lock()
+        .unwrap()
+        .replace(debouncer);
+    drop(previous);
 }
 
 #[tauri::command]
-pub fn stop_watcher<R: tauri::Runtime>(window: tauri::WebviewWindow<R>, state: State<'_, AppState>) -> Result<()> {
-    let window_state = state.get_or_create(window.label());
-    *window_state.watcher.lock().unwrap() = None;
-    window_state.set_active_vault(None);
-    Ok(())
+pub async fn stop_watcher<R: tauri::Runtime>(window: tauri::WebviewWindow<R>) -> Result<()> {
+    let app = window.app_handle().clone();
+    let label = window.label().to_string();
+    run_blocking(move || {
+        let window_state = app.state::<AppState>().get_or_create(&label);
+        // Same discipline as `store_watcher`: out under the lock, dropped after.
+        let previous = window_state.watcher.lock().unwrap().take();
+        drop(previous);
+        window_state.set_active_vault(None);
+        Ok(())
+    })
+    .await
+}
+
+/// The paths a debounced batch should report, in first-seen order with
+/// duplicates removed. A single save surfaces the same path several times
+/// (create + modify + rename for an atomic write), and every copy used to be
+/// forwarded to the frontend, which refreshed once per copy.
+///
+/// `Access` events are dropped outright: on Linux every write is followed by
+/// an `IN_CLOSE_WRITE` (`Access(Close(Write))`), which never carries a change
+/// that the accompanying `Modify`/`Create` doesn't already report.
+fn changed_paths(events: impl IntoIterator<Item = DebouncedEvent>, root: &Path) -> Vec<PathBuf> {
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for DebouncedEvent { event, .. } in events {
+        if matches!(event.kind, EventKind::Access(_)) {
+            continue;
+        }
+        for p in event.paths {
+            if should_ignore(&p, root) {
+                continue;
+            }
+            if seen.insert(p.clone()) {
+                paths.push(p);
+            }
+        }
+    }
+    paths
 }
 
 fn should_ignore(path: &Path, root: &Path) -> bool {
@@ -112,10 +176,18 @@ fn should_ignore(path: &Path, root: &Path) -> bool {
         Err(_) => return true,
     };
     for component in rel.components() {
-        let s = component.as_os_str().to_string_lossy();
-        if s.starts_with('.') { return true; }
-        if s == "node_modules" || s == "target" { return true; }
+        let s = component.as_os_str().as_encoded_bytes();
+        if s.starts_with(b".") {
+            return true;
+        }
+        if s == b"node_modules" || s == b"target" {
+            return true;
+        }
     }
+    // Only reachable for an event on the root itself (empty `rel`, so the loop
+    // above checked nothing): every other path's file name is the last
+    // component of `rel` and a leading `.` was already rejected there. Kept
+    // so a vault folder that is itself named like `.x.tmp` behaves as before.
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
         if name.starts_with('.') && name.ends_with(".tmp") { return true; }
     }
@@ -134,6 +206,115 @@ mod tests {
         assert!(should_ignore(Path::new("/vault/.git/HEAD"), root));
         assert!(should_ignore(Path::new("/vault/notes/.foo.md.tmp"), root));
         assert!(!should_ignore(Path::new("/vault/notes/a.md"), root));
+    }
+
+    #[test]
+    fn ignores_build_dirs_and_paths_outside_root() {
+        let root = Path::new("/vault");
+        assert!(should_ignore(
+            Path::new("/vault/node_modules/x/README.md"),
+            root
+        ));
+        assert!(should_ignore(
+            Path::new("/vault/app/target/debug/a.md"),
+            root
+        ));
+        assert!(should_ignore(
+            Path::new("/vault/sub/.obsidian/w.json"),
+            root
+        ));
+        assert!(should_ignore(Path::new("/elsewhere/a.md"), root));
+        // Prefix-alike names are not the ignored folders.
+        assert!(!should_ignore(Path::new("/vault/targets/a.md"), root));
+        assert!(!should_ignore(
+            Path::new("/vault/my.node_modules/a.md"),
+            root
+        ));
+        // An event on the root itself is reported.
+        assert!(!should_ignore(Path::new("/vault"), root));
+    }
+
+    fn ev(kind: EventKind, paths: &[&str]) -> DebouncedEvent {
+        let mut event = notify::Event::new(kind);
+        for p in paths {
+            event = event.add_path(PathBuf::from(p));
+        }
+        DebouncedEvent::new(event, std::time::Instant::now())
+    }
+
+    #[test]
+    fn changed_paths_dedupes_in_first_seen_order() {
+        use notify::event::{CreateKind, DataChange, ModifyKind, RenameMode};
+        let root = Path::new("/vault");
+        let events = vec![
+            ev(EventKind::Create(CreateKind::File), &["/vault/b.md"]),
+            ev(
+                EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+                &["/vault/a.md"],
+            ),
+            ev(
+                EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+                &["/vault/b.md"],
+            ),
+            ev(
+                EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+                &["/vault/a.md", "/vault/c.md"],
+            ),
+        ];
+        assert_eq!(
+            changed_paths(events, root),
+            vec![
+                PathBuf::from("/vault/b.md"),
+                PathBuf::from("/vault/a.md"),
+                PathBuf::from("/vault/c.md"),
+            ]
+        );
+    }
+
+    #[test]
+    fn changed_paths_drops_access_events_and_ignored_paths() {
+        use notify::event::{AccessKind, AccessMode, ModifyKind, RemoveKind};
+        let root = Path::new("/vault");
+        let events = vec![
+            ev(
+                EventKind::Access(AccessKind::Close(AccessMode::Write)),
+                &["/vault/a.md"],
+            ),
+            ev(
+                EventKind::Access(AccessKind::Open(AccessMode::Any)),
+                &["/vault/b.md"],
+            ),
+            ev(EventKind::Modify(ModifyKind::Any), &["/vault/.git/index"]),
+            ev(EventKind::Remove(RemoveKind::File), &["/vault/gone.md"]),
+        ];
+        assert_eq!(
+            changed_paths(events, root),
+            vec![PathBuf::from("/vault/gone.md")]
+        );
+
+        // A batch that is nothing but access/ignored events emits nothing.
+        let quiet = vec![ev(
+            EventKind::Access(AccessKind::Close(AccessMode::Write)),
+            &["/vault/a.md"],
+        )];
+        assert!(changed_paths(quiet, root).is_empty());
+    }
+
+    #[test]
+    fn replacing_a_watcher_releases_the_lock_before_dropping_the_old_one() {
+        // `store_watcher` must not hold the window's watcher mutex while the
+        // replaced debouncer is torn down. Observable invariant: right after a
+        // replace, the mutex is free and holds the new watcher.
+        let vault = tempdir().unwrap();
+        let state = AppState::default();
+        store_watcher(&state, "a", debouncer_for(&vault));
+        store_watcher(&state, "a", debouncer_for(&vault));
+        let window = state.get("a").unwrap();
+        let guard = window
+            .watcher
+            .try_lock()
+            .expect("watcher mutex left locked");
+        assert!(guard.is_some());
     }
 
     /// A real debouncer of the production type watching `dir`, so the drop

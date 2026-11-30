@@ -147,8 +147,19 @@ export function useUpdates() {
 
   // Native menu / settings button trigger a non-silent check.
   useEffect(() => {
-    const u = listenForThisWindow("menu:check-updates", () => runCheck(false))
-    return () => { u.then((fn) => fn()) }
+    let cancelled = false
+    let unlisten: (() => void) | null = null
+    listenForThisWindow("menu:check-updates", () => runCheck(false))
+      .then((fn) => {
+        if (cancelled) fn()
+        else unlisten = fn
+      })
+      // No Tauri event bridge (browser dev / tests): nothing to unlisten.
+      .catch(() => {})
+    return () => {
+      cancelled = true
+      unlisten?.()
+    }
   }, [])
 
   return { status, runCheck, install, dismiss }

@@ -274,16 +274,82 @@ function formatYamlKv(key: string, value: unknown): string {
   return `${key}: ${yamlScalar(value)}`
 }
 
-function yamlScalar(v: unknown): string {
+// Plain scalars that a YAML reader resolves to something other than a string.
+// Covers what `parseScalar` below treats as non-strings (null/~/true/false,
+// signed ints and decimals) plus what common YAML readers do (YAML 1.2 core
+// schema: case variants, exponents, hex/octal/binary, .inf/.nan; YAML 1.1:
+// yes/no/on/off and timestamps). Over-quoting is harmless — a double-quoted
+// scalar always reads back as exactly the same string — so this errs wide.
+const NON_STRING_PLAIN_RE = new RegExp(
+  [
+    "^(?:null|Null|NULL|~)$",
+    "^(?:true|True|TRUE|false|False|FALSE)$",
+    "^(?:y|Y|yes|Yes|YES|n|N|no|No|NO|on|On|ON|off|Off|OFF)$",
+    "^[-+]?(?:\\d[\\d_]*)?\\.?\\d*(?:[eE][-+]?\\d+)?$", // 1, -1, 1.5, .5, 1., 1e3, 1_000
+    "^[-+]?0(?:x[0-9a-fA-F_]+|o[0-7_]+|b[01_]+)$",
+    "^[-+]?\\.(?:inf|Inf|INF)$",
+    "^\\.(?:nan|NaN|NAN)$",
+    "^\\d{4}-\\d{1,2}-\\d{1,2}", // ISO dates / timestamps
+  ].join("|"),
+)
+
+/**
+ * Serialize a scalar for a `key: value` line. Strings are written plain only
+ * when they would read back as the very same string; anything ambiguous —
+ * a value that looks like a number, boolean, null or date, or that contains
+ * YAML syntax — is written as a double-quoted (JSON) scalar, which both
+ * `parseScalar` here and any YAML 1.1/1.2 reader decode to the identical
+ * string. This is what keeps a Properties string field from flipping type
+ * while the user types `1`, `true` or `null` into it.
+ *
+ * The empty string stays a bare `key:` (the long-standing "empty field"
+ * shape that `parseSimpleYaml` reads back as "").
+ */
+export function yamlScalar(v: unknown): string {
   if (typeof v === "string") {
-    // A leading quote would be read back as (the start of) a quoted scalar,
-    // so a value like `"` or `'x` must be written quoted to round-trip.
-    if (/[:#\-]|^\s|\s$|^["']/.test(v)) return JSON.stringify(v)
+    if (v === "") return ""
+    if (
+      // Leading/trailing whitespace would be trimmed.
+      /^\s|\s$/.test(v) ||
+      // `: ` / `#` / `-` (kept from the original rule: covers `key: x`,
+      // comments and `- item`), any line break, and control characters.
+      /[:#\-\n\r\t]|[\u0000-\u001f\u007f]/.test(v) ||
+      // A leading YAML indicator would start a quoted/flow/anchor/tag/block
+      // scalar instead of a plain string.
+      /^[\]["'{}&*!|>%@`?,]/.test(v) ||
+      NON_STRING_PLAIN_RE.test(v)
+    ) {
+      return JSON.stringify(v)
+    }
     return v
   }
-  if (typeof v === "number" || typeof v === "boolean") return String(v)
+  if (typeof v === "number") return Number.isFinite(v) ? String(v) : "null"
+  if (typeof v === "boolean") return String(v)
   if (v === null || v === undefined) return "null"
   return JSON.stringify(v)
+}
+
+/**
+ * Why `key` can't be used as a frontmatter property name, or `null` when it
+ * can. Keys must survive both our line-oriented parser (`^(\S+):`) and a real
+ * YAML reader as plain scalars: no whitespace, no `:`, and no leading YAML
+ * indicator. `existing` (minus `current`, the key being renamed) catches
+ * duplicates, which YAML would otherwise silently collapse.
+ */
+export function validatePropertyKey(
+  key: string,
+  existing: Iterable<string> = [],
+  current?: string,
+): string | null {
+  if (key === "") return "Name can't be empty."
+  if (/\s/.test(key)) return "Name can't contain spaces."
+  if (key.includes(":")) return "Name can't contain a colon."
+  if (/^[-#?\][{}&*!|>'"%@`,]/.test(key)) return `Name can't start with "${key[0]}".`
+  if (/[\u0000-\u001f\u007f]/.test(key)) return "Name can't contain control characters."
+  if (key !== current) {
+    for (const k of existing) if (k === key) return `"${key}" already exists.`
+  }
+  return null
 }
 
 // Tiny YAML subset: scalars (string/number/bool/null) + one-level bullet

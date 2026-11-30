@@ -118,3 +118,26 @@ describe("splitOutCode fences (5.3-b)", () => {
     expect(codeSlices(src)).toEqual(["````\n```\n[[Skip]]\n````\n"])
   })
 })
+
+describe("splitOutCode stays linear (F-AI-2)", () => {
+  // Runs on every streamed frame. Each unmatched backtick used to trigger a
+  // fresh scan to the end of the string for the next fence / closing run.
+  it("200KB of backtick-heavy text splits in well under a frame budget", () => {
+    // 33k single backticks (the validator repro); plus an odd one at the end
+    // that has no closer anywhere.
+    const s = "a ` b\n".repeat(33_000) + "`"
+    const t0 = performance.now()
+    const regions = splitOutCode(s)
+    const dt = performance.now() - t0
+    expect(regions.at(-1)!.end).toBe(s.length)
+    expect(dt).toBeLessThan(300)
+  })
+
+  it("unmatched runs of varied lengths before a fence stay fast and correct", () => {
+    const s = "x `` y ``` z ` w\n".repeat(10_000) + "```\n[[in]]\n```\n[[out]]"
+    const t0 = performance.now()
+    const out = preprocessLinks(s)
+    expect(performance.now() - t0).toBeLessThan(300)
+    expect(out.endsWith("```\n[[in]]\n```\n[out](mdwriter:out)")).toBe(true)
+  })
+})

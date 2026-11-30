@@ -173,8 +173,21 @@ type Region = { end: number; code: boolean }
 export function splitOutCode(s: string): Region[] {
   const out: Region[] = []
   let i = 0
+  // Both searches below can scan to the end of the string, so their results
+  // are cached across iterations to keep the walk linear (a streamed reply
+  // full of unmatched backticks would otherwise rescan per backtick).
+  // - The next fence from `i` is unchanged until `i` passes its start (and
+  //   "no fence after here" stays true for every later `i`).
+  // - Per run length, the next closing run from `i` is unchanged until `i`
+  //   passes it (and "no closing run" stays true for every later `i`).
+  let fence: { start: number; end: number } | null = null
+  let fenceValid = false
+  const closeCache = new Map<number, number>()
   while (i < s.length) {
-    const fence = findNextFence(s, i)
+    if (!fenceValid || (fence && i > fence.start)) {
+      fence = findNextFence(s, i)
+      fenceValid = true
+    }
     const tick = s.indexOf("`", i)
     const tickUsable = tick !== -1 && (!fence || tick < fence.start)
     if (fence && !tickUsable) {
@@ -189,7 +202,11 @@ export function splitOutCode(s: string): Region[] {
     }
     // Inline code — backtick run. It can't extend into a fence below it.
     const run = countRun(s, tick, "`")
-    const closeIdx = findClosingRun(s, tick + run, "`", run)
+    let closeIdx = closeCache.get(run)
+    if (closeIdx === undefined || (closeIdx !== -1 && closeIdx < tick + run)) {
+      closeIdx = findClosingRun(s, tick + run, "`", run)
+      closeCache.set(run, closeIdx)
+    }
     if (closeIdx === -1 || (fence && closeIdx >= fence.start)) {
       // Unmatched run: literal backticks; keep scanning after them.
       out.push({ end: tick + run, code: false })

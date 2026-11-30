@@ -1,14 +1,15 @@
 import { useEffect } from "react"
 import { useStore } from "../../lib/store"
-import { useTreeActions, createNewFile } from "./useTreeActions"
-import { basename } from "../../lib/paths"
+import { createNewFile } from "./useTreeActions"
+import { confirmAndTrash } from "./confirmTrash"
+import { errorText, showToast } from "../../lib/toast"
 import { collapseSelectionToAnchor } from "./selection"
 import { targetParentDir } from "./targetDir"
 
 /**
  * Global keyboard shortcuts for the file tree:
  *   - F2: rename the selected file
- *   - Delete / Backspace: move the selected file to trash (with confirm)
+ *   - Delete / Backspace: move the selected file to trash (with an in-app confirm modal)
  *   - Cmd/Ctrl+N: create a new note (in the selected folder, or at root)
  *
  * The non-Cmd shortcuts only fire when no input/textarea/contenteditable is
@@ -16,8 +17,6 @@ import { targetParentDir } from "./targetDir"
  * users expect it to work even while typing.
  */
 export function useTreeShortcuts() {
-  const actions = useTreeActions()
-
   useEffect(() => {
     function isEditableTarget(t: EventTarget | null): boolean {
       if (!(t instanceof HTMLElement)) return false
@@ -45,7 +44,8 @@ export function useTreeShortcuts() {
         const target = targetParentDir(s.tree, s.selectedPath, s.rootPath)
         if (target) {
           e.preventDefault()
-          createNewFile(target).catch(console.error)
+          createNewFile(target).catch((error) =>
+            showToast(`Couldn't create note: ${errorText(error)}`, { kind: "error" }))
         }
         return
       }
@@ -72,18 +72,11 @@ export function useTreeShortcuts() {
       } else if (e.key === "Delete" || e.key === "Backspace") {
         e.preventDefault()
         const selectedPaths = useStore.getState().selectedPaths
-        if (selectedPaths.size > 1) {
-          const paths = Array.from(selectedPaths)
-          if (confirm(`Move ${paths.length} items to trash?`)) {
-            actions.trashMany(paths).catch(console.error)
-          }
-        } else if (confirm(`Move "${basename(sel)}" to trash?`)) {
-          actions.trash(sel).catch(console.error)
-        }
+        void confirmAndTrash(selectedPaths.size > 1 ? Array.from(selectedPaths) : [sel])
       }
     }
 
     document.addEventListener("keydown", onKey)
     return () => document.removeEventListener("keydown", onKey)
-  }, [actions])
+  }, [])
 }

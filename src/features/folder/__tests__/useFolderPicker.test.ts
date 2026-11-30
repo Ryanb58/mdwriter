@@ -174,8 +174,9 @@ describe("openFolder transaction", () => {
 
     expectOldVaultIntact()
     expect(harness.stopWatcher).toHaveBeenCalledTimes(1)
+    // The doc is clean, so no old-scope listTree precedes the new listing;
+    // the only "/old" listing is the rollback that restores the scope.
     expect(harness.listTree.mock.calls.map(([path]) => path)).toEqual([
-      "/old",
       "/new",
       "/old",
     ])
@@ -204,12 +205,19 @@ describe("openFolder transaction", () => {
     expectOldVaultIntact()
     expect(harness.stopWatcher).toHaveBeenCalledTimes(1)
     expect(harness.startWatcher.mock.calls).toEqual([["/old"]])
+    // Clean doc: no pre-flush scope listing, just the rollback's.
     expect(harness.listTree.mock.calls.map(([path]) => path)).toEqual([
-      "/old",
       "/old",
     ])
     expect(harness.discard).not.toHaveBeenCalled()
     expect(harness.release).toHaveBeenCalledTimes(1)
+  })
+
+  it("does not re-list the old vault before switching when its note is clean", async () => {
+    await openFolder("/new", deps())
+
+    expect(harness.listTree.mock.calls.map(([path]) => path)).toEqual(["/new"])
+    expect(harness.flush).toHaveBeenCalledWith("/old/draft.md")
   })
 
   it("flushes edits made during setup, commits once, then restores the recent file", async () => {
@@ -225,7 +233,8 @@ describe("openFolder transaction", () => {
       activeVault = null
     })
     harness.flush.mockImplementation(async () => {
-      expect(activeVault).toBe("/old")
+      // A dirty buffer needs the old scope re-established to be written.
+      if (useStore.getState().openDoc?.dirty) expect(activeVault).toBe("/old")
       useStore.getState().patchOpenDoc({ dirty: false, saveStatus: "clean" })
     })
 
@@ -334,7 +343,6 @@ describe("openFolder transaction", () => {
       ["/new"],
     ])
     expect(harness.listTree.mock.calls.map(([listedPath]) => listedPath)).toEqual([
-      "/old",
       "/new",
       "/other",
       "/new",

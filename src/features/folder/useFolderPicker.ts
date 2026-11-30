@@ -105,7 +105,9 @@ async function openFolderExclusive(
           currentDoc &&
           oldRoots.some((root) => pathIsWithin(currentDoc.path, root))
         ) {
-          if (oldRoot) await ipc.listTree(oldRoot, opts)
+          // Only a dirty buffer has bytes to write, so only then does the old
+          // vault's filesystem scope need re-establishing (a full listTree).
+          if (oldRoot && currentDoc.dirty) await ipc.listTree(oldRoot, opts)
           await guard.flush(currentDoc.path)
         }
 

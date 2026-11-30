@@ -1,4 +1,4 @@
-import { ipc } from "../../lib/ipc"
+import { ipc, type TreeNode } from "../../lib/ipc"
 import { useStore, treeOptionsFromSettings } from "../../lib/store"
 import { errorText } from "../../lib/toast"
 import { parent } from "../../lib/paths"
@@ -126,6 +126,17 @@ async function refreshDirectory(path: string): Promise<void> {
   if (current?.kind === "dir" && current.loaded) await loadDirectory(path)
 }
 
+function pathDepth(path: string): number {
+  return path.split(/[\\/]/).filter(Boolean).length
+}
+
+/**
+ * Re-list the root, then re-list every previously loaded descendant. Folders
+ * at the same depth are listed in parallel (a parent must land before its
+ * children so they exist in the working tree); all results are applied to a
+ * local tree and committed with ONE store write, so the sidebar never renders
+ * the intermediate collapsed state or re-renders once per folder.
+ */
 export async function reloadLoadedDirectories(): Promise<void> {
   await runVaultListingExclusive(async () => {
     const state = useStore.getState()
@@ -134,17 +145,44 @@ export async function reloadLoadedDirectories(): Promise<void> {
     const loaded = loadedDirectoryPaths(state.tree)
     const options = treeOptionsFromSettings(state.settings)
     invalidateDirectoryRequests(root)
-    const tree = await ipc.listTree(root, options)
+    let tree: TreeNode | null = await ipc.listTree(root, options)
     if (useStore.getState().rootPath !== root) return
-    useStore.setState({ tree, loadingFolders: new Set(), folderLoadErrors: {} })
 
-    const descendants = loaded
-      .filter((path) => path !== root)
-      .sort((a, b) => a.length - b.length)
-    for (const path of descendants) {
-      if (useStore.getState().rootPath !== root) return
-      const node = findNode(useStore.getState().tree, path)
-      if (node?.kind === "dir" && !node.loaded) await loadDirectory(path)
+    const byDepth = new Map<number, string[]>()
+    for (const path of loaded) {
+      if (path === root) continue
+      const depth = pathDepth(path)
+      const level = byDepth.get(depth)
+      if (level) level.push(path)
+      else byDepth.set(depth, [path])
     }
+
+    const errors: Record<string, string> = {}
+    for (const depth of [...byDepth.keys()].sort((a, b) => a - b)) {
+      const level = byDepth.get(depth)!.filter((path) => {
+        const node = findNode(tree, path)
+        return node?.kind === "dir" && !node.loaded
+      })
+      const results = await Promise.all(
+        level.map(async (path) => {
+          try {
+            return { path, listing: await ipc.listDirectory(path, options), error: null }
+          } catch (error) {
+            return { path, listing: null, error: errorText(error) }
+          }
+        }),
+      )
+      if (useStore.getState().rootPath !== root) return
+      for (const result of results) {
+        if (result.listing) tree = replaceDirectory(tree, result.listing)
+        else if (result.error) errors[result.path] = result.error
+      }
+    }
+
+    useStore.setState({
+      tree,
+      loadingFolders: new Set(),
+      folderLoadErrors: errors,
+    })
   })
 }

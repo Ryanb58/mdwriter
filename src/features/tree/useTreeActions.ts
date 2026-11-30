@@ -56,6 +56,7 @@ export async function createNewFile(parentDir: string) {
   let candidate = joinPath(parentDir, "untitled.md")
   while (true) {
     try {
+      noteSelfWrite(candidate)
       await ipc.createFile(candidate)
       break
     } catch (e) {
@@ -74,14 +75,14 @@ export async function createNewFile(parentDir: string) {
   useStore.getState().setSelected(candidate)
 }
 
-export function useTreeActions() {
-  return {
+const treeActions = {
     newFile: createNewFile,
     async newFolder(parentDir: string) {
       let n = 1
       let candidate = joinPath(parentDir, "untitled folder")
       while (true) {
         try {
+          noteSelfWrite(candidate)
           await ipc.createDir(candidate)
           break
         } catch (e) {
@@ -120,5 +121,9 @@ export function useTreeActions() {
     async trashMany(paths: readonly string[]) {
       await trashImpl(paths)
     },
-  }
+}
+
+/** Stable identity: effects that depend on it must not re-attach per render. */
+export function useTreeActions() {
+  return treeActions
 }

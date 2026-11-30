@@ -32,6 +32,7 @@ walkdir = "2.5"
 thiserror = "1"
 tokio = { version = "1", features = ["sync", "time", "rt"] }
 ignore = "0.4.25"
+memchr = "2"
 tauri-plugin-shell = "2.3.5"
 dirs = "6.0.0"
 tauri-plugin-updater = "2.10.1"

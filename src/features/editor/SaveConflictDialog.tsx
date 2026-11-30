@@ -84,6 +84,9 @@ export function SaveConflictDialog() {
         <div className="flex flex-wrap justify-end gap-2 border-t border-border px-4 py-3">
           <button
             type="button"
+            // Initial focus on the safe choice: a stray Enter/Space must never
+            // overwrite the file on disk (4.C1).
+            autoFocus
             disabled={busy}
             onClick={() => dismissConflictDialog()}
             className="rounded-md px-3 py-1.5 text-[13px] text-text-muted hover:bg-base disabled:opacity-50"
@@ -102,7 +105,6 @@ export function SaveConflictDialog() {
           </button>
           <button
             type="button"
-            autoFocus
             disabled={busy}
             onClick={() => {
               void run(overwriteWithLocalVersion, "Couldn’t overwrite the file")

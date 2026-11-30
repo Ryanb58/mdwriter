@@ -8,6 +8,7 @@ import {
   setFrontmatterField,
   renameFrontmatterField,
   removeFrontmatterField,
+  validatePropertyKey,
 } from "../../lib/doc"
 
 /**
@@ -21,7 +22,8 @@ export function PropertiesPane() {
   // Narrow selectors (1B5): the frontmatter region (a string, compared by
   // value) instead of the whole document, so body typing doesn't re-render
   // the pane. Mutations read the live text at call time.
-  const hasDoc = useStore((s) => s.openDoc !== null)
+  const path = useStore((s) => s.openDoc?.path ?? null)
+  const hasDoc = path !== null
   const parseError = useStore((s) => s.openDoc?.parseError ?? null)
   const frontmatter = useStore((s) =>
     s.openDoc ? s.openDoc.text.slice(0, findFrontmatterEnd(s.openDoc.text)) : "",
@@ -29,7 +31,10 @@ export function PropertiesPane() {
   const loadError = useStore((s) => s.loadError)
   const editOpenDoc = useStore((s) => s.editOpenDoc)
   const mode = useStore((s) => s.editorMode)
-  const [adding, setAdding] = useState(false)
+  // Which document the draft row belongs to, so switching files drops it.
+  const [addingFor, setAddingFor] = useState<string | null>(null)
+  const adding = hasDoc && addingFor === path
+  const setAdding = (on: boolean) => setAddingFor(on ? path : null)
   // The prefix carries the whole frontmatter envelope, so parsing it yields
   // the same values as parsing the full text.
   const values = useMemo(() => getFrontmatterValues(frontmatter), [frontmatter])
@@ -63,6 +68,7 @@ export function PropertiesPane() {
   }
 
   const entries = Object.entries(values)
+  const keys = Object.keys(values)
 
   // Mutations splice the live document text, read at call time.
   function applyEdit(mutate: (text: string) => string) {
@@ -81,7 +87,7 @@ export function PropertiesPane() {
   }
   function addField(name: string, value: string) {
     const trimmed = name.trim()
-    if (trimmed && !(trimmed in values)) {
+    if (validatePropertyKey(trimmed, keys) === null) {
       applyEdit((text) => setFrontmatterField(text, trimmed, value))
     }
     setAdding(false)
@@ -98,16 +104,19 @@ export function PropertiesPane() {
         )}
         {entries.map(([k, v]) => (
           <PropertyField
-            key={k}
+            // Keyed by document too, so per-field editing state (rename
+            // drafts, number drafts, editor locks) never leaks across files.
+            key={`${path}:${k}`}
             name={k}
             value={v}
+            existingKeys={keys}
             onChange={(nv) => setField(k, nv)}
             onRename={(next) => renameField(k, next)}
             onRemove={() => removeField(k)}
           />
         ))}
         {adding && (
-          <DraftField existing={values} onCommit={addField} onCancel={() => setAdding(false)} />
+          <DraftField key={path} existing={keys} onCommit={addField} onCancel={() => setAdding(false)} />
         )}
       </div>
       <div className="mt-3">
@@ -133,23 +142,30 @@ export function PropertiesPane() {
 function DraftField({
   existing, onCommit, onCancel,
 }: {
-  existing: Record<string, unknown>
+  existing: readonly string[]
   onCommit: (name: string, value: string) => void
   onCancel: () => void
 }) {
   const [name, setName] = useState("")
   const [value, setValue] = useState("")
-  const duplicate = name.trim() !== "" && name.trim() in existing
+  // Don't nag about an untouched empty name; everything else is reported
+  // inline as it is typed.
+  const error = name === "" ? null : validatePropertyKey(name.trim(), existing)
+  const invalid = error !== null
 
   function commit() {
     onCommit(name, value)
   }
   function onKeyDown(e: React.KeyboardEvent) {
-    if (e.key === "Enter") { e.preventDefault(); commit() }
+    // Enter on an invalid name keeps the row open so the message can be acted on.
+    if (e.key === "Enter") {
+      e.preventDefault()
+      if (!invalid) commit()
+    }
     if (e.key === "Escape") { e.preventDefault(); onCancel() }
   }
   // Commit only when focus leaves the row entirely — tabbing between the name
-  // and value fields keeps the draft open.
+  // and value fields keeps the draft open. An invalid name commits to nothing.
   function onBlurRow(e: React.FocusEvent<HTMLDivElement>) {
     if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
     commit()
@@ -162,13 +178,14 @@ function DraftField({
         value={name}
         placeholder="Name"
         aria-label="New property name"
-        aria-invalid={duplicate}
+        aria-invalid={invalid}
+        aria-describedby={invalid ? "new-prop-key-err" : undefined}
         onChange={(e) => setName(e.target.value)}
         onKeyDown={onKeyDown}
         className={[
           "min-w-0 text-[12px] font-medium text-text bg-elevated border rounded px-1.5 py-1",
           "placeholder:text-text-subtle placeholder:font-normal focus-visible:outline-none focus-visible:ring-1",
-          duplicate ? "border-danger focus-visible:ring-danger" : "border-border-strong focus-visible:ring-accent",
+          invalid ? "border-danger focus-visible:ring-danger" : "border-border-strong focus-visible:ring-accent",
         ].join(" ")}
       />
       <input
@@ -190,6 +207,11 @@ function DraftField({
       >
         <X size={11} weight="bold" />
       </button>
+      {error && (
+        <span id="new-prop-key-err" role="alert" className="col-span-3 text-[11px] text-danger leading-snug">
+          {error}
+        </span>
+      )}
     </div>
   )
 }

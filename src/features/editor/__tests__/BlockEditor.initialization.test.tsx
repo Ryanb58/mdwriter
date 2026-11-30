@@ -837,7 +837,14 @@ describe("BlockEditor initialization", () => {
     })
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {})
     const onUnhandled = vi.fn()
-    process.on("unhandledRejection", onUnhandled)
+    // The app tsconfig has no Node types; reach the test runner's process.
+    const nodeProcess = (globalThis as unknown as {
+      process: {
+        on(event: "unhandledRejection", fn: (reason: unknown) => void): void
+        off(event: "unhandledRejection", fn: (reason: unknown) => void): void
+      }
+    }).process
+    nodeProcess.on("unhandledRejection", onUnhandled)
     const onChangeMarkdown = vi.fn()
     try {
       const view = render(
@@ -860,7 +867,7 @@ describe("BlockEditor initialization", () => {
       flushPendingBlockExports()
       expect(onChangeMarkdown).not.toHaveBeenCalled()
     } finally {
-      process.off("unhandledRejection", onUnhandled)
+      nodeProcess.off("unhandledRejection", onUnhandled)
       consoleError.mockRestore()
     }
   })

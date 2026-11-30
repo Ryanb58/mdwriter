@@ -6,9 +6,10 @@ import { PermissionApprovalCard } from "./PermissionApprovalCard"
 import { ToolActionCard } from "./ToolActionCard"
 import { sendPrompt, useStreamingChatId } from "./useAiSession"
 
-// react-markdown + remark/rehype live in the heavy editor-vendor chunk; a
-// lazy import keeps the chat panel from dragging that chunk into the app's
-// first paint. Fallback renders the raw text so streaming never blanks.
+// react-markdown + remark/rehype live in the markdown-vendor chunk (see
+// vite.config.ts); a lazy import keeps the chat panel from pulling that chunk
+// into the app's first paint. Code-block grammars load separately, on demand
+// (see ShikiCode). Fallback renders the raw text so streaming never blanks.
 const MarkdownView = lazy(() =>
   import("./MarkdownView").then((m) => ({ default: m.MarkdownView })),
 )

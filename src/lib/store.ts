@@ -314,7 +314,15 @@ export type AppStore = {
   aiMessages: AiMessage[]
   appendAiMessage(msg: AiMessage): void
   setAiMessages(msgs: AiMessage[]): void
-  patchLastAssistantMessage(patch: (m: AssistantMessage) => AssistantMessage): void
+  /**
+   * Patch the last assistant message. With `chatId`, targets that chat (the
+   * one a stream was started in) instead of the active one, and is a no-op
+   * when that chat no longer exists. A patch returning `null` removes it.
+   */
+  patchLastAssistantMessage(
+    patch: (m: AssistantMessage) => AssistantMessage | null,
+    chatId?: string,
+  ): void
   clearAiMessages(): void
   aiRunning: boolean
   setAiRunning(v: boolean): void
@@ -348,8 +356,11 @@ export type AppStore = {
   renameChat(id: string, title: string): void
   setChatSystemPrompt(id: string, prompt: string): void
   deleteChat(id: string): void
-  /** Accumulate token usage onto the active chat. No-op when none is active. */
-  addChatUsage(turn: Partial<ChatUsage>): void
+  /**
+   * Accumulate token usage onto `chatId` (default: the active chat). No-op
+   * when that chat doesn't exist.
+   */
+  addChatUsage(turn: Partial<ChatUsage>, chatId?: string): void
   /**
    * One-shot draft injected from outside the composer (e.g. "Edit and resend"
    * on a past user message). MessageInput consumes and clears it.
@@ -1202,14 +1213,33 @@ export const useStore = create<AppStore>()(
         })),
       setAiMessages: (msgs) =>
         set((s) => withActiveChat(s, () => ({ messages: msgs }))),
-      patchLastAssistantMessage: (patch) =>
-        set((s) => withActiveChat(s, (_chat, msgs) => {
-          const idx = msgs.findLastIndex((m) => m.role === "assistant")
-          if (idx < 0) return {}
-          const next = msgs.slice()
-          next[idx] = patch(next[idx] as AssistantMessage)
-          return { messages: next }
-        })),
+      patchLastAssistantMessage: (patch, chatId) =>
+        set((s) => {
+          const apply = (msgs: AiMessage[]): AiMessage[] | null => {
+            const idx = msgs.findLastIndex((m) => m.role === "assistant")
+            if (idx < 0) return null
+            const patched = patch(msgs[idx] as AssistantMessage)
+            const next = msgs.slice()
+            if (patched) next[idx] = patched
+            else next.splice(idx, 1)
+            return next
+          }
+          if (chatId === undefined) {
+            return withActiveChat(s, (_chat, msgs) => {
+              const next = apply(msgs)
+              return next ? { messages: next } : {}
+            })
+          }
+          // Pinned target: a stream writes into the chat that started it,
+          // never whichever chat happens to be active now. A deleted chat
+          // drops the event rather than resurrecting or corrupting another.
+          const chat = s.chats[chatId]
+          if (!chat) return {}
+          const next = apply(chat.messages)
+          if (!next) return {}
+          const chats = { ...s.chats, [chatId]: { ...chat, messages: next, updatedAt: Date.now() } }
+          return s.activeChatId === chatId ? { chats, aiMessages: next } : { chats }
+        }),
       clearAiMessages: () =>
         set((s) => withActiveChat(s, () => ({ messages: [] }))),
       setAiRunning: (v) => set({ aiRunning: v }),
@@ -1323,16 +1353,17 @@ export const useStore = create<AppStore>()(
             aiAgent: nextActive ? rest[nextActive].agent : s.aiAgent,
           }
         }),
-      addChatUsage: (turn) =>
+      addChatUsage: (turn, chatId) =>
         set((s) => {
-          if (!s.activeChatId) return {}
-          const chat = s.chats[s.activeChatId]
+          const id = chatId ?? s.activeChatId
+          if (!id) return {}
+          const chat = s.chats[id]
           if (!chat) return {}
           const nextUsage = addUsage(chat.usage ?? EMPTY_USAGE, turn)
           return {
             chats: {
               ...s.chats,
-              [s.activeChatId]: { ...chat, usage: nextUsage, updatedAt: Date.now() },
+              [id]: { ...chat, usage: nextUsage, updatedAt: Date.now() },
             },
           }
         }),

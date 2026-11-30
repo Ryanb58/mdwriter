@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react"
 import { CaretDown, ChatCircle, Plus, Trash } from "@phosphor-icons/react"
 import { useStore, type Chat } from "../../lib/store"
+import { requestConfirm } from "../tree/dndPrompts"
 
 /**
  * Dropdown header that lists this vault's chats. The active chat's title is
@@ -108,6 +109,29 @@ function ChatListMenu({ id, close }: { id: string; close: (refocus: boolean) => 
     deleteChat(chatId)
   }
 
+  // The keyboard shortcut is new (the trash button predates it and stays a
+  // direct click), so a stray Delete keypress must not silently discard a
+  // chat — and stop its agent if it is mid-turn — without asking.
+  const confirming = useRef(false)
+  async function onDeleteKey(chatId: string) {
+    if (confirming.current) return
+    const chat = useStore.getState().chats[chatId]
+    if (!chat) return
+    confirming.current = true
+    try {
+      const ok = await requestConfirm({
+        title: "Delete chat",
+        message: `Delete "${chatLabel(chat)}"? This can't be undone.`,
+        confirmLabel: "Delete",
+        cancelLabel: "Cancel",
+      })
+      if (ok) deleteChat(chatId)
+    } finally {
+      confirming.current = false
+      listRef.current?.focus()
+    }
+  }
+
   function activate(i: number) {
     const key = keys[i]
     if (key === NEW_CHAT) onCreate()
@@ -146,12 +170,11 @@ function ChatListMenu({ id, close }: { id: string; close: (refocus: boolean) => 
       case "Tab":
         close(false)
         return
-      case "Delete":
-      case "Backspace": {
+      case "Delete": {
         const key = keys[current]
         if (key && key !== NEW_CHAT) {
           e.preventDefault()
-          onDelete(key)
+          void onDeleteKey(key)
         }
         return
       }

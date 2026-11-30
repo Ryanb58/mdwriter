@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 import { Profiler } from "react"
-import { act, fireEvent, render, screen } from "@testing-library/react"
+import { act, fireEvent, render, screen, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { EMPTY_USAGE, useStore, type Chat } from "../../../lib/store"
 import { ChatList } from "../ChatList"
+import { DndModals } from "../../tree/DndModals"
+import { usePromptStore } from "../../tree/dndPrompts"
 
 function chat(id: string, title: string, updatedAt: number): Chat {
   return {
@@ -21,6 +23,7 @@ function chat(id: string, title: string, updatedAt: number): Chat {
 
 beforeEach(() => {
   Element.prototype.scrollIntoView = vi.fn()
+  usePromptStore.setState({ confirm: null, collision: null })
   useStore.setState({
     rootPath: "/vault",
     chats: {
@@ -120,10 +123,53 @@ describe("ChatList keyboard + ARIA (5.4-i)", () => {
     expect(document.activeElement).toBe(trigger)
   })
 
-  it("Delete removes the highlighted chat", () => {
-    const { list } = openMenu()
+  // F-AI-3: the keyboard shortcut must confirm before discarding a chat.
+  function openMenuWithModals() {
+    render(<DndModals />)
+    return openMenu()
+  }
+
+  it("Delete asks for confirmation, then removes the highlighted chat", async () => {
+    const { list } = openMenuWithModals()
     fireEvent.keyDown(list, { key: "End" })
     fireEvent.keyDown(list, { key: "Delete" })
+    const dialog = await screen.findByRole("dialog")
+    expect(dialog).toHaveTextContent('Delete "Gamma"?')
+    expect(useStore.getState().chats.c).toBeDefined()
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }))
+    })
     expect(useStore.getState().chats.c).toBeUndefined()
+    expect(screen.queryByRole("dialog")).toBeNull()
+    expect(document.activeElement).toBe(screen.getByRole("listbox", { name: "Chats" }))
+  })
+
+  it("Escape in the confirmation cancels the delete", async () => {
+    const { list } = openMenuWithModals()
+    fireEvent.keyDown(list, { key: "End" })
+    fireEvent.keyDown(list, { key: "Delete" })
+    await screen.findByRole("dialog")
+    await act(async () => {
+      fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" })
+    })
+    expect(screen.queryByRole("dialog")).toBeNull()
+    expect(Object.keys(useStore.getState().chats).sort()).toEqual(["a", "b", "c"])
+  })
+
+  it("Cancel in the confirmation keeps the chat", async () => {
+    const { list } = openMenuWithModals()
+    fireEvent.keyDown(list, { key: "Delete" }) // highlighted: active chat Alpha
+    const dialog = await screen.findByRole("dialog")
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))
+    })
+    expect(useStore.getState().chats.a).toBeDefined()
+  })
+
+  it("Backspace is not a delete shortcut", () => {
+    const { list } = openMenuWithModals()
+    fireEvent.keyDown(list, { key: "Backspace" })
+    expect(screen.queryByRole("dialog")).toBeNull()
+    expect(Object.keys(useStore.getState().chats)).toHaveLength(3)
   })
 })

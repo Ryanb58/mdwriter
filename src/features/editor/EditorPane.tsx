@@ -4,7 +4,10 @@ import { useOpenFile } from "./useOpenFile"
 import { useAutoSave } from "./useAutoSave"
 import { useEditorMode } from "./useEditorMode"
 import { useAutoRename } from "./useAutoRename"
-import { renameOpenDoc } from "./renameOpenDoc"
+import { renameOpenDoc, RenameOpenDocError } from "./renameOpenDoc"
+import { revealPath, loadDirectory } from "../tree/treeLoader"
+import { findNode } from "../tree/findNode"
+import { errorText, showToast } from "../../lib/toast"
 import { buildBreadcrumbTrail, type BreadcrumbFolder } from "./breadcrumbTrail"
 import { countWords, findFrontmatterEnd, getBody, setBody } from "../../lib/doc"
 import { TextAa, Code, NotePencil, FolderOpen, MagnifyingGlass } from "@phosphor-icons/react"
@@ -73,7 +76,7 @@ export function EditorPane() {
       <div className="flex items-center justify-between border-b border-border px-5 py-2.5">
         <div className="flex items-baseline gap-2 min-w-0">
           <FolderBreadcrumb vaultName={vaultName} folders={folders} />
-          <EditableFileName fileName={fileName} />
+          <EditableFileName key={docPath} path={docPath} fileName={fileName} />
         </div>
         <div className="flex items-center gap-3 flex-none">
           <WordCount />
@@ -250,13 +253,9 @@ function FolderBreadcrumb({
   function revealInTree(index: number) {
     const target = folders[index]
     if (!target) return
-    const { toggleFolderExpanded, setSelected } = useStore.getState()
-    // Expand every ancestor up to and including the clicked folder so the
-    // row is actually visible after we select it.
-    for (let i = 0; i <= index; i++) {
-      toggleFolderExpanded(folders[i].path, true)
-    }
-    setSelected(target.path)
+    void revealFolderInTree(target.path).catch((e) =>
+      console.error("breadcrumb reveal failed", e),
+    )
   }
 
   return (
@@ -281,27 +280,79 @@ function FolderBreadcrumb({
   )
 }
 
-function EditableFileName({ fileName }: { fileName: string }) {
+/**
+ * Reveal a folder from the breadcrumb (4.S7). The tree is lazy, so the
+ * ancestors (and the folder itself) may not be loaded yet: `revealPath`
+ * loads and expands every ancestor, then we load + expand the folder and
+ * select it. Bails if the vault changed while a listing was in flight.
+ */
+export async function revealFolderInTree(path: string): Promise<void> {
+  const root = useStore.getState().rootPath
+  if (!root) return
+  const result = await revealPath(path)
+  // `revealPath` reports "missing" for directories (it looks for a file);
+  // only "stale" means the vault moved under us.
+  if (result === "stale" || useStore.getState().rootPath !== root) return
+  const node = findNode(useStore.getState().tree, path)
+  if (node?.kind !== "dir") return
+  if (!node.loaded) {
+    const loaded = await loadDirectory(path)
+    if (loaded === "stale" || useStore.getState().rootPath !== root) return
+  }
+  const { toggleFolderExpanded, setSelected } = useStore.getState()
+  toggleFolderExpanded(path, true)
+  setSelected(path)
+}
+
+/**
+ * Inline rename of the open note. Callers key it on the doc path, so a
+ * file switch mid-edit discards the draft instead of carrying it over; the
+ * path captured when editing began is also re-checked at commit, so a blur
+ * that lands after the switch can never rename the newly opened note (4.S6).
+ */
+export function EditableFileName({ fileName, path }: { fileName: string; path: string }) {
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState("")
+  // Guards against the Enter → unmount → blur double commit, and against a
+  // second commit while the first rename is still in flight.
+  const committing = useRef(false)
+  const editingPath = useRef<string | null>(null)
   const dotIdx = fileName.lastIndexOf(".")
   const stem = dotIdx > 0 ? fileName.slice(0, dotIdx) : fileName
   const ext = dotIdx > 0 ? fileName.slice(dotIdx) : ""
 
   function begin() {
+    if (committing.current) return
+    editingPath.current = path
     setDraft(stem)
     setEditing(true)
   }
 
+  function cancel() {
+    editingPath.current = null
+    setEditing(false)
+  }
+
   async function commit() {
+    const startedFor = editingPath.current
+    if (committing.current || startedFor === null) return
+    editingPath.current = null
     const trimmed = draft.trim()
     setEditing(false)
     if (!trimmed || trimmed === stem) return
+    // The note changed under the input (switch, external move): drop it.
+    if (useStore.getState().openDoc?.path !== startedFor) return
+    committing.current = true
     try {
       await renameOpenDoc(trimmed)
     } catch (e) {
-      // Keep the prior name visible; surface details in the console.
+      if (e instanceof RenameOpenDocError && e.reason === "unchanged") return
       console.error("breadcrumb rename failed", e)
+      showToast(`Couldn't rename: ${e instanceof RenameOpenDocError ? e.message : errorText(e)}`, {
+        kind: "error",
+      })
+    } finally {
+      committing.current = false
     }
   }
 
@@ -313,14 +364,15 @@ function EditableFileName({ fileName }: { fileName: string }) {
         onChange={(e) => setDraft(e.target.value)}
         onBlur={commit}
         onKeyDown={(e) => {
-          if (e.key === "Enter") { e.preventDefault(); commit() }
-          if (e.key === "Escape") { e.preventDefault(); setEditing(false) }
+          if (e.key === "Enter") { e.preventDefault(); void commit() }
+          if (e.key === "Escape") { e.preventDefault(); cancel() }
         }}
         onClick={(e) => e.stopPropagation()}
         aria-label="Rename file"
         title={fileName}
         className="text-[14px] font-medium text-text bg-elevated border border-border-strong rounded px-1 -mx-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent min-w-0"
-        style={{ width: `${Math.max(draft.length + 1, 4)}ch` }}
+        // Grow with the draft but never past the header row.
+        style={{ width: `${Math.max(draft.length + 1, 4)}ch`, maxWidth: "100%" }}
       />
     )
   }

@@ -169,14 +169,17 @@ pub async fn stop_watcher<R: tauri::Runtime>(window: tauri::WebviewWindow<R>) ->
 /// (create + modify + rename for an atomic write), and every copy used to be
 /// forwarded to the frontend, which refreshed once per copy.
 ///
-/// `Access` events are dropped outright: on Linux every write is followed by
-/// an `IN_CLOSE_WRITE` (`Access(Close(Write))`), which never carries a change
-/// that the accompanying `Modify`/`Create` doesn't already report.
+/// `Access` events are dropped — opens, reads, read-only closes never change
+/// anything — with one exception: `Access(Close(Write))` (Linux
+/// `IN_CLOSE_WRITE`) is kept. Usually it only repeats a path the `Modify` in
+/// the same batch already reported (and dedupe folds it away), but a write
+/// through a shared `mmap` raises no `IN_MODIFY` at all: the close is then
+/// the only sign the file changed. Other platforms never emit it.
 fn changed_paths(events: impl IntoIterator<Item = DebouncedEvent>, root: &Path) -> Vec<PathBuf> {
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut paths: Vec<PathBuf> = Vec::new();
     for DebouncedEvent { event, .. } in events {
-        if matches!(event.kind, EventKind::Access(_)) {
+        if is_ignorable_access(&event.kind) {
             continue;
         }
         for p in event.paths {
@@ -189,6 +192,13 @@ fn changed_paths(events: impl IntoIterator<Item = DebouncedEvent>, root: &Path) 
         }
     }
     paths
+}
+
+/// Every `Access` kind except a close-after-write; see [`changed_paths`].
+fn is_ignorable_access(kind: &EventKind) -> bool {
+    use notify::event::{AccessKind, AccessMode};
+    matches!(kind, EventKind::Access(access)
+        if !matches!(access, AccessKind::Close(AccessMode::Write)))
 }
 
 fn should_ignore(path: &Path, root: &Path) -> bool {
@@ -293,19 +303,25 @@ mod tests {
     }
 
     #[test]
-    fn changed_paths_drops_access_events_and_ignored_paths() {
-        use notify::event::{AccessKind, AccessMode, ModifyKind, RemoveKind};
+    fn changed_paths_drops_non_write_access_events_and_ignored_paths() {
+        use notify::event::{AccessKind, AccessMode, DataChange, ModifyKind, RemoveKind};
         let root = Path::new("/vault");
         let events = vec![
-            ev(
-                EventKind::Access(AccessKind::Close(AccessMode::Write)),
-                &["/vault/a.md"],
-            ),
             ev(
                 EventKind::Access(AccessKind::Open(AccessMode::Any)),
                 &["/vault/b.md"],
             ),
+            ev(EventKind::Access(AccessKind::Read), &["/vault/b.md"]),
+            ev(
+                EventKind::Access(AccessKind::Close(AccessMode::Read)),
+                &["/vault/b.md"],
+            ),
+            ev(EventKind::Access(AccessKind::Any), &["/vault/b.md"]),
             ev(EventKind::Modify(ModifyKind::Any), &["/vault/.git/index"]),
+            ev(
+                EventKind::Access(AccessKind::Close(AccessMode::Write)),
+                &["/vault/.git/index"],
+            ),
             ev(EventKind::Remove(RemoveKind::File), &["/vault/gone.md"]),
         ];
         assert_eq!(
@@ -313,12 +329,45 @@ mod tests {
             vec![PathBuf::from("/vault/gone.md")]
         );
 
-        // A batch that is nothing but access/ignored events emits nothing.
-        let quiet = vec![ev(
+        // A batch that is nothing but read-side access/ignored events emits
+        // nothing.
+        let quiet = vec![
+            ev(
+                EventKind::Access(AccessKind::Open(AccessMode::Any)),
+                &["/vault/a.md"],
+            ),
+            ev(
+                EventKind::Access(AccessKind::Close(AccessMode::Read)),
+                &["/vault/a.md"],
+            ),
+        ];
+        assert!(changed_paths(quiet, root).is_empty());
+
+        // A close-after-write is a change: an mmap write emits nothing else.
+        let mmap_write = vec![ev(
             EventKind::Access(AccessKind::Close(AccessMode::Write)),
             &["/vault/a.md"],
         )];
-        assert!(changed_paths(quiet, root).is_empty());
+        assert_eq!(
+            changed_paths(mmap_write, root),
+            vec![PathBuf::from("/vault/a.md")]
+        );
+
+        // The usual write + close-write pair still reports the path once.
+        let write_then_close = vec![
+            ev(
+                EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+                &["/vault/a.md"],
+            ),
+            ev(
+                EventKind::Access(AccessKind::Close(AccessMode::Write)),
+                &["/vault/a.md"],
+            ),
+        ];
+        assert_eq!(
+            changed_paths(write_then_close, root),
+            vec![PathBuf::from("/vault/a.md")]
+        );
     }
 
     #[test]
@@ -413,6 +462,53 @@ mod tests {
 
         std::fs::remove_file(&b).unwrap();
         await_paths(&rx, &[&b], "delete");
+    }
+
+    /// Regression: a write through a shared mmap raises no `IN_MODIFY` on
+    /// Linux, only `IN_CLOSE_WRITE`, so dropping every `Access` event hid the
+    /// edit from the frontend. Driven through python3's `mmap` (std Rust has
+    /// no mmap); skipped with a note where python3 is unavailable.
+    #[test]
+    fn real_watcher_reports_an_mmap_write() {
+        let python = std::process::Command::new("python3")
+            .arg("--version")
+            .output();
+        if !matches!(&python, Ok(out) if out.status.success()) {
+            eprintln!("skipping real_watcher_reports_an_mmap_write: python3 not available");
+            return;
+        }
+        let vault = tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        let a = root.join("a.md");
+        std::fs::write(&a, "orig").unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<PathBuf>>();
+        let root_for_filter = root.clone();
+        let mut debouncer =
+            new_vault_debouncer(move |result: notify_debouncer_full::DebounceEventResult| {
+                if let Ok(events) = result {
+                    let paths = changed_paths(events, &root_for_filter);
+                    if !paths.is_empty() {
+                        let _ = tx.send(paths);
+                    }
+                }
+            })
+            .unwrap();
+        debouncer
+            .watcher()
+            .watch(&root, RecursiveMode::Recursive)
+            .unwrap();
+        settle(&rx);
+
+        let status = std::process::Command::new("python3")
+            .arg("-c")
+            .arg("import mmap,sys\nf=open(sys.argv[1],'r+b')\nm=mmap.mmap(f.fileno(),0)\nm[0:1]=b'X'\nm.flush()\nm.close()\nf.close()")
+            .arg(&a)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "Xrig");
+        await_paths(&rx, &[&a], "mmap write");
     }
 
     #[test]

@@ -79,6 +79,26 @@ describe("markdown slash menu", () => {
     ])
   })
 
+  it("builds the item list once per editor instead of per keystroke (1B9)", () => {
+    const editor = createEditor()
+    const first = getMarkdownSlashMenuItems(editor)
+    expect(getMarkdownSlashMenuItems(editor)).toBe(first)
+    // Filtering for successive queries keeps reading the cached list and
+    // never mutates it.
+    expect(filterMarkdownSlashMenuItems(editor, "h").length).toBeGreaterThan(0)
+    expect(filterMarkdownSlashMenuItems(editor, "checkbox").map((i) => i.key)).toEqual(["check_list"])
+    expect(getMarkdownSlashMenuItems(editor)).toBe(first)
+    expect(first.map((item) => item.key)).toEqual(MARKDOWN_SLASH_KEYS)
+
+    // Another editor gets its own items whose actions target that editor.
+    const other = createEditor()
+    const otherItems = getMarkdownSlashMenuItems(other)
+    expect(otherItems).not.toBe(first)
+    otherItems.find((item) => item.key === "table")?.onItemClick()
+    expect(other.document[0].type).toBe("table")
+    expect(editor.document[0].type).not.toBe("table")
+  })
+
   it("excludes non-Markdown media, emoji, toggles, and Heading 4-6", () => {
     const keys = getMarkdownSlashMenuItems(createEditor()).map((item) => item.key)
 

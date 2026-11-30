@@ -36,7 +36,11 @@ export function linkResolutionState(
   notes: VaultNote[],
   complete: boolean,
 ): LinkResolutionState {
-  if (resolveLinkTarget(target, notes)) return "resolved"
+  return stateFor(resolveLinkTarget(target, notes), complete)
+}
+
+function stateFor(resolved: VaultNote | null, complete: boolean): LinkResolutionState {
+  if (resolved) return "resolved"
   return complete ? "broken" : "unknown"
 }
 
@@ -47,8 +51,9 @@ export function linkDecorationPresentation(
   platform?: string,
   complete = false,
 ) {
+  // Resolve once per link (1B8); the state derives from the same result.
   const resolved = resolveLinkTarget(target, notes)
-  const state = linkResolutionState(target, notes, complete)
+  const state = stateFor(resolved, complete)
   return {
     className: `wikilink wikilink--${state} ${kind}`,
     attributes: {
@@ -243,8 +248,12 @@ export function wikilinkCompletion(
   let dismissedSnapshot: { from: number; to: number; query: string } | null = null
   let lastState: WikilinkCompletionState | null = null
   let emittedNull = false
+  // Bumped on every emit decision so a layout measurement scheduled for an
+  // older trigger can't publish after the trigger moved or closed.
+  let generation = 0
 
   function emit(next: WikilinkCompletionState | null) {
+    generation++
     if (next === null) {
       if (!emittedNull) {
         emittedNull = true
@@ -299,11 +308,28 @@ export function wikilinkCompletion(
         }
         // Any movement past the dismissal point invalidates dismissal.
         dismissedSnapshot = null
-        const coords = view.coordsAtPos(pos)
-        const popupCoords = coords
-          ? { left: coords.left, top: coords.top, bottom: coords.bottom }
-          : null
-        emit({ ...snap, coords: popupCoords })
+        // Reading layout (`coordsAtPos`) inside a plugin update forces a
+        // synchronous reflow on every keystroke (1B9). Defer it to CM's
+        // measure phase, which batches DOM reads before writes. A newer
+        // emit (keystroke, dismissal, trigger closing) invalidates this one.
+        //
+        // While the popup is already open, publish the new range/query right
+        // away (reusing the last coords) so an Enter pressed before the next
+        // frame inserts over the right span; the measure then only re-emits
+        // if the caret actually moved on screen.
+        if (lastState) emit({ ...snap, coords: lastState.coords })
+        const scheduled = ++generation
+        view.requestMeasure({
+          read: (v) => v.coordsAtPos(pos),
+          write: (rect) => {
+            if (scheduled !== generation) return
+            const coords = rect
+              ? { left: rect.left, top: rect.top, bottom: rect.bottom }
+              : null
+            if (lastState && sameCoords(lastState.coords, coords)) return
+            emit({ ...snap, coords })
+          },
+        })
       }
       destroy() {
         emit(null)
@@ -322,6 +348,14 @@ export function wikilinkCompletion(
   }
 
   return { extension, dismiss }
+}
+
+function sameCoords(
+  a: WikilinkCompletionState["coords"],
+  b: WikilinkCompletionState["coords"],
+): boolean {
+  if (a === null || b === null) return a === b
+  return a.left === b.left && a.top === b.top && a.bottom === b.bottom
 }
 
 // Helper for the React popup — pick top matches.

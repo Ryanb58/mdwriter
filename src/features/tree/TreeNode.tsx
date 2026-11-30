@@ -34,6 +34,25 @@ function focusTreeItem(from: HTMLElement, pick: (items: HTMLElement[], i: number
   pick(items, items.indexOf(from))?.focus()
 }
 
+/**
+ * Path of a row that should take keyboard focus when it (re)mounts: a
+ * committed rename re-keys the row under its new path, so the old row (and
+ * the focus it held) unmounts once the tree refreshes.
+ */
+let focusOnMountPath: string | null = null
+
+function focusIsLost(): boolean {
+  const active = document.activeElement
+  return !active || active === document.body
+}
+
+function findTreeItem(scope: ParentNode, path: string): HTMLElement | null {
+  for (const el of scope.querySelectorAll<HTMLElement>('[role="treeitem"][data-path]')) {
+    if (el.dataset.path === path) return el
+  }
+  return null
+}
+
 function TreeNodeViewImpl({
   node, depth = 0, tabFallback = false,
 }: { node: TN; depth?: number; tabFallback?: boolean }) {
@@ -42,6 +61,11 @@ function TreeNodeViewImpl({
   const [draftName, setDraftName] = useState(node.name)
   // Guards the commit/blur/escape triple-fire: exactly one outcome per rename.
   const renameSettled = useRef(true)
+  const rowRef = useRef<HTMLDivElement>(null)
+  // Set when the rename input ends via the keyboard (Enter/Escape) so focus
+  // returns to the row instead of dropping to <body>. A blur-commit (the user
+  // clicked elsewhere) must not steal focus back.
+  const refocusRowAfterRename = useRef(false)
   // Per-row boolean selectors: a selection/expansion change elsewhere must not
   // re-render this row (see the render-count test).
   const isAnchor = useStore((s) => s.selectedPath === node.path)
@@ -76,6 +100,18 @@ function TreeNodeViewImpl({
     }
   }, [renameRequested, renaming, startRename])
 
+  useEffect(() => {
+    if (renaming || !refocusRowAfterRename.current) return
+    refocusRowAfterRename.current = false
+    if (focusIsLost()) rowRef.current?.focus()
+  }, [renaming])
+
+  useEffect(() => {
+    if (focusOnMountPath !== node.path) return
+    focusOnMountPath = null
+    if (focusIsLost()) rowRef.current?.focus()
+  }, [node.path])
+
   function commitRename() {
     if (renameSettled.current) return
     renameSettled.current = true
@@ -87,8 +123,22 @@ function TreeNodeViewImpl({
       showToast(`Couldn't rename: ${invalid}`, { kind: "error" })
       return
     }
-    actions.rename(node.path, name).catch((error) =>
-      showToast(`Couldn't rename "${displayName}": ${errorText(error)}`, { kind: "error" }))
+    const restoreFocus = refocusRowAfterRename.current
+    const scope: ParentNode = rowRef.current?.closest('[role="tree"]') ?? document
+    actions.rename(node.path, name).then(
+      (newPath) => {
+        if (!restoreFocus || typeof newPath !== "string") return
+        const row = findTreeItem(scope, newPath)
+        if (row) {
+          if (focusIsLost()) row.focus()
+        } else {
+          // Not rendered yet: the row focuses itself when it mounts.
+          focusOnMountPath = newPath
+        }
+      },
+      (error) =>
+        showToast(`Couldn't rename "${displayName}": ${errorText(error)}`, { kind: "error" }),
+    )
   }
 
   function cancelRename() {
@@ -244,7 +294,9 @@ function TreeNodeViewImpl({
   return (
     <div role="none">
       <div
+        ref={rowRef}
         role="treeitem"
+        data-path={node.path}
         aria-level={depth + 1}
         aria-expanded={isDir ? expanded : undefined}
         aria-selected={inSelection}
@@ -292,8 +344,14 @@ function TreeNodeViewImpl({
             onChange={(e) => setDraftName(e.target.value)}
             onBlur={commitRename}
             onKeyDown={(e) => {
-              if (e.key === "Enter") commitRename()
-              else if (e.key === "Escape") { e.stopPropagation(); cancelRename() }
+              if (e.key === "Enter") {
+                refocusRowAfterRename.current = true
+                commitRename()
+              } else if (e.key === "Escape") {
+                e.stopPropagation()
+                refocusRowAfterRename.current = true
+                cancelRename()
+              }
             }}
             className="flex-1 min-w-0 bg-elevated border border-border-strong rounded px-1 py-px text-[13px]"
             onClick={(e) => e.stopPropagation()}

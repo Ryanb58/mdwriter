@@ -217,8 +217,13 @@ describe("store no-op actions", () => {
   it("keystroke-frequency setState reads no localStorage once settled", () => {
     persistedStorageForTests.removeItem("mdwriter")
     useStore.setState({ settings: { ...DEFAULT_SETTINGS } })
-    const getItem = vi.spyOn(Storage.prototype, "getItem")
-    const setItem = vi.spyOn(Storage.prototype, "setItem")
+    // The node environment uses test-setup's plain-object shim; a DOM
+    // environment's Storage keeps its methods on the prototype.
+    const owner = (Object.prototype.hasOwnProperty.call(localStorage, "getItem")
+      ? localStorage
+      : Object.getPrototypeOf(localStorage)) as Storage
+    const getItem = vi.spyOn(owner, "getItem")
+    const setItem = vi.spyOn(owner, "setItem")
     for (let i = 0; i < 20; i += 1) useStore.setState({ docRev: i })
     expect(getItem).not.toHaveBeenCalled()
     expect(setItem).not.toHaveBeenCalled()

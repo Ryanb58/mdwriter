@@ -3,7 +3,15 @@ import { act, render, waitFor } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { getShikiHighlighter } from "../../../lib/shikiHighlighter"
-import { MAX_HIGHLIGHT_LINES, SETTLE_MS, ShikiCode } from "../ShikiCode"
+import {
+  exceedsHighlightCap,
+  LONG_LINE_LENGTH,
+  MAX_HIGHLIGHT_LINE_LENGTH,
+  MAX_HIGHLIGHT_LINES,
+  MAX_LONG_LINE_CHARS,
+  SETTLE_MS,
+  ShikiCode,
+} from "../ShikiCode"
 
 /**
  * R1-N4: Shiki tokenizes a whole block at a time, so re-tokenizing on every
@@ -93,5 +101,58 @@ describe("ShikiCode (R1-N4)", () => {
     expect(container.querySelector("code")!.textContent).toBe("let z = 2")
     await waitFor(() => expect(container.querySelectorAll(".shiki-token").length).toBeGreaterThan(1))
     expect(container.querySelector("code")!.textContent).toBe("let z = 2")
+  })
+
+  // SHIKI-F1: Shiki's grammar is ~quadratic in line length; `a`x10,000 on one
+  // line froze the main thread for ~7 s even though it is under the char cap.
+  it("a block with one 10,000-char line renders plain, fast, and never tokenizes", async () => {
+    const hl = await readyHighlighter()
+    const spy = vi.spyOn(hl, "codeToTokens")
+    const code = "const s = 1\n" + "a".repeat(10_000) + "\nconst t = 2"
+    const t0 = performance.now()
+    const { container } = render(<ShikiCode code={code} language="ts" fallback={plain(code)} />)
+    expect(performance.now() - t0).toBeLessThan(500)
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, SETTLE_MS + 50))
+    })
+    expect(spy).not.toHaveBeenCalled()
+    expect(container.querySelectorAll(".shiki-token").length).toBe(0)
+    expect(container.querySelector("code.plain-fallback")!.textContent).toBe(code)
+  })
+
+  it("streaming into a long line switches to plain without tokenizing again", async () => {
+    const hl = await readyHighlighter()
+    let code = "const a = 1"
+    const { container, rerender } = render(<ShikiCode code={code} language="ts" fallback={plain(code)} />)
+    await waitFor(() => expect(container.querySelectorAll(".shiki-token").length).toBeGreaterThan(1))
+    const spy = vi.spyOn(hl, "codeToTokens")
+    code += "\n" + "x".repeat(MAX_HIGHLIGHT_LINE_LENGTH + 1)
+    rerender(<ShikiCode code={code} language="ts" fallback={plain(code)} />)
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, SETTLE_MS + 50))
+    })
+    expect(spy).not.toHaveBeenCalled()
+    expect(container.querySelector("code.plain-fallback")!.textContent).toBe(code)
+  })
+
+  it("exceedsHighlightCap: per-line and aggregate long-line limits", () => {
+    expect(exceedsHighlightCap("a".repeat(MAX_HIGHLIGHT_LINE_LENGTH))).toBe(false)
+    expect(exceedsHighlightCap("a".repeat(MAX_HIGHLIGHT_LINE_LENGTH + 1))).toBe(true)
+    expect(exceedsHighlightCap("x\n" + "a".repeat(MAX_HIGHLIGHT_LINE_LENGTH + 1) + "\ny")).toBe(true)
+    const long = "b".repeat(LONG_LINE_LENGTH)
+    const n = Math.floor(MAX_LONG_LINE_CHARS / LONG_LINE_LENGTH)
+    expect(exceedsHighlightCap(Array(n).fill(long).join("\n"))).toBe(false)
+    expect(exceedsHighlightCap(Array(n + 1).fill(long).join("\n"))).toBe(true)
+    // Short lines don't count toward the long-line budget.
+    expect(exceedsHighlightCap(Array(50).fill("c".repeat(LONG_LINE_LENGTH - 1)).join("\n"))).toBe(false)
+    expect(exceedsHighlightCap("")).toBe(false)
+  })
+
+  it("normal blocks still highlight after the long-line guard", async () => {
+    await readyHighlighter()
+    const code = Array.from({ length: 50 }, (_, i) => `const v${i} = "${"z".repeat(100)}"`).join("\n")
+    const { container } = render(<ShikiCode code={code} language="ts" fallback={plain(code)} />)
+    await waitFor(() => expect(container.querySelectorAll(".shiki-token").length).toBeGreaterThan(50))
+    expect(container.querySelector("code")!.textContent).toBe(code)
   })
 })

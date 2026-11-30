@@ -1,9 +1,13 @@
-import { Fragment, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react"
+import { Fragment, useEffect, useState, type CSSProperties, type ReactNode } from "react"
 import {
+  exceedsTokenizeBudget,
   getShikiHighlighter,
   resolveShikiLanguage,
   SHIKI_DARK_THEME,
   SHIKI_LIGHT_THEME,
+  SHIKI_LONG_LINE_LENGTH,
+  SHIKI_MAX_LINE_LENGTH,
+  SHIKI_MAX_LONG_LINE_CHARS,
   type AppHighlighter,
   type ThemedToken,
 } from "../../lib/shikiHighlighter"
@@ -14,28 +18,105 @@ import {
  *
  * - Only fenced blocks with an explicit, known language are highlighted —
  *   no auto-detection.
- * - Until the grammar arrives (or for unknown languages) the plain
- *   `fallback` renders, so streaming text never blocks on a chunk load.
+ * - The plain `fallback` renders first (and for unknown languages, until the
+ *   grammar arrives, and for blocks over the caps), so a paint never blocks
+ *   on a chunk load or on tokenizing.
  * - Tokens carry both theme colours as CSS variables (`--shiki-dark`,
  *   `--shiki-light`); App.css picks one per app theme.
  * - Output is React elements, never innerHTML.
+ * - Shiki is far slower than highlight.js (~0.5 s for a 400-line TS block),
+ *   so whole-block caps are tight: blocks over `MAX_HIGHLIGHT_LINES` /
+ *   `MAX_HIGHLIGHT_CHARS` stay plain. Within the caps, tokenizing goes through
+ *   a module-level FIFO that runs ONE block per idle slice
+ *   (`requestIdleCallback`, else `setTimeout(0)`), so opening a chat with many
+ *   finished blocks paints plain text at once and colours arrive one block at
+ *   a time instead of freezing the UI for the sum of them.
  * - Tokenizing is whole-block, so it must not run per streamed chunk (that's
- *   quadratic in the block size). Blocks over `MAX_HIGHLIGHT_LINES` /
- *   `MAX_HIGHLIGHT_CHARS` stay plain; smaller blocks re-tokenize only once
- *   the code has stopped changing for `SETTLE_MS` (e.g. the fence closed or
- *   the turn ended). Meanwhile the previous tokens render and the newly
- *   streamed tail is appended as plain text.
+ *   quadratic in the block size). A block re-tokenizes only once the code has
+ *   stopped changing for `SETTLE_MS` (e.g. the fence closed or the turn
+ *   ended). Meanwhile the previous tokens render and the newly streamed tail
+ *   is appended as plain text.
  * - Shiki's tokenizer is roughly quadratic in line length (one unbroken
  *   10,000-char line took ~7 s), so a block with any line over
  *   `MAX_HIGHLIGHT_LINE_LENGTH`, or more than `MAX_LONG_LINE_CHARS` in lines of
  *   `LONG_LINE_LENGTH`+ chars, stays plain too.
  */
-export const MAX_HIGHLIGHT_LINES = 400
-export const MAX_HIGHLIGHT_CHARS = 30_000
-export const MAX_HIGHLIGHT_LINE_LENGTH = 1_500
-export const LONG_LINE_LENGTH = 500
-export const MAX_LONG_LINE_CHARS = 6_000
+export const MAX_HIGHLIGHT_LINES = 200
+export const MAX_HIGHLIGHT_CHARS = 10_000
+export const MAX_HIGHLIGHT_LINE_LENGTH = SHIKI_MAX_LINE_LENGTH
+export const LONG_LINE_LENGTH = SHIKI_LONG_LINE_LENGTH
+export const MAX_LONG_LINE_CHARS = SHIKI_MAX_LONG_LINE_CHARS
 export const SETTLE_MS = 250
+/** Upper bound on how long a queued block waits for an idle slice. */
+export const HIGHLIGHT_IDLE_TIMEOUT_MS = 300
+
+// ---------------------------------------------------------------------------
+// Highlight queue: one tokenization per idle slice, FIFO.
+
+interface HighlightJob {
+  run: () => void
+  cancelled: boolean
+}
+
+const highlightQueue: HighlightJob[] = []
+let sliceScheduled = false
+
+function scheduleSlice() {
+  if (sliceScheduled || highlightQueue.length === 0) return
+  sliceScheduled = true
+  const ric = typeof window !== "undefined" ? window.requestIdleCallback : undefined
+  if (typeof ric === "function") ric.call(window, runSlice, { timeout: HIGHLIGHT_IDLE_TIMEOUT_MS })
+  else setTimeout(runSlice, 0)
+}
+
+function runSlice() {
+  sliceScheduled = false
+  // Drop cancelled jobs (unmounted / code changed), run exactly one live one.
+  let job = highlightQueue.shift()
+  while (job && job.cancelled) job = highlightQueue.shift()
+  if (job) {
+    try {
+      job.run()
+    } catch {
+      /* a failed block stays plain; keep draining the queue */
+    }
+  }
+  scheduleSlice()
+}
+
+/** Queue `run` for a later idle slice; returns a cancel function. */
+function enqueueHighlight(run: () => void): () => void {
+  const job: HighlightJob = { run, cancelled: false }
+  highlightQueue.push(job)
+  scheduleSlice()
+  return () => {
+    job.cancelled = true
+    const i = highlightQueue.indexOf(job)
+    if (i !== -1) highlightQueue.splice(i, 1)
+  }
+}
+
+/** Test hook: jobs waiting for an idle slice. */
+export function pendingHighlightJobCount(): number {
+  return highlightQueue.length
+}
+
+/** Test hook: forget queued jobs and any scheduled slice. */
+export function __resetHighlightQueueForTests() {
+  highlightQueue.length = 0
+  sliceScheduled = false
+}
+
+// ---------------------------------------------------------------------------
+
+interface Highlighted {
+  /** The code that was tokenized. */
+  src: string
+  lang: string
+  tokens: ThemedToken[][]
+  /** The tokens' text, to detect lossy round-trips (e.g. CRLF). */
+  text: string
+}
 
 export function ShikiCode({
   code,
@@ -48,7 +129,7 @@ export function ShikiCode({
 }) {
   const langId = resolveShikiLanguage(language)
   const tooLarge = exceedsHighlightCap(code)
-  // The code last tokenized. Starts at the mount-time code so finished
+  // The code to tokenize next. Starts at the mount-time code so finished
   // messages highlight as soon as the grammar is ready.
   const [settled, setSettled] = useState(code)
   useEffect(() => {
@@ -75,26 +156,43 @@ export function ShikiCode({
     }
   }, [langId])
 
-  const highlighted = useMemo(() => {
-    if (!ready || ready.lang !== langId || exceedsHighlightCap(settled)) return null
-    try {
-      const tokens = ready.hl.codeToTokens(settled, {
-        lang: ready.lang,
-        themes: { dark: SHIKI_DARK_THEME, light: SHIKI_LIGHT_THEME },
-        defaultColor: false,
-      }).tokens
-      return { tokens, text: tokensText(tokens) }
-    } catch {
-      return null
+  const [highlighted, setHighlighted] = useState<Highlighted | null>(null)
+
+  useEffect(() => {
+    if (!ready || ready.lang !== langId || exceedsHighlightCap(settled)) return
+    let live = true
+    const cancel = enqueueHighlight(() => {
+      if (!live) return
+      let next: Highlighted | null = null
+      try {
+        const tokens = ready.hl.codeToTokens(settled, {
+          lang: ready.lang,
+          themes: { dark: SHIKI_DARK_THEME, light: SHIKI_LIGHT_THEME },
+          defaultColor: false,
+        }).tokens
+        next = { src: settled, lang: ready.lang, tokens, text: tokensText(tokens) }
+      } catch {
+        next = null
+      }
+      setHighlighted(next)
+    })
+    return () => {
+      live = false
+      cancel()
     }
   }, [ready, langId, settled])
 
   // Streaming normally appends; show the highlighted prefix plus the plain
-  // tail. Anything else (an edit mid-block, a CRLF-normalized token stream)
-  // falls back to plain text until the next settle.
-  const tail = highlighted && !tooLarge && highlighted.text === settled && code.startsWith(settled)
-    ? code.slice(settled.length)
-    : null
+  // tail. Anything else (an edit mid-block, a CRLF-normalized token stream, a
+  // language switch) falls back to plain text until the next settle.
+  const tail =
+    highlighted &&
+    !tooLarge &&
+    highlighted.lang === langId &&
+    highlighted.text === highlighted.src &&
+    code.startsWith(highlighted.src)
+      ? code.slice(highlighted.src.length)
+      : null
   if (!highlighted || tail === null) return <>{fallback}</>
   const { tokens } = highlighted
   return (
@@ -114,20 +212,14 @@ export function ShikiCode({
   )
 }
 
+const CHAT_BUDGET = {
+  maxChars: MAX_HIGHLIGHT_CHARS,
+  maxLines: MAX_HIGHLIGHT_LINES,
+  maxLineLength: MAX_HIGHLIGHT_LINE_LENGTH,
+}
+
 export function exceedsHighlightCap(code: string): boolean {
-  if (code.length > MAX_HIGHLIGHT_CHARS) return true
-  let lines = 0
-  let longChars = 0
-  // One indexOf pass over the newlines; no split, no per-line strings.
-  for (let start = 0; ; ) {
-    const nl = code.indexOf("\n", start)
-    const end = nl === -1 ? code.length : nl
-    const len = end - start
-    if (++lines > MAX_HIGHLIGHT_LINES || len > MAX_HIGHLIGHT_LINE_LENGTH) return true
-    if (len >= LONG_LINE_LENGTH && (longChars += len) > MAX_LONG_LINE_CHARS) return true
-    if (nl === -1) return false
-    start = nl + 1
-  }
+  return exceedsTokenizeBudget(code, CHAT_BUDGET)
 }
 
 function tokensText(tokens: ThemedToken[][]): string {

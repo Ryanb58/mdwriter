@@ -129,7 +129,9 @@ body {
 /* Selection */
 ::selection {
   background: var(--color-accent-soft);
-  color: var(--color-accent-fg);
+  /* Not accent-fg: that is near-white and vanished on the light theme's pale
+     accent-soft (~1.3:1). --color-text is ~8.8:1 (dark) / ~13.3:1 (light). */
+  color: var(--color-text);
 }
 
 /* Scrollbars — quiet, slim, only on hover */
@@ -144,7 +146,7 @@ body {
   border: 2px solid transparent;
   background-clip: padding-box;
 }
-*:hover > ::-webkit-scrollbar-thumb,
+:hover::-webkit-scrollbar-thumb,
 ::-webkit-scrollbar-thumb:hover {
   background: var(--color-border-strong);
   background-clip: padding-box;
@@ -171,6 +173,20 @@ body {
     outline: none;
     padding: 0;
     margin: 0;
+  }
+
+  /* Keyboard focus ring for controls that don't style their own. Components
+     that set `outline-none` / `focus-visible:ring-*` still win (utilities
+     layer sits above base). Inputs/textareas are left alone: each one draws
+     its own focus treatment (border/ring) and a global outline would double
+     up on them. */
+  button:focus-visible,
+  [role="button"]:focus-visible,
+  a:focus-visible,
+  summary:focus-visible,
+  [tabindex]:not([tabindex="-1"]):focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 1px;
   }
 }
 
@@ -226,7 +242,8 @@ body {
   padding-top: 1.6rem;
   padding-bottom: 0.35rem;
 }
-.bn-editor .bn-block-content[data-content-type="heading"][data-level="1"] {
+/* BlockNote omits data-level on H1, so level 1 is "heading without data-level". */
+.bn-editor .bn-block-content[data-content-type="heading"]:not([data-level]) {
   padding-top: 0.6rem;
   padding-bottom: 0.5rem;
 }
@@ -237,9 +254,10 @@ body {
    controls inside a fixed-height row. Its stock heading heights assume the
    default type scale, so mirror our first-line center instead:
    menu height = (2 * heading top padding) + heading line height.
-   The menu includes data-level="1" even though H1 content omits that attr. */
+   The menu includes data-level="1" even though H1 content omits that attr.
+   H1 top padding is 0.6rem (rule above), so 2 * 0.6rem = 1.2rem. */
 .bn-root .bn-side-menu[data-block-type="heading"][data-level="1"] {
-  height: calc(33.6px + 3.2rem);
+  height: calc(33.6px + 1.2rem);
 }
 .bn-root .bn-side-menu[data-block-type="heading"][data-level="2"] {
   height: calc(26.4px + 3.2rem);
@@ -257,7 +275,7 @@ body {
   }
   .bn-root .bn-side-menu[data-block-type="heading"][data-level="1"] {
     font-size: 28px;
-    height: calc(1cap + 3.2rem);
+    height: calc(1cap + 1.2rem);
   }
   .bn-root .bn-side-menu[data-block-type="heading"][data-level="2"] {
     font-size: 22px;

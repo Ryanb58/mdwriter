@@ -17,11 +17,29 @@ type RevealResult = "found" | "missing" | "stale"
 const inFlight = new Map<string, Promise<LoadResult>>()
 const requestGuards = new DirectoryRequestGuards()
 
+/**
+ * Monotonic sequence of loadDirectory outcomes (listing committed or error
+ * recorded), keyed by `${root}\0${path}`. reloadLoadedDirectories snapshots
+ * the sequence when it starts and, at its single commit, re-applies every
+ * directory a concurrent loadDirectory/refreshDirectories touched after that
+ * point — otherwise the reload's locally built tree would overwrite them
+ * (expanded folder left empty, freshly created file vanishing).
+ */
+let outcomeSeq = 0
+const directoryOutcomes = new Map<string, number>()
+
+function recordOutcome(key: string) {
+  directoryOutcomes.set(key, ++outcomeSeq)
+}
+
 function invalidateDirectoryRequests(root: string) {
   const prefix = `${root}\0`
   requestGuards.invalidateRoot(root)
   for (const key of inFlight.keys()) {
     if (key.startsWith(prefix)) inFlight.delete(key)
+  }
+  for (const key of directoryOutcomes.keys()) {
+    if (key.startsWith(prefix)) directoryOutcomes.delete(key)
   }
 }
 
@@ -55,6 +73,7 @@ export function loadDirectory(path: string): Promise<LoadResult> {
       const tree = replaceDirectory(current.tree, listing)
       if (tree === current.tree) return "missing"
       useStore.setState({ tree })
+      recordOutcome(key)
       return "loaded"
     } catch (error) {
       const current = useStore.getState()
@@ -65,6 +84,7 @@ export function loadDirectory(path: string): Promise<LoadResult> {
         return "stale"
       }
       current.setFolderLoadError(path, errorText(error))
+      recordOutcome(key)
       return "missing"
     } finally {
       const current = useStore.getState()
@@ -136,6 +156,12 @@ function pathDepth(path: string): number {
  * children so they exist in the working tree); all results are applied to a
  * local tree and committed with ONE store write, so the sidebar never renders
  * the intermediate collapsed state or re-renders once per folder.
+ *
+ * loadDirectory is NOT serialized behind the reload (expanding a folder must
+ * not wait for a whole-vault re-list). Instead, the commit merges onto the
+ * current store: any directory a loadDirectory touched after the reload began
+ * keeps that newer listing/error, and loading flags of requests still in
+ * flight survive.
  */
 export async function reloadLoadedDirectories(): Promise<void> {
   await runVaultListingExclusive(async () => {
@@ -145,6 +171,7 @@ export async function reloadLoadedDirectories(): Promise<void> {
     const loaded = loadedDirectoryPaths(state.tree)
     const options = treeOptionsFromSettings(state.settings)
     invalidateDirectoryRequests(root)
+    const startSeq = outcomeSeq
     let tree: TreeNode | null = await ipc.listTree(root, options)
     if (useStore.getState().rootPath !== root) return
 
@@ -179,9 +206,29 @@ export async function reloadLoadedDirectories(): Promise<void> {
       }
     }
 
+    const current = useStore.getState()
+    if (current.rootPath !== root) return
+    const prefix = `${root}\0`
+    const touched: string[] = []
+    for (const [key, seq] of directoryOutcomes) {
+      if (seq > startSeq && key.startsWith(prefix)) touched.push(key.slice(prefix.length))
+    }
+    touched.sort((a, b) => pathDepth(a) - pathDepth(b))
+    for (const path of touched) {
+      const node = findNode(current.tree, path)
+      if (node?.kind === "dir" && node.loaded) tree = replaceDirectory(tree, node)
+      const error = current.folderLoadErrors[path]
+      if (error) errors[path] = error
+      else delete errors[path]
+    }
+    const loadingFolders = new Set<string>()
+    for (const key of inFlight.keys()) {
+      if (key.startsWith(prefix)) loadingFolders.add(key.slice(prefix.length))
+    }
+
     useStore.setState({
       tree,
-      loadingFolders: new Set(),
+      loadingFolders,
       folderLoadErrors: errors,
     })
   })

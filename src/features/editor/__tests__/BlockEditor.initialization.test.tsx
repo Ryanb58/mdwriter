@@ -831,6 +831,40 @@ describe("BlockEditor initialization", () => {
     consoleError.mockRestore()
   })
 
+  it("reveals the host without an unhandled rejection when replaceBlocks throws (4.S17)", async () => {
+    harness.editor.replaceBlocks.mockImplementation(() => {
+      throw new Error("invalid block")
+    })
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {})
+    const onUnhandled = vi.fn()
+    process.on("unhandledRejection", onUnhandled)
+    const onChangeMarkdown = vi.fn()
+    try {
+      const view = render(
+        <BlockEditor initialMarkdown="# Title" onChangeMarkdown={onChangeMarkdown} docKey="/vault/title.md#2" />,
+      )
+      const host = view.container.firstElementChild as HTMLElement
+      await waitFor(() => expect(harness.editor.replaceBlocks).toHaveBeenCalled())
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      })
+      expect(host.style.visibility).toBe("")
+      expect(onUnhandled).not.toHaveBeenCalled()
+      expect(consoleError).toHaveBeenCalled()
+      // Like a parse failure, the half-loaded editor must never export over
+      // the file on a later change.
+      harness.editor.blocksToMarkdownLossy.mockReturnValue("clobber\n")
+      act(() => {
+        void harness.onChange?.()
+      })
+      flushPendingBlockExports()
+      expect(onChangeMarkdown).not.toHaveBeenCalled()
+    } finally {
+      process.off("unhandledRejection", onUnhandled)
+      consoleError.mockRestore()
+    }
+  })
+
   describe("[[ note fetch per popup session (1B8)", () => {
     it("fetches vault notes once while typing 13 characters", async () => {
       harness.fetchVaultNotes.mockResolvedValue([

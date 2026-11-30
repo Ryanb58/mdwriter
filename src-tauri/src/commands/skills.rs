@@ -163,7 +163,10 @@ fn parse_meta(raw: &str, dir_name: &str) -> (String, String) {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let (matter, body) = split_frontmatter(raw);
     let (fm_name, fm_desc) = match matter {
-        Some(m) => frontmatter_name_description(&m, 0).unwrap_or((None, None)),
+        // yaml-rust2's scanner treats NUL as end of input (`is_z`), so the old
+        // loader silently ignored everything from the first NUL on.
+        Some(m) => frontmatter_name_description(m.split('\0').next().unwrap_or(""), 0)
+            .unwrap_or((None, None)),
         None => (None, None),
     };
     let clean = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -216,7 +219,7 @@ enum Scalar {
 /// SKILL.md frontmatter block. Returns `None` wherever the old YAML loader
 /// failed (duplicate keys, a `: ` inside a plain value, unterminated quotes,
 /// bad escapes, stray indentation, …) *and* for YAML features this reader
-/// does not implement (anchors, aliases, tags, `?` keys, top-level flow
+/// does not implement (aliases, multi-line `?` keys, top-level flow
 /// collections) — the caller then ignores the whole block, the same fallback
 /// the old code used for unparsable YAML. Values of other keys are skipped
 /// structurally but not validated.
@@ -236,7 +239,9 @@ fn frontmatter_name_description(
     {
         return None;
     }
-    let mut seen: Vec<KeyId> = Vec::new();
+    // A set, not a Vec: a `contains` scan per key made a file with many
+    // top-level keys quadratic (200k keys took over a minute).
+    let mut seen: HashSet<KeyId> = HashSet::new();
     let (mut name, mut description) = (None, None);
     let mut i = 0;
     while i < lines.len() {
@@ -260,7 +265,32 @@ fn frontmatter_name_description(
         if line.starts_with([' ', '\t']) {
             return None;
         }
-        let (key, after_colon) = parse_key(line)?;
+        // `(line index, text after its ':')` of the value; `None` = null value
+        // whose key ends at line `next_if_null`.
+        let (key, value_at, next_if_null) = match explicit_key(line) {
+            Some(key_text) => {
+                // `? key` on one line, its value (if any) on a following
+                // `: value` line at the same (zero) indentation.
+                let probe = format!("{key_text}:");
+                let (key, rest) = parse_key(&probe)?;
+                if !rest.is_empty() {
+                    return None;
+                }
+                let mut j = i + 1;
+                while j < lines.len() && is_blank_or_comment(lines[j]) && !is_doc_end(lines[j]) {
+                    j += 1;
+                }
+                let value_at = lines
+                    .get(j)
+                    .and_then(|l| explicit_value(l))
+                    .map(|after| (j, after));
+                (key, value_at, j)
+            }
+            None => {
+                let (key, after_colon) = parse_key(line)?;
+                (key, Some((i, after_colon)), i + 1)
+            }
+        };
         if seen.contains(&key) {
             return None;
         }
@@ -269,8 +299,11 @@ fn frontmatter_name_description(
             KeyId::Str(k) if k == "description" => Some(&mut description),
             _ => None,
         };
-        seen.push(key);
-        let (value, next) = parse_value(&lines, i, after_colon, depth)?;
+        seen.insert(key);
+        let (value, next) = match value_at {
+            Some((vi, after_colon)) => parse_value(&lines, vi, after_colon, depth)?,
+            None => (Scalar::NotStr, next_if_null),
+        };
         if let Some(slot) = target {
             *slot = match value {
                 Scalar::Str(s) => Some(s),
@@ -286,10 +319,22 @@ fn frontmatter_name_description(
 /// deeply; anything deeper is treated as unparsable.
 const MAX_DEPTH: usize = 64;
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq, Hash)]
 enum KeyId {
     Str(String),
     Other(String),
+}
+
+/// The key text of a `? key` explicit-key line.
+fn explicit_key(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix('?')?;
+    (rest.is_empty() || rest.starts_with([' ', '\t'])).then(|| rest.trim_matches([' ', '\t']))
+}
+
+/// The text after `:` of the `: value` line that follows a `? key` line.
+fn explicit_value(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix(':')?;
+    (rest.is_empty() || rest.starts_with([' ', '\t'])).then_some(rest)
 }
 
 fn is_blank(line: &str) -> bool {
@@ -1167,6 +1212,12 @@ mod tests {
         ("DIVERGES: invalid YAML after '...'", "---\nname: n\n...\nnot: valid: yaml\n---\nbody line\n", "n", "body line"),
         // DIVERGENCE — old: ("n", "body line") — yaml-rust2 accepted some `: x` lines and rejected others (`: - x`); these are now unsupported and fall back.
         ("DIVERGES: empty-key entry", "---\nname: n\n: odd: value\n---\nbody line\n", "dir", "body line"),
+        ("explicit '? key' / ': value' pair", "---\n? name\n: n\n---\nb\n", "n", "b"),
+        ("explicit key mixed with plain keys", "---\ndescription: d\n? name\n: n\nx: 1\n---\nb\n", "n", "d"),
+        ("explicit key without a value is null", "---\n? name\ndescription: d\n---\nb\n", "dir", "d"),
+        ("explicit key duplicating a plain key is a YAML error", "---\nname: a\n? name\n: n\n---\nb\n", "dir", "b"),
+        ("embedded NUL ends the YAML input", "---\nname: a\u{0}b\n---\nb\n", "a", "b"),
+        ("keys after an embedded NUL are ignored", "---\nname: n\u{0}\ndescription: d\n---\nb\n", "n", "b"),
         ("comment then a deeper line inside a list item is a YAML error", "---\nname: n\nmetadata:\n  - a\n # c\n    deeper\n---\nbody line\n", "dir", "body line"),
         ];
         let mut failures = Vec::new();
@@ -1182,6 +1233,25 @@ mod tests {
             failures.is_empty(),
             "parity failures:\n{}",
             failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn parse_meta_is_linear_in_the_number_of_top_level_keys() {
+        // Regression: duplicate-key detection scanned a Vec per key, so 16k
+        // keys took ~1s and 200k over a minute. Generous bound for slow CI.
+        let mut raw = String::from("---\n");
+        for i in 0..50_000 {
+            raw.push_str(&format!("key{i}: v\n"));
+        }
+        raw.push_str("name: many\n---\nbody");
+        let start = std::time::Instant::now();
+        let got = parse_meta(&raw, "dir");
+        let elapsed = start.elapsed();
+        assert_eq!(got, ("many".to_string(), "body".to_string()));
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "50,000 top-level keys took {elapsed:?}"
         );
     }
 

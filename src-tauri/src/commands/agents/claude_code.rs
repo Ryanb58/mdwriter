@@ -80,7 +80,7 @@ impl Agent for ClaudeCodeAgent {
     }
 
     fn parse_line(&self, line: &str) -> Vec<AiStreamEvent> {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(line) else {
             // Don't silently drop protocol garbage — a malformed line here
             // is the only trace of an agent-side bug or a truncated stream.
             let preview: String = line.chars().take(200).collect();
@@ -88,12 +88,16 @@ impl Agent for ClaudeCodeAgent {
             return Vec::new();
         };
 
+        // The parsed line is owned here, so payloads (tool inputs and results
+        // can be large file contents) are moved out with `take()` rather than
+        // deep-cloned. `take()` on a present key yields exactly what `.cloned()`
+        // did, including an explicit `null`.
         let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match kind {
-            "assistant" => parse_assistant(&value),
-            "user" => parse_tool_result(&value),
+            "assistant" => parse_assistant(&mut value),
+            "user" => parse_tool_result(&mut value),
             "result" => vec![AiStreamEvent::Done {
-                usage: value.get("usage").cloned(),
+                usage: value.get_mut("usage").map(serde_json::Value::take),
             }],
             "system" => Vec::new(), // init events — ignore for now
             _ => Vec::new(),
@@ -120,12 +124,12 @@ fn skill_add_dirs() -> Vec<String> {
     out
 }
 
-fn parse_assistant(value: &serde_json::Value) -> Vec<AiStreamEvent> {
+fn parse_assistant(value: &mut serde_json::Value) -> Vec<AiStreamEvent> {
     let mut events: Vec<AiStreamEvent> = Vec::new();
     let Some(content) = value
-        .get("message")
-        .and_then(|m| m.get("content"))
-        .and_then(|c| c.as_array())
+        .get_mut("message")
+        .and_then(|m| m.get_mut("content"))
+        .and_then(|c| c.as_array_mut())
     else {
         return events;
     };
@@ -134,16 +138,21 @@ fn parse_assistant(value: &serde_json::Value) -> Vec<AiStreamEvent> {
         let block_type = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match block_type {
             "text" => {
-                if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                if let Some(serde_json::Value::String(text)) =
+                    block.get_mut("text").map(serde_json::Value::take)
+                {
                     if !text.is_empty() {
-                        events.push(AiStreamEvent::Text { text: text.to_string() });
+                        events.push(AiStreamEvent::Text { text });
                     }
                 }
             }
             "tool_use" => {
                 let id = block.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let input = block.get("input").cloned().unwrap_or(serde_json::Value::Null);
+                let input = block
+                    .get_mut("input")
+                    .map(serde_json::Value::take)
+                    .unwrap_or_default();
                 events.push(AiStreamEvent::ToolStart { id, name, input });
             }
             _ => {}
@@ -153,12 +162,12 @@ fn parse_assistant(value: &serde_json::Value) -> Vec<AiStreamEvent> {
     events
 }
 
-fn parse_tool_result(value: &serde_json::Value) -> Vec<AiStreamEvent> {
+fn parse_tool_result(value: &mut serde_json::Value) -> Vec<AiStreamEvent> {
     let mut events: Vec<AiStreamEvent> = Vec::new();
     let Some(content) = value
-        .get("message")
-        .and_then(|m| m.get("content"))
-        .and_then(|c| c.as_array())
+        .get_mut("message")
+        .and_then(|m| m.get_mut("content"))
+        .and_then(|c| c.as_array_mut())
     else {
         return events;
     };
@@ -169,7 +178,10 @@ fn parse_tool_result(value: &serde_json::Value) -> Vec<AiStreamEvent> {
         }
         let id = block.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let is_error = block.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
-        let output = block.get("content").cloned().unwrap_or(serde_json::Value::Null);
+        let output = block
+            .get_mut("content")
+            .map(serde_json::Value::take)
+            .unwrap_or_default();
         events.push(AiStreamEvent::ToolResult { id, is_error, output });
     }
 

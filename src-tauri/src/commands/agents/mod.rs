@@ -22,7 +22,7 @@ use crate::state::AppState;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager};
 
 /// Stable identifier for each agent. Frontend uses this string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -414,49 +414,56 @@ pub fn which(binary: &str) -> Option<PathBuf> {
         }
     };
 
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    // Candidates are generated lazily, in priority order (PATH, then the
+    // per-user fallbacks, then the system dirs), and the search stops at the
+    // first hit — so the common case builds one or two paths, not ~20.
+    let path_var = env::var("PATH").ok();
+    let path_dirs = path_var
+        .iter()
+        .flat_map(env::split_paths)
+        // Skip empty / relative PATH entries entirely; only absolute
+        // directories may contribute a candidate.
+        .filter(|dir| !dir.as_os_str().is_empty() && dir.is_absolute());
+    let home = dirs::home_dir();
+    let home_dirs = home
+        .iter()
+        .flat_map(|home| HOME_FALLBACK_DIRS.iter().map(move |sub| home.join(sub)));
+    let system_dirs = SYSTEM_FALLBACK_DIRS.iter().map(PathBuf::from);
 
-    if let Ok(p) = env::var("PATH") {
-        for dir in env::split_paths(&p) {
-            // Skip empty / relative PATH entries entirely; only absolute
-            // directories may contribute a candidate.
-            if dir.as_os_str().is_empty() || !dir.is_absolute() {
-                continue;
-            }
-            candidates.push(dir.join(binary));
-        }
-    }
-
-    if let Some(home) = dirs::home_dir() {
-        for sub in &[
-            ".local/bin",
-            ".claude/local",
-            ".npm-global/bin",
-            ".pnpm-global/bin",
-            ".cargo/bin",
-            ".bun/bin",
-            ".volta/bin",
-            ".mise/installs/node/latest/bin",
-            ".asdf/shims",
-            ".nvm/versions/node",
-        ] {
-            candidates.push(home.join(sub).join(binary));
-        }
-    }
-    for p in &[
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-        "/usr/bin",
-        "/bin",
-    ] {
-        candidates.push(PathBuf::from(p).join(binary));
-    }
-
-    candidates.into_iter().find_map(accept)
+    path_dirs
+        .chain(home_dirs)
+        .chain(system_dirs)
+        .map(|dir| dir.join(binary))
+        .find_map(accept)
 }
 
+/// Per-user install locations `which` falls back to, relative to `$HOME`.
+const HOME_FALLBACK_DIRS: &[&str] = &[
+    ".local/bin",
+    ".claude/local",
+    ".npm-global/bin",
+    ".pnpm-global/bin",
+    ".cargo/bin",
+    ".bun/bin",
+    ".volta/bin",
+    ".mise/installs/node/latest/bin",
+    ".asdf/shims",
+    ".nvm/versions/node",
+];
+
+/// System install locations `which` falls back to.
+const SYSTEM_FALLBACK_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
+
+/// `async` + blocking pool: detection stats a couple of dozen candidate paths
+/// per agent, which on a sync command ran on the main thread during startup.
 #[tauri::command]
-pub fn detect_agents() -> Vec<AgentAvailability> {
+pub async fn detect_agents() -> Result<Vec<AgentAvailability>> {
+    tauri::async_runtime::spawn_blocking(detect_agents_blocking)
+        .await
+        .map_err(|e| AppError::Io(format!("agent detection failed: {e}")))
+}
+
+fn detect_agents_blocking() -> Vec<AgentAvailability> {
     [
         AgentId::ClaudeCode,
         AgentId::Codex,
@@ -466,8 +473,9 @@ pub fn detect_agents() -> Vec<AgentAvailability> {
     ]
     .iter()
     .map(|id| {
-        let implemented = agent_for(*id).is_some();
-        let binary_path = agent_for(*id).and_then(|a| a.detect());
+        let adapter = agent_for(*id);
+        let implemented = adapter.is_some();
+        let binary_path = adapter.and_then(|a| a.detect());
         AgentAvailability {
             id: *id,
             label: id.label().to_string(),
@@ -513,23 +521,44 @@ pub fn detect_agents() -> Vec<AgentAvailability> {
 /// no session" — no window could then stop it. Agent availability is deliberately checked before
 /// the claim but *reported* after it, so `AgentBusy` still wins over "not
 /// implemented" / "binary not found" for a non-owner.
+///
+/// Everything below runs on the blocking pool, not the async worker that
+/// received the command: the scope check canonicalizes, `prepare_agent` stats
+/// PATH candidates, and the spawn binds a loopback port, writes the MCP config
+/// and forks. The whole sequence stays on one thread, so the claim → kill →
+/// spawn ordering argued above is unchanged.
 #[tauri::command]
 pub async fn start_ai_session<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
-    state: State<'_, AppState>,
     agent: AgentId,
     prompt: String,
     vault_path: PathBuf,
     permission_mode: Option<PermissionMode>,
 ) -> Result<()> {
+    let app = window.app_handle().clone();
+    let label = window.label().to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        start_ai_session_blocking(&app, label, agent, &prompt, &vault_path, permission_mode)
+    })
+    .await
+    .map_err(|e| AppError::Io(format!("agent start failed: {e}")))?
+}
+
+fn start_ai_session_blocking<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    label: String,
+    agent: AgentId,
+    prompt: &str,
+    vault_path: &Path,
+    permission_mode: Option<PermissionMode>,
+) -> Result<()> {
     // Scope check first — see the doc comment. The canonical form returned here
     // is what gets used as the cwd, so the spawn can't be talked into a
     // different directory than the one that was validated.
-    let vault_path = state
-        .get_or_create(window.label())
-        .ensure_within_active_vault(&vault_path)?;
-    let app = window.app_handle().clone();
-    let label = window.label().to_string();
+    let vault_path = app
+        .state::<AppState>()
+        .get_or_create(&label)
+        .ensure_within_active_vault(vault_path)?;
 
     // Resolve the adapter and its binary *before* the claim, so that nothing
     // between the claim and `kill_running` can fail. Side-effect free: it only
@@ -538,7 +567,7 @@ pub async fn start_ai_session<R: tauri::Runtime>(
 
     let claim = app
         .state::<AgentSession>()
-        .try_claim(&label, &|owner| window_is_live(&app, owner));
+        .try_claim(&label, &|owner| window_is_live(app, owner));
     let (adapter, binary) = match (claim, prepared) {
         // Re-entry from the owning window keeps the old behavior: this window's
         // previous turn is taken over (killed) by its next one.
@@ -563,11 +592,19 @@ pub async fn start_ai_session<R: tauri::Runtime>(
         // running, and releasing here would let another window claim the lock
         // and kill that live subprocess.
         (Claim::Reentrant, Err(e)) => return Err(e),
-        (Claim::Busy { owner_label }, _) => return Err(busy_error(&app, owner_label)),
+        (Claim::Busy { owner_label }, _) => return Err(busy_error(app, owner_label)),
     };
 
-    let started =
-        spawn_claimed_session(&app, &label, agent, adapter, binary, &prompt, &vault_path, permission_mode);
+    let started = spawn_claimed_session(
+        app,
+        &label,
+        agent,
+        adapter,
+        binary,
+        prompt,
+        &vault_path,
+        permission_mode,
+    );
     if started.is_err() {
         // Everything in there runs after `kill_running`, so whatever we owned is
         // already dead: nothing is running under our name and the lock must go
@@ -605,8 +642,8 @@ fn spawn_claimed_session<R: tauri::Runtime>(
     vault_path: &Path,
     permission_mode: Option<PermissionMode>,
 ) -> Result<()> {
-    use std::io::{BufRead, BufReader};
     use std::process::{Command as StdCommand, Stdio};
+    use std::sync::mpsc;
     use std::sync::Arc;
     use std::thread;
 
@@ -689,18 +726,21 @@ fn spawn_claimed_session<R: tauri::Runtime>(
     *app.state::<AgentSession>().process.lock().unwrap() = Some(child_arc.clone());
     *app.state::<AgentSession>().broker.lock().unwrap() = broker.clone();
 
+    // Both readers hold a clone of `drained_tx` and drop it when their pipe
+    // hits EOF; the waiter learns "all output has been emitted" from the
+    // channel disconnecting. See `wait_for_session_end`.
+    let (drained_tx, drained_rx) = mpsc::channel::<()>();
+
     // stdout reader: parse each line and emit normalized events, addressed to
     // the window that owns the session (see `emit_stream`).
     let app_stdout = app.clone();
     let label_stdout = label.to_string();
-    thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
-            if line.trim().is_empty() { continue; }
-            for ev in adapter.parse_line(&line) {
-                emit_stream(&app_stdout, &label_stdout, ev);
-            }
+    spawn_line_reader(stdout, drained_tx.clone(), move |line| {
+        if line.trim().is_empty() {
+            return;
+        }
+        for ev in adapter.parse_line(&line) {
+            emit_stream(&app_stdout, &label_stdout, ev);
         }
     });
 
@@ -708,24 +748,22 @@ fn spawn_claimed_session<R: tauri::Runtime>(
     // common slow-stdin warning since we already redirected stdin to null.
     let app_stderr = app.clone();
     let label_stderr = label.to_string();
-    thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
-            let trimmed = line.trim();
-            if trimmed.is_empty() { continue; }
-            if trimmed.starts_with("Warning:") { continue; }
-            log::warn!("agent stderr: {trimmed}");
-            emit_stream(
-                &app_stderr,
-                &label_stderr,
-                AiStreamEvent::Error { message: line },
-            );
+    spawn_line_reader(stderr, drained_tx, move |line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("Warning:") {
+            return;
         }
+        log::warn!("agent stderr: {trimmed}");
+        emit_stream(
+            &app_stderr,
+            &label_stderr,
+            AiStreamEvent::Error { message: line },
+        );
     });
 
-    // Waiter: poll try_wait so we don't hold the child mutex across a blocking
-    // wait — otherwise stop_ai_session can't kill while we're waiting.
+    // Waiter: never holds the child mutex across a blocking wait — otherwise
+    // stop_ai_session couldn't kill while we're waiting. Emits `Done` only
+    // after the readers have drained, so no output can arrive after it.
     // Also tears the broker down so any pending approval cards resolve as
     // deny whether the subprocess exited cleanly or crashed mid-turn.
     let app_wait = app.clone();
@@ -733,17 +771,7 @@ fn spawn_claimed_session<R: tauri::Runtime>(
     let child_for_wait = child_arc.clone();
     let broker_for_wait = broker.clone();
     thread::spawn(move || {
-        let exit_code: Option<i32> = loop {
-            {
-                let mut guard = child_for_wait.lock().unwrap();
-                match guard.try_wait() {
-                    Ok(Some(status)) => break status.code(),
-                    Ok(None) => {} // still running
-                    Err(_) => break None,
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        };
+        let exit_code = wait_for_session_end(&child_for_wait, &drained_rx);
         log::info!("agent session exited (code: {exit_code:?})");
         if let Some(b) = &broker_for_wait { b.shutdown(); }
         // A newer session may have taken over while this child was being
@@ -771,6 +799,85 @@ fn spawn_claimed_session<R: tauri::Runtime>(
     });
 
     Ok(())
+}
+
+/// How long the waiter parks on the readers before checking whether the child
+/// has exited anyway. Normally irrelevant: the pipes close the instant the
+/// child exits and the waiter wakes straight away. It only bounds the case
+/// where a grandchild inherited the pipes and holds them open.
+const EXIT_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// Once the child has exited, how long to still wait for the readers to drain
+/// before emitting `Done` regardless — a grandchild holding a pipe must not be
+/// able to stall the end of the turn forever.
+const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Backoff for the rare case where both pipes closed but the child is still
+/// running (it closed its own stdio, or is a moment from being reapable).
+const POST_EOF_POLL_MIN: std::time::Duration = std::time::Duration::from_millis(5);
+const POST_EOF_POLL_MAX: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Read `stream` line by line on its own thread, handing each line to
+/// `on_line`. The thread owns `drained` and drops it when the stream ends, which
+/// is how [`wait_for_session_end`] knows every line has been handled.
+fn spawn_line_reader<Rd, F>(
+    stream: Rd,
+    drained: std::sync::mpsc::Sender<()>,
+    mut on_line: F,
+) -> std::thread::JoinHandle<()>
+where
+    Rd: std::io::Read + Send + 'static,
+    F: FnMut(String) + Send + 'static,
+{
+    use std::io::{BufRead, BufReader};
+    std::thread::spawn(move || {
+        let _drained = drained;
+        for line in BufReader::new(stream).lines() {
+            let Ok(line) = line else { break };
+            on_line(line);
+        }
+    })
+}
+
+/// Block until the session is over: the child has exited *and* its output has
+/// been drained (every `Sender` handed to [`spawn_line_reader`] dropped).
+/// Returns the exit code.
+///
+/// Draining first is what keeps `Done` last. The old waiter polled `try_wait`
+/// every 50ms and emitted `Done` as soon as the child was reapable, while the
+/// stdout reader could still be working through buffered output — the frontend
+/// then rendered text *after* the turn had ended. Parking on the reader channel
+/// also removes the 50ms wake-ups for the whole length of a turn.
+///
+/// The child mutex is only ever held for a non-blocking `try_wait`, so
+/// `stop_ai_session` can always get in to kill.
+fn wait_for_session_end(
+    child: &Mutex<std::process::Child>,
+    drained: &std::sync::mpsc::Receiver<()>,
+) -> Option<i32> {
+    use std::sync::mpsc::RecvTimeoutError;
+
+    let mut readers_done = false;
+    let mut backoff = POST_EOF_POLL_MIN;
+    let exit_code = loop {
+        if readers_done {
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(POST_EOF_POLL_MAX);
+        } else if let Err(RecvTimeoutError::Disconnected) =
+            drained.recv_timeout(EXIT_CHECK_INTERVAL)
+        {
+            readers_done = true;
+        }
+        match child.lock().unwrap().try_wait() {
+            Ok(Some(status)) => break status.code(),
+            Ok(None) => {} // still running
+            Err(_) => break None,
+        }
+    };
+    if !readers_done {
+        // Exited while a pipe is still open: usually the readers are just a
+        // moment behind; a grandchild holding the pipe is cut off by the grace.
+        let _ = drained.recv_timeout(DRAIN_GRACE);
+    }
+    exit_code
 }
 
 /// Stop the running session — but only if this window owns it.
@@ -1060,5 +1167,125 @@ mod tests {
         );
         // And it is the final positional, after the `--` option terminator.
         assert_eq!(cmd.args.last().map(String::as_str), Some(nasty));
+    }
+
+    // ---- waiter: Done only after the output has drained -------------------
+
+    use std::process::{Command as StdCommand, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// Spawn `script` under `sh` with both pipes wired to `spawn_line_reader`,
+    /// the stdout reader deliberately slow. Returns the child, the drain
+    /// receiver and the stdout lines seen so far.
+    fn spawn_scripted(
+        script: &str,
+        per_line_delay: Duration,
+    ) -> (
+        Mutex<std::process::Child>,
+        mpsc::Receiver<()>,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        let mut child = StdCommand::new("/bin/sh")
+            .args(["-c", script])
+            // Pinned: other tests in this module temporarily rewrite PATH.
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("sh spawns");
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::channel();
+        let sink = Arc::clone(&seen);
+        spawn_line_reader(stdout, tx.clone(), move |line| {
+            std::thread::sleep(per_line_delay);
+            sink.lock().unwrap().push(line);
+        });
+        spawn_line_reader(stderr, tx, |_| {});
+        (Mutex::new(child), rx, seen)
+    }
+
+    #[test]
+    fn the_session_end_waits_for_buffered_output_to_be_emitted() {
+        // The child writes everything into the pipe buffer and exits at once;
+        // the reader then needs ~0.5s to work through it. The old waiter
+        // declared the session over ~50ms after exit, i.e. with most of these
+        // lines still unemitted — which put them *after* `Done` in the UI.
+        let (child, drained, seen) = spawn_scripted(
+            "i=0; while [ $i -lt 400 ]; do echo line$i; i=$((i+1)); done",
+            Duration::from_millis(1),
+        );
+
+        let code = wait_for_session_end(&child, &drained);
+
+        assert_eq!(code, Some(0));
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            400,
+            "Done would have been emitted before the output drained"
+        );
+        assert_eq!(seen.last().map(String::as_str), Some("line399"));
+    }
+
+    #[test]
+    fn a_grandchild_holding_the_pipe_cannot_stall_the_session_end() {
+        // `sleep` inherits stdout and outlives the shell, so the pipe stays open
+        // after the child we track has exited. The turn must still end.
+        let (child, drained, _seen) = spawn_scripted("sleep 8 & echo started", Duration::ZERO);
+
+        let started = Instant::now();
+        let code = wait_for_session_end(&child, &drained);
+
+        assert_eq!(code, Some(0));
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "waiter stalled on a grandchild's pipe for {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn the_waiter_never_blocks_a_kill() {
+        // stop_ai_session kills through the same mutex the waiter checks.
+        let (child, drained, _seen) = spawn_scripted("exec sleep 30", Duration::ZERO);
+        let child = Arc::new(child);
+        let waiter = {
+            let child = Arc::clone(&child);
+            std::thread::spawn(move || wait_for_session_end(&child, &drained))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+
+        let started = Instant::now();
+        child
+            .lock()
+            .unwrap()
+            .kill()
+            .expect("kill reaches the child");
+        let code = waiter.join().unwrap();
+
+        assert_eq!(code, None, "a signalled child has no exit code");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn which_prefers_path_over_the_fallback_dirs() {
+        // Laziness must not reorder the search: PATH still wins.
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("sh");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+
+        let saved = std::env::var_os("PATH");
+        std::env::set_var("PATH", tmp.path());
+        let found = which("sh");
+        match saved {
+            Some(p) => std::env::set_var("PATH", p),
+            None => std::env::remove_var("PATH"),
+        }
+
+        assert_eq!(found, Some(bin));
     }
 }

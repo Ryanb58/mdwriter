@@ -20,10 +20,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
-use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tiny_http::{Header, Method, Response, Server};
 
@@ -83,7 +83,11 @@ pub struct ClaudeCodeMcpBroker {
     /// thread holds clones of these.
     pending: PendingMap,
     allowlist: Allowlist,
-    shutdown_flag: Arc<Mutex<bool>>,
+    shutdown_flag: Arc<AtomicBool>,
+    /// The acceptor thread owns the only strong reference, so the listening
+    /// socket closes as soon as that thread exits. Held weakly here just to
+    /// `unblock()` the acceptor's `recv()` on shutdown.
+    server: Weak<Server>,
 }
 
 impl ClaudeCodeMcpBroker {
@@ -121,7 +125,9 @@ impl ClaudeCodeMcpBroker {
 
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let allowlist: Allowlist = Arc::new(Mutex::new(Vec::new()));
-        let shutdown_flag = Arc::new(Mutex::new(false));
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let server = Arc::new(server);
+        let server_weak = Arc::downgrade(&server);
 
         let app_for_thread = app.clone();
         let pending_for_thread = pending.clone();
@@ -150,6 +156,7 @@ impl ClaudeCodeMcpBroker {
             pending,
             allowlist,
             shutdown_flag,
+            server: server_weak,
         })
     }
 
@@ -195,7 +202,12 @@ impl PermissionBroker for ClaudeCodeMcpBroker {
 
     fn shutdown(&self) {
         log::debug!("permission broker for window {} shutting down", self.owner_label);
-        *self.shutdown_flag.lock().unwrap() = true;
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        // Wake the acceptor out of its blocking `recv()`. tiny_http queues the
+        // unblock, so it is not lost if the acceptor isn't parked yet.
+        if let Some(server) = self.server.upgrade() {
+            server.unblock();
+        }
         let drained: Vec<(String, Sender<Decision>)> =
             self.pending.lock().unwrap().drain().collect();
         for (id, tx) in drained {
@@ -220,47 +232,54 @@ impl Drop for ClaudeCodeMcpBroker {
 }
 
 fn run_acceptor<R: tauri::Runtime>(
-    server: Server,
+    server: Arc<Server>,
     app: AppHandle<R>,
     pending: PendingMap,
     allowlist: Allowlist,
-    shutdown_flag: Arc<Mutex<bool>>,
+    shutdown_flag: Arc<AtomicBool>,
     token: String,
     owner_label: String,
 ) {
-    // recv_timeout lets us poll the shutdown flag without a separate
-    // wakeup channel. 50ms is fast enough that shutdown feels instant.
+    // Blocks in `recv()` until a request arrives or `shutdown` unblocks it —
+    // no periodic wake-ups for the length of the session (this used to poll
+    // with a 50ms `recv_timeout`).
     loop {
-        if *shutdown_flag.lock().unwrap() { break; }
-        let request = match server.recv_timeout(Duration::from_millis(50)) {
-            Ok(Some(r)) => r,
-            Ok(None) => continue,
+        if shutdown_flag.load(Ordering::SeqCst) {
+            break;
+        }
+        let request = match server.recv() {
+            Ok(r) => r,
             Err(_) => break,
         };
+        if shutdown_flag.load(Ordering::SeqCst) {
+            break;
+        }
+        // Probes with the wrong route or no valid token are answered right
+        // here: everything needed is already parsed, no body is read, and the
+        // tiny response can't block. Only authenticated requests — which may
+        // park for minutes waiting on the user — get a thread of their own.
+        if let Some(rejection) = precheck(&request, &token) {
+            let _ = request.respond(rejection);
+            continue;
+        }
         let app = app.clone();
         let pending = pending.clone();
         let allowlist = allowlist.clone();
-        let token = token.clone();
         let owner_label = owner_label.clone();
         thread::spawn(move || {
-            handle_request(request, app, pending, allowlist, token, owner_label);
+            handle_request(request, app, pending, allowlist, owner_label);
         });
     }
 }
 
-fn handle_request<R: tauri::Runtime>(
-    mut request: tiny_http::Request,
-    app: AppHandle<R>,
-    pending: PendingMap,
-    allowlist: Allowlist,
-    token: String,
-    owner_label: String,
-) {
-    // Route + method check first so we can fast-reject bad probes
-    // before we touch the body.
+/// Route, method and bearer-token checks — everything that can reject a
+/// request without reading its body. `None` means "authorized, go ahead".
+fn precheck(
+    request: &tiny_http::Request,
+    token: &str,
+) -> Option<Response<std::io::Cursor<Vec<u8>>>> {
     if request.method() != &Method::Post || request.url() != "/permission" {
-        let _ = request.respond(Response::from_string("not found").with_status_code(404));
-        return;
+        return Some(Response::from_string("not found").with_status_code(404));
     }
 
     // Bearer-token auth. tiny_http exposes headers as a slice.
@@ -269,10 +288,19 @@ fn handle_request<R: tauri::Runtime>(
             && h.value.as_str().trim_start_matches("Bearer ").trim() == token
     });
     if !authorized {
-        let _ = request.respond(Response::from_string("unauthorized").with_status_code(401));
-        return;
+        return Some(Response::from_string("unauthorized").with_status_code(401));
     }
+    None
+}
 
+/// Serve one request that already passed [`precheck`].
+fn handle_request<R: tauri::Runtime>(
+    mut request: tiny_http::Request,
+    app: AppHandle<R>,
+    pending: PendingMap,
+    allowlist: Allowlist,
+    owner_label: String,
+) {
     let mut body = String::new();
     if request.as_reader().take(MAX_BODY_BYTES).read_to_string(&mut body).is_err() {
         let _ = request.respond(Response::from_string("bad body").with_status_code(400));
@@ -303,11 +331,18 @@ fn handle_request<R: tauri::Runtime>(
     let (tx, rx) = mpsc::channel::<Decision>();
     pending.lock().unwrap().insert(id.clone(), tx);
 
+    // `wire` is not needed past this point: move its payload into the event
+    // instead of cloning it (tool inputs can carry whole file contents).
+    let WireRequest {
+        tool,
+        input,
+        tool_use_id,
+    } = wire;
     let event = PermissionEvent {
         id: id.clone(),
-        tool: wire.tool.clone(),
-        input: wire.input.clone(),
-        tool_use_id: wire.tool_use_id.clone(),
+        tool,
+        input,
+        tool_use_id,
     };
     emit_permission_request(&app, &owner_label, &event);
 
@@ -417,15 +452,16 @@ fn generate_token() -> String {
     out
 }
 
+/// Process-wide sequence for permission request ids.
+static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Unique per process. Ids used to be wall-clock nanoseconds, which collide
+/// when Claude Code fans out parallel tool calls (clock granularity is often
+/// coarser than a nanosecond) — and a collision overwrites the first call's
+/// pending sender, stranding it until the session ends.
 fn generate_request_id() -> String {
-    format!(
-        "req-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0),
-    )
+    let n = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    format!("req-{}-{n}", std::process::id())
 }
 
 #[cfg(test)]
@@ -535,6 +571,117 @@ mod tests {
         // Stop the acceptor thread before the test ends; `Drop` also removes the
         // generated mcp-config directory.
         broker.shutdown();
+    }
+
+    #[test]
+    fn request_ids_are_unique_across_parallel_callers() {
+        // Parallel tool calls in one turn each park a sender under their id;
+        // two equal ids means one sender silently replaces the other.
+        let handles: Vec<_> = (0..16)
+            .map(|_| thread::spawn(|| (0..500).map(|_| generate_request_id()).collect::<Vec<_>>()))
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for handle in handles {
+            for id in handle.join().unwrap() {
+                assert!(seen.insert(id.clone()), "duplicate request id {id}");
+            }
+        }
+        assert_eq!(seen.len(), 16 * 500);
+    }
+
+    /// Send one raw HTTP request to the broker and return the whole response.
+    fn http(port: u16, request: &str) -> String {
+        use std::io::Write;
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    /// The app is returned so it outlives the broker's `AppHandle`.
+    fn spawn_test_broker() -> (tauri::App<tauri::test::MockRuntime>, ClaudeCodeMcpBroker) {
+        let app = tauri::test::mock_app();
+        let broker = ClaudeCodeMcpBroker::spawn(
+            app.handle().clone(),
+            PathBuf::from("/nonexistent/mdwriter"),
+            "w-test".to_string(),
+        )
+        .expect("the broker binds a loopback port");
+        (app, broker)
+    }
+
+    #[test]
+    fn probes_are_rejected_without_a_handler_thread() {
+        let (_app, broker) = spawn_test_broker();
+
+        let wrong_route = http(
+            broker.port,
+            "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        );
+        assert!(wrong_route.starts_with("HTTP/1.1 404"), "{wrong_route}");
+
+        let no_token = http(
+            broker.port,
+            "POST /permission HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        );
+        assert!(no_token.starts_with("HTTP/1.1 401"), "{no_token}");
+
+        let wrong_token = http(
+            broker.port,
+            "POST /permission HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer nope\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        );
+        assert!(wrong_token.starts_with("HTTP/1.1 401"), "{wrong_token}");
+        assert!(broker.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_authorized_request_parks_until_the_ui_answers() {
+        let (_app, broker) = spawn_test_broker();
+        let port = broker.port;
+        let request = format!(
+            "POST /permission HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{{\"tool\":\"Bash\"}}",
+            broker.token
+        );
+        let client = thread::spawn(move || http(port, &request));
+
+        // Wait for the handler thread to register the pending request.
+        let id = (0..200)
+            .find_map(|_| {
+                let id = broker.pending.lock().unwrap().keys().next().cloned();
+                if id.is_none() {
+                    thread::sleep(std::time::Duration::from_millis(10));
+                }
+                id
+            })
+            .expect("the authorized request never reached the pending map");
+        assert!(broker.respond(Decision::allow(id)));
+
+        let response = client.join().unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains(r#""decision":"allow""#), "{response}");
+    }
+
+    #[test]
+    fn shutdown_stops_the_acceptor_and_closes_the_port() {
+        // The acceptor parks in a blocking `recv()` now; shutdown has to wake it,
+        // and its exit is what drops the server and frees the port.
+        let (_app, broker) = spawn_test_broker();
+        let port = broker.port;
+        broker.shutdown();
+        drop(broker);
+
+        let closed = (0..200).any(|_| {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+                return true;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+            false
+        });
+        assert!(
+            closed,
+            "the broker's port was still accepting after shutdown"
+        );
     }
 
     /// Allowlist short-circuit: when a rule matches, the broker resolves

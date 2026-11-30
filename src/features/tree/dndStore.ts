@@ -30,7 +30,9 @@ export const useDndStore = create<DndState>((set) => ({
     set({ active: true, source: { kind: "internal", paths }, dropTarget: null }),
   beginExternalDrag: () =>
     set({ active: true, source: { kind: "external" }, dropTarget: null }),
-  setDropTarget: (path) => set({ dropTarget: path }),
+  // Return the same state when unchanged so dragover (fires ~60Hz) does not
+  // notify every subscriber.
+  setDropTarget: (path) => set((s) => (s.dropTarget === path ? s : { dropTarget: path })),
   end: () => set({ active: false, source: null, dropTarget: null }),
 }))
 

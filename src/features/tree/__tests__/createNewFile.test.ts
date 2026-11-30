@@ -3,9 +3,11 @@ import { describe, it, expect, vi, beforeEach } from "vitest"
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
 }))
+vi.mock("../../watcher/useExternalChanges", () => ({ noteSelfWrite: vi.fn() }))
 
 import { invoke } from "@tauri-apps/api/core"
-import { createNewFile } from "../useTreeActions"
+import { createNewFile, useTreeActions } from "../useTreeActions"
+import { noteSelfWrite } from "../../watcher/useExternalChanges"
 import { useStore } from "../../../lib/store"
 
 const minimalTree = { kind: "dir" as const, name: "vault", path: "/vault", children: [] }
@@ -69,5 +71,31 @@ describe("createNewFile", () => {
       message: expect.stringContaining("permission denied"),
     })
     expect(createCalls).toBe(1)
+  })
+
+  it("notes every create candidate as a self-write before creating it", async () => {
+    vi.mocked(noteSelfWrite).mockReset()
+    let n = 0
+    mockInvoke((cmd, args) => {
+      if (cmd === "create_file" || cmd === "create_dir") {
+        n += 1
+        const p = (args as { path: string }).path
+        if (cmd === "create_file" && n === 1) throw { kind: "Io", message: `already exists: ${p}` }
+        return undefined
+      }
+      if (cmd === "list_tree") return minimalTree
+      return undefined
+    })
+    await createNewFile("/vault")
+    await useTreeActions().newFolder("/vault")
+    expect(vi.mocked(noteSelfWrite).mock.calls.map(([p]) => p)).toEqual([
+      "/vault/untitled.md",
+      "/vault/untitled 2.md",
+      "/vault/untitled folder",
+    ])
+  })
+
+  it("useTreeActions returns a stable object", () => {
+    expect(useTreeActions()).toBe(useTreeActions())
   })
 })

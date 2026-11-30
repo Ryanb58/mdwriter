@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react"
+import { useId, useRef, useState } from "react"
 import { X } from "@phosphor-icons/react"
 import { useStore } from "../../lib/store"
+import { useFocusTrap } from "../../layout/useFocusTrap"
 
 type Props = {
   chatId: string
@@ -15,17 +16,18 @@ export function SystemPromptModal({ chatId, onClose }: Props) {
   const chat = useStore((s) => s.chats[chatId])
   const setChatSystemPrompt = useStore((s) => s.setChatSystemPrompt)
   const [draft, setDraft] = useState(chat?.systemPrompt ?? "")
+  // If the active chat switches while the modal is open, the draft must
+  // follow it — otherwise Save would write chat A's text into chat B.
+  const [draftFor, setDraftFor] = useState(chatId)
+  if (draftFor !== chatId) {
+    setDraftFor(chatId)
+    setDraft(chat?.systemPrompt ?? "")
+  }
 
-  useEffect(() => {
-    function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        e.preventDefault()
-        onClose()
-      }
-    }
-    document.addEventListener("keydown", onKey)
-    return () => document.removeEventListener("keydown", onKey)
-  }, [onClose])
+  const cardRef = useRef<HTMLDivElement>(null)
+  const titleId = useId()
+  // `chat` missing renders nothing, so the trap is only live with a dialog.
+  useFocusTrap(cardRef, Boolean(chat), onClose)
 
   if (!chat) return null
 
@@ -39,9 +41,15 @@ export function SystemPromptModal({ chatId, onClose }: Props) {
       className="fixed inset-0 z-[200] flex items-center justify-center bg-black/40 backdrop-blur-[1px]"
       onMouseDown={(e) => { if (e.target === e.currentTarget) onClose() }}
     >
-      <div className="w-[min(560px,90vw)] flex flex-col rounded-lg border border-border-strong bg-surface shadow-2xl">
+      <div
+        ref={cardRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        className="w-[min(560px,90vw)] flex flex-col rounded-lg border border-border-strong bg-surface shadow-2xl"
+      >
         <header className="flex items-center justify-between gap-2 border-b border-border px-4 py-2.5">
-          <span className="text-[12px] font-medium text-text">Chat instructions</span>
+          <span id={titleId} className="text-[12px] font-medium text-text">Chat instructions</span>
           <button
             type="button"
             onClick={onClose}

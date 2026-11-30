@@ -132,21 +132,27 @@ const VOID_RAW_BLOCK_TAGS = new Set([
 export function detectMarkdownRisks(body: string): MarkdownRisk[] {
   const source = body.replace(/\r\n?/g, "\n")
   const found = new Set<MarkdownRiskCode>()
-  const chars = [...source]
+  // UTF-16 code units, not code points: every offset below (`linesOf`,
+  // regex indices, `String#indexOf`) is a UTF-16 offset, so indexing a
+  // code-point array with them drifts by one per astral character (emoji)
+  // and masks the wrong region. A typed array also avoids allocating one
+  // string per character and the cost of joining them back.
+  const chars = toCodeUnits(source)
+  const lines = linesOf(source)
 
-  maskFencedCode(source, chars, found)
-  maskIndentedCode(source, chars)
+  maskFencedCode(source, lines, chars, found)
+  maskIndentedCode(lines, chars)
   maskEscapes(chars)
   maskInlineCode(chars)
-  const visible = chars.join("")
+  const visible = fromCodeUnits(chars)
   detectAmbiguousFrontmatter(visible, found)
 
   // Raw HTML is masked only for the two HTML/MDX classifiers. Other named
   // constructs still deserve their own labels when they occur inside a raw
   // block, and all of them already operate on code/escape-protected text.
-  const outsideRawHtmlChars = [...visible]
-  maskRawHtmlBlocks(outsideRawHtmlChars, found)
-  const outsideRawHtml = outsideRawHtmlChars.join("")
+  // `chars` is not read again, so it is reused as the raw-HTML mask buffer.
+  maskRawHtmlBlocks(visible, chars, found)
+  const outsideRawHtml = fromCodeUnits(chars)
 
   if (/<!--/.test(visible)) found.add("html-comment")
   if (/\[\^[^\]\n]+\]/.test(visible)) found.add("footnote")
@@ -178,9 +184,32 @@ function linesOf(text: string): Line[] {
   return lines
 }
 
-function maskRange(chars: string[], start: number, end: number): void {
+type CodeUnits = Uint16Array
+
+const NEWLINE = 0x0a
+const SPACE = 0x20
+const BACKSLASH = 0x5c
+const LESS_THAN = 0x3c
+const BACKTICK = 0x60
+const TILDE = 0x7e
+
+function toCodeUnits(text: string): CodeUnits {
+  const units = new Uint16Array(text.length)
+  for (let index = 0; index < text.length; index += 1) units[index] = text.charCodeAt(index)
+  return units
+}
+
+// `ignoreBOM`: a leading U+FEFF is content here and must keep its slot, or
+// every later offset shifts by one.
+const utf16Decoder = new TextDecoder("utf-16le", { ignoreBOM: true })
+
+function fromCodeUnits(units: CodeUnits): string {
+  return utf16Decoder.decode(units)
+}
+
+function maskRange(chars: CodeUnits, start: number, end: number): void {
   for (let index = start; index < end; index += 1) {
-    if (chars[index] !== "\n") chars[index] = " "
+    if (chars[index] !== NEWLINE) chars[index] = SPACE
   }
 }
 
@@ -188,20 +217,26 @@ function detectAmbiguousFrontmatter(
   source: string,
   found: Set<MarkdownRiskCode>,
 ): void {
-  const lines = source.split("\n")
-  if (lines[0] !== "---") return
-  if (!lines.slice(1).some((line) => line === "---")) {
-    found.add("ambiguous-frontmatter")
+  // First line is exactly `---` …
+  if (!source.startsWith("---") || (source.length > 3 && source[3] !== "\n")) return
+  // … and no later line is exactly `---`.
+  let from = 3
+  for (;;) {
+    const at = source.indexOf("\n---", from)
+    if (at < 0) break
+    const after = at + 4
+    if (after === source.length || source[after] === "\n") return
+    from = at + 1
   }
+  found.add("ambiguous-frontmatter")
 }
 
 function maskFencedCode(
   source: string,
-  chars: string[],
+  lines: readonly Line[],
+  chars: CodeUnits,
   found: Set<MarkdownRiskCode>,
 ): void {
-  const lines = linesOf(source)
-
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
     const line = lines[lineIndex]
     const match = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/.exec(
@@ -250,33 +285,33 @@ function withoutBlockquotePrefix(line: string): string {
   return line.replace(/^ {0,3}(?:>[ \t]?)+/, "")
 }
 
-function maskIndentedCode(source: string, chars: string[]): void {
-  const lines = linesOf(source)
+function maskIndentedCode(lines: readonly Line[], chars: CodeUnits): void {
+  // The list content indent in effect for the current line, carried forward
+  // in one pass. Equivalent to scanning backwards from each line to the
+  // nearest non-blank line that is either a list marker (its content
+  // column) or unindented (no list), skipping indented non-marker lines —
+  // but linear instead of quadratic across a long indented run.
+  let listIndent: number | null = null
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index]
-    const indentation = leadingIndentColumns(line.text)
-    if (indentation < 4) continue
+    const text = line.text
+    const indentation = leadingIndentColumns(text)
 
     // List content is indented relative to its marker. Four absolute spaces
     // can therefore still be ordinary nested Markdown; only mask it as code
     // once it reaches four columns beyond the active list content indent.
-    const listIndent = activeListContentIndent(lines, index)
-    if (listIndent !== null && indentation < listIndent + 4) continue
-    maskRange(chars, line.start, line.end)
-  }
-}
+    if (indentation >= 4 && !(listIndent !== null && indentation < listIndent + 4)) {
+      maskRange(chars, line.start, line.end)
+    }
 
-function activeListContentIndent(lines: readonly Line[], index: number): number | null {
-  for (let candidate = index - 1; candidate >= 0; candidate -= 1) {
-    const text = lines[candidate].text
     if (!text.trim()) continue
-
-    const marker = /^( {0,3})(?:[-+*]|\d{1,9}[.)])([ \t]+)/.exec(text)
-    if (marker) return textColumns(marker[0])
-    if (leadingIndentColumns(text) === 0) return null
+    const marker = LIST_MARKER.exec(text)
+    if (marker) listIndent = textColumns(marker[0])
+    else if (indentation === 0) listIndent = null
   }
-  return null
 }
+
+const LIST_MARKER = /^( {0,3})(?:[-+*]|\d{1,9}[.)])([ \t]+)/
 
 function leadingIndentColumns(text: string): number {
   let columns = 0
@@ -296,10 +331,42 @@ function textColumns(text: string): number {
   return columns
 }
 
-function maskEscapes(chars: string[]): void {
-  const source = chars.join("")
+const ESCAPED_TAG_OPENER = /<([a-z][\w-]*)\b[^<>\n]*>/iy
+
+type ClosingSearch = { from: number; found: { start: number; end: number } | null }
+
+/**
+ * First `</tag>` at or after `from` in `source` (case-insensitive). Results
+ * are cached per tag name: a later search from a position no earlier than a
+ * cached one, and no later than the cached hit, has the same answer. That
+ * keeps a run of escaped openers without closers linear instead of
+ * re-scanning the rest of the document for each.
+ */
+function findClosingTag(
+  source: string,
+  tagName: string,
+  from: number,
+  cache: Map<string, ClosingSearch>,
+): { start: number; end: number } | null {
+  const key = tagName.toLowerCase()
+  const cached = cache.get(key)
+  if (cached && from >= cached.from && (cached.found === null || cached.found.start >= from)) {
+    return cached.found
+  }
+  const tag = tagName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const pattern = new RegExp(`</${tag}\\s*>`, "gi")
+  pattern.lastIndex = from
+  const match = pattern.exec(source)
+  const found = match ? { start: match.index, end: match.index + match[0].length } : null
+  cache.set(key, { from, found })
+  return found
+}
+
+function maskEscapes(chars: CodeUnits): void {
+  const source = fromCodeUnits(chars)
+  const closingCache = new Map<string, ClosingSearch>()
   for (let index = 0; index + 1 < chars.length; index += 1) {
-    if (chars[index] !== "\\" || chars[index + 1] === "\n") continue
+    if (chars[index] !== BACKSLASH || chars[index + 1] === NEWLINE) continue
 
     // A line-leading `\[` is itself a display-math delimiter, not an
     // escaped ordinary bracket. Keep that opener visible for the math scan;
@@ -307,19 +374,18 @@ function maskEscapes(chars: string[]): void {
     // follow the normal escape-masking path below.
     if (isDisplayMathBracketOpener(source, index)) continue
 
-    if (chars[index + 1] === "<") {
-      const opener = /^<([a-z][\w-]*)\b[^<>\n]*>/i.exec(source.slice(index + 1))
+    if (chars[index + 1] === LESS_THAN) {
+      // Sticky match at the offset instead of slicing the rest of the
+      // document for every `\<`.
+      ESCAPED_TAG_OPENER.lastIndex = index + 1
+      const opener = ESCAPED_TAG_OPENER.exec(source)
       if (opener) {
         const openerEnd = index + 1 + opener[0].length
         maskRange(chars, index, openerEnd)
 
         if (!/\/\s*>$/.test(opener[0])) {
-          const tag = opener[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-          const closing = new RegExp(`</${tag}\\s*>`, "i").exec(source.slice(openerEnd))
-          if (closing?.index !== undefined) {
-            const closingStart = openerEnd + closing.index
-            maskRange(chars, closingStart, closingStart + closing[0].length)
-          }
+          const closing = findClosingTag(source, opener[1], openerEnd, closingCache)
+          if (closing) maskRange(chars, closing.start, closing.end)
         }
 
         index = openerEnd - 1
@@ -327,67 +393,76 @@ function maskEscapes(chars: string[]): void {
       }
     }
 
-    if (chars[index + 1] === "`" || chars[index + 1] === "~") {
+    if (chars[index + 1] === BACKTICK || chars[index + 1] === TILDE) {
       const marker = chars[index + 1]
       let runLength = 1
       while (chars[index + 1 + runLength] === marker) runLength += 1
       if (runLength >= 3) {
         let end = index + 1 + runLength
-        while (end < chars.length && chars[end] !== "\n") end += 1
+        while (end < chars.length && chars[end] !== NEWLINE) end += 1
         maskRange(chars, index, end)
         index = end - 1
         continue
       }
     }
-    chars[index] = " "
-    chars[index + 1] = " "
+    chars[index] = SPACE
+    chars[index + 1] = SPACE
     index += 1
   }
 }
 
 function isDisplayMathBracketOpener(source: string, index: number): boolean {
   if (source[index + 1] !== "[") return false
-  const lineStart = source.lastIndexOf("\n", index - 1) + 1
-  if (!/^ {0,3}$/.test(source.slice(lineStart, index))) return false
+  // Only up to three spaces may precede the backslash on its line. Walk back
+  // at most four characters rather than slicing the whole line prefix.
+  let cursor = index - 1
+  let spaces = 0
+  while (cursor >= 0 && source[cursor] === " " && spaces < 4) {
+    cursor -= 1
+    spaces += 1
+  }
+  if (spaces > 3) return false
+  if (cursor >= 0 && source[cursor] !== "\n") return false
   const after = source[index + 2]
   return after === undefined || after === "\n" || after === " " || after === "\t"
 }
 
-function maskInlineCode(chars: string[]): void {
+function maskInlineCode(chars: CodeUnits): void {
+  // Collect maximal backtick runs once. An opener run closes at the next run
+  // of exactly the same length; precomputing that "next same-length run"
+  // makes an unmatched opener O(1) instead of a scan to end of document.
+  const runStarts: number[] = []
+  const runLengths: number[] = []
   for (let index = 0; index < chars.length; index += 1) {
-    if (chars[index] !== "`") continue
+    if (chars[index] !== BACKTICK) continue
+    let length = 1
+    while (chars[index + length] === BACKTICK) length += 1
+    runStarts.push(index)
+    runLengths.push(length)
+    index += length - 1
+  }
 
-    let openerLength = 1
-    while (chars[index + openerLength] === "`") openerLength += 1
+  const nextSame = new Array<number>(runStarts.length)
+  const lastSeen = new Map<number, number>()
+  for (let run = runStarts.length - 1; run >= 0; run -= 1) {
+    nextSame[run] = lastSeen.get(runLengths[run]) ?? -1
+    lastSeen.set(runLengths[run], run)
+  }
 
-    let close = index + openerLength
-    while (close < chars.length) {
-      if (chars[close] !== "`") {
-        close += 1
-        continue
-      }
-      let closingLength = 1
-      while (chars[close + closingLength] === "`") closingLength += 1
-      if (closingLength === openerLength) break
-      close += closingLength
-    }
-
-    if (close >= chars.length) {
-      index += openerLength - 1
-      continue
-    }
-
-    const end = close + openerLength
-    maskRange(chars, index, end)
-    index = end - 1
+  for (let run = 0; run < runStarts.length; run += 1) {
+    const closing = nextSame[run]
+    if (closing < 0) continue
+    // Runs strictly between opener and closer are swallowed by the span.
+    maskRange(chars, runStarts[run], runStarts[closing] + runLengths[closing])
+    run = closing
   }
 }
 
 function maskRawHtmlBlocks(
-  chars: string[],
+  current: string,
+  chars: CodeUnits,
   found: Set<MarkdownRiskCode>,
 ): void {
-  const current = chars.join("")
   const lines = linesOf(current)
 
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
@@ -439,11 +514,12 @@ function maskRawHtmlBlocks(
 }
 
 function hasInlineLinkTitle(text: string): boolean {
-  for (let labelStart = 0; labelStart < text.length; labelStart += 1) {
-    if (text[labelStart] !== "[") continue
-
-    const labelEnd = matchingLabelEnd(text, labelStart)
-    if (labelEnd < 0 || text[labelEnd + 1] !== "(") continue
+  if (text.indexOf("](") < 0) return false
+  const labelEnds = matchingCloses(text, 0x5b, 0x5d) // `[` `]`
+  for (const [, labelEnd] of labelEnds) {
+    // Every opener with a match is visited (in opener order doesn't matter:
+    // the answer is "does any link have a title").
+    if (text.charCodeAt(labelEnd + 1) !== 0x28) continue // `(`
 
     let depth = 0
     let quote: '"' | "'" | null = null
@@ -478,15 +554,21 @@ function hasInlineLinkTitle(text: string): boolean {
   return false
 }
 
-function matchingLabelEnd(text: string, start: number): number {
-  let depth = 1
-  for (let index = start + 1; index < text.length; index += 1) {
-    if (text[index] === "[") depth += 1
-    if (text[index] !== "]") continue
-    depth -= 1
-    if (depth === 0) return index
+/**
+ * Pair every `open` with the first `close` at which the nesting depth counted
+ * from that opener returns to zero — the same answer a forward depth scan
+ * from each opener gives, computed for all openers in one pass with a stack.
+ * Openers with no such close are absent from the map.
+ */
+function matchingCloses(text: string, open: number, close: number): Map<number, number> {
+  const pairs = new Map<number, number>()
+  const stack: number[] = []
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index)
+    if (code === open) stack.push(index)
+    else if (code === close && stack.length > 0) pairs.set(stack.pop() as number, index)
   }
-  return -1
+  return pairs
 }
 
 function hasMdx(text: string): boolean {
@@ -504,27 +586,42 @@ function hasMdx(text: string): boolean {
 }
 
 function hasBalancedMdxExpression(text: string): boolean {
-  for (let start = 0; start < text.length; start += 1) {
-    if (text[start] !== "{") continue
-    let depth = 1
-    for (let index = start + 1; index < text.length; index += 1) {
-      if (text[index] === "{") depth += 1
-      if (text[index] !== "}") continue
-      depth -= 1
-      if (depth === 0) {
-        const expression = text.slice(start + 1, index).trim()
-        if (looksLikeMdxExpression(expression)) return true
-        break
-      }
-    }
+  if (text.indexOf("{") < 0) return false
+  const closes = matchingCloses(text, 0x7b, 0x7d) // `{` `}`
+  if (closes.size === 0) return false
+
+  // Bare placeholders and prose set notation round-trip through the pinned
+  // BlockNote converter. Reserve raw mode for clear JavaScript/MDX signals:
+  // `/*`, `=>`, `&&`, `||` or any of `+*/%?:=`. (`/*` and `=>` are already
+  // implied by the single-character class, so a balanced `{…}` qualifies iff
+  // its interior contains one of those characters or a `&&` / `||` pair.)
+  // Trimming the interior never removes a signal character, so instead of
+  // slicing each expression, precompute the next signal position.
+  const nextSignal = new Int32Array(text.length + 1)
+  let next = -1
+  nextSignal[text.length] = -1
+  for (let index = text.length - 1; index >= 0; index -= 1) {
+    const code = text.charCodeAt(index)
+    if (isMdxSignalChar(code)) next = index + 1 // end (exclusive) of the signal
+    else if ((code === 0x26 || code === 0x7c) && text.charCodeAt(index + 1) === code) next = index + 2
+    nextSignal[index] = next
+  }
+
+  for (const [start, end] of closes) {
+    // Original order is irrelevant: the result is "any balanced `{…}` whose
+    // interior holds a signal".
+    const signalEnd = nextSignal[start + 1]
+    if (signalEnd >= 0 && signalEnd <= end) return true
   }
   return false
 }
 
-function looksLikeMdxExpression(expression: string): boolean {
-  // Bare placeholders and prose set notation round-trip through the pinned
-  // BlockNote converter. Reserve raw mode for clear JavaScript/MDX signals.
-  return /\/\*|=>|&&|\|\||[+*/%?:=]/.test(expression)
+/** `+ * / % ? : =` */
+function isMdxSignalChar(code: number): boolean {
+  return (
+    code === 0x2b || code === 0x2a || code === 0x2f || code === 0x25 ||
+    code === 0x3f || code === 0x3a || code === 0x3d
+  )
 }
 
 function hasInlineHtml(text: string): boolean {
@@ -539,7 +636,11 @@ function hasDisplayMath(text: string): boolean {
 }
 
 function hasAlignedTableDelimiter(text: string): boolean {
+  // A delimiter row needs both a `|` and a `---` run; skip the per-line
+  // split entirely when the document has neither (the common case).
+  if (text.indexOf("---") < 0 || text.indexOf("|") < 0) return false
   return text.split("\n").some((line) => {
+    if (line.indexOf("|") < 0 || line.indexOf("---") < 0) return false
     const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "")
     const cells = trimmed.split("|").map((cell) => cell.trim())
     return (

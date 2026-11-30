@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { act, cleanup, render } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -8,6 +9,9 @@ const harness = vi.hoisted(() => ({
   history: { name: "history" },
   keymap: { name: "keymap" },
   lineNumbers: { name: "line-numbers" },
+  activeLine: { name: "active-line" },
+  activeLineGutter: { name: "active-line-gutter" },
+  syntaxHighlighting: { name: "syntax-highlighting" },
   markdown: { name: "markdown" },
   links: { name: "links" },
   completion: { name: "completion" },
@@ -41,6 +45,7 @@ const harness = vi.hoisted(() => ({
 }))
 
 vi.mock("@codemirror/state", () => ({
+  Annotation: { define: vi.fn(() => ({ of: vi.fn((value: unknown) => ({ value })) })) },
   EditorState: {
     create: vi.fn((config: { doc: string; extensions: unknown[] }) => {
       harness.extensions = config.extensions
@@ -69,6 +74,8 @@ vi.mock("@codemirror/view", () => {
     }
 
     dispatch = vi.fn()
+    setState = vi.fn()
+    scrollDOM = { scrollTop: 0 }
     focus = harness.focus
     destroy = harness.destroy
   }
@@ -77,8 +84,16 @@ vi.mock("@codemirror/view", () => {
     EditorView,
     keymap: { of: vi.fn(() => harness.keymap) },
     lineNumbers: vi.fn(() => harness.lineNumbers),
+    highlightActiveLine: vi.fn(() => harness.activeLine),
+    highlightActiveLineGutter: vi.fn(() => harness.activeLineGutter),
   }
 })
+
+vi.mock("@codemirror/language", () => ({
+  defaultHighlightStyle: { specs: [] },
+  HighlightStyle: { define: vi.fn(() => ({})) },
+  syntaxHighlighting: vi.fn(() => harness.syntaxHighlighting),
+}))
 
 vi.mock("@codemirror/commands", () => ({
   defaultKeymap: [],
@@ -167,7 +182,10 @@ describe("RawEditor", () => {
       harness.history,
       harness.keymap,
       harness.lineNumbers,
+      harness.activeLine,
+      harness.activeLineGutter,
       harness.markdown,
+      harness.syntaxHighlighting,
       harness.links,
       harness.completion,
       harness.lineWrapping,

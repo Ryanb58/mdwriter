@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useStore } from "../../lib/store"
 import { basename } from "../../lib/paths"
+import { useFocusTrap } from "../../layout/useFocusTrap"
 import { errorText, showToast } from "../../lib/toast"
 import {
   dismissConflictDialog,
@@ -25,6 +26,10 @@ export function SaveConflictDialog() {
   const [busy, setBusy] = useState(false)
 
   const open = Boolean(conflict) && !conflict?.dismissed
+  const dialogRef = useRef<HTMLDivElement>(null)
+  // Escape is handled by the capture-phase listener below, so no onEscape here.
+  // The Keep-editing button keeps its autoFocus; the trap won't override it.
+  useFocusTrap(dialogRef, open)
 
   useEffect(() => {
     if (!open) return
@@ -63,13 +68,14 @@ export function SaveConflictDialog() {
   }
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="save-conflict-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-[2px]"
-    >
-      <div className="w-[480px] max-w-[92vw] rounded-lg border border-border-strong bg-elevated shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-[2px]">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="save-conflict-title"
+        className="w-[480px] max-w-[92vw] rounded-lg border border-border-strong bg-elevated shadow-2xl"
+      >
         <div
           id="save-conflict-title"
           className="px-5 pt-4 pb-1 text-[15px] font-semibold text-text"
@@ -84,9 +90,12 @@ export function SaveConflictDialog() {
         <div className="flex flex-wrap justify-end gap-2 border-t border-border px-4 py-3">
           <button
             type="button"
+            // Initial focus on the safe choice: a stray Enter/Space must never
+            // overwrite the file on disk (4.C1).
+            autoFocus
             disabled={busy}
             onClick={() => dismissConflictDialog()}
-            className="rounded-md px-3 py-1.5 text-[13px] text-text-muted hover:bg-base disabled:opacity-50"
+            className="rounded-md px-3 py-1.5 text-[13px] text-text-muted hover:bg-surface disabled:opacity-50"
           >
             Keep editing
           </button>
@@ -96,13 +105,12 @@ export function SaveConflictDialog() {
             onClick={() => {
               void run(reloadDiscardingLocalChanges, "Couldn’t reload from disk")
             }}
-            className="rounded-md border border-border-strong px-3 py-1.5 text-[13px] text-text hover:bg-base disabled:opacity-50"
+            className="rounded-md border border-border-strong px-3 py-1.5 text-[13px] text-text hover:bg-surface disabled:opacity-50"
           >
             Discard mine, reload
           </button>
           <button
             type="button"
-            autoFocus
             disabled={busy}
             onClick={() => {
               void run(overwriteWithLocalVersion, "Couldn’t overwrite the file")

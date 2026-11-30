@@ -15,6 +15,51 @@ type Props = {
   onDismiss: () => void
 }
 
+const POPUP_WIDTH = 320
+const POPUP_MAX_HEIGHT = 240
+const POPUP_GAP = 4
+const VIEWPORT_MARGIN = 8
+
+export type PopupPlacement = {
+  top?: number
+  bottom?: number
+  left: number
+  width: number
+  maxHeight: number
+}
+
+/**
+ * Keep the popup inside the viewport (5.3-g): open below the caret when it
+ * fits, otherwise flip above it if there's more room there; shrink the list
+ * to the available height; clamp horizontally so a caret near the right
+ * edge doesn't push the menu off-screen. Flipped placement is anchored by
+ * `bottom`, so a short result list still hugs the caret line.
+ */
+export function placeWikilinkPopup(
+  coords: { left: number; top: number; bottom: number },
+  viewport: { width: number; height: number },
+): PopupPlacement {
+  const width = Math.min(POPUP_WIDTH, Math.max(0, viewport.width - VIEWPORT_MARGIN * 2))
+  const maxLeft = viewport.width - VIEWPORT_MARGIN - width
+  const left = Math.max(VIEWPORT_MARGIN, Math.min(coords.left, maxLeft))
+  const below = viewport.height - VIEWPORT_MARGIN - (coords.bottom + POPUP_GAP)
+  const above = coords.top - POPUP_GAP - VIEWPORT_MARGIN
+  if (below >= POPUP_MAX_HEIGHT || below >= above) {
+    return {
+      top: coords.bottom + POPUP_GAP,
+      left,
+      width,
+      maxHeight: Math.max(0, Math.min(POPUP_MAX_HEIGHT, below)),
+    }
+  }
+  return {
+    bottom: viewport.height - (coords.top - POPUP_GAP),
+    left,
+    width,
+    maxHeight: Math.max(0, Math.min(POPUP_MAX_HEIGHT, above)),
+  }
+}
+
 /**
  * Floating note picker for the raw markdown editor. The CodeMirror plugin
  * computes the current `[[query` trigger and hands us the pixel coords;
@@ -70,17 +115,20 @@ export function RawWikilinkPopup({ state, notes, status, viewRef, onDismiss }: P
 
   if (!state || !state.coords) return null
 
-  const top = state.coords.bottom + 4
-  const left = state.coords.left
+  const placement = placeWikilinkPopup(state.coords, {
+    width: window.innerWidth,
+    height: window.innerHeight,
+  })
   return createPortal(
     <div
       ref={listRef}
       className="fixed z-50 rounded-md bg-elevated border border-border-strong overflow-y-auto"
       style={{
-        top,
-        left,
-        width: 320,
-        maxHeight: 240,
+        top: placement.top,
+        bottom: placement.bottom,
+        left: placement.left,
+        width: placement.width,
+        maxHeight: placement.maxHeight,
         boxShadow: "0 12px 32px -8px oklch(0 0 0 / 0.55), 0 2px 4px oklch(0 0 0 / 0.3)",
       }}
     >

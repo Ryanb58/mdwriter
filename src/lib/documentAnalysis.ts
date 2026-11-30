@@ -31,6 +31,24 @@ export function fingerprintDocument(text: string): string {
   return `${text.length.toString(36)}-${(hash >>> 0).toString(36)}`
 }
 
+/**
+ * `next` when it differs from `previous`, otherwise `previous` itself, so an
+ * edit that leaves the risk set unchanged keeps the array's identity and
+ * reference-equality selectors (the compatibility banner) don't re-render.
+ */
+export function preserveRisks(
+  previous: DocumentRisk[] | undefined,
+  next: DocumentRisk[],
+): DocumentRisk[] {
+  if (!previous || previous.length !== next.length) return next
+  for (let index = 0; index < next.length; index += 1) {
+    if (previous[index].code !== next[index].code || previous[index].label !== next[index].label) {
+      return next
+    }
+  }
+  return previous
+}
+
 /** Analyze a full Markdown file without changing its bytes. */
 export function analyzeDocument(path: string, text: string): DocumentAnalysis {
   void path

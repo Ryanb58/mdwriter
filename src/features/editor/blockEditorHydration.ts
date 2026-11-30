@@ -51,6 +51,36 @@ export function finishHydration(
   gate.readyGeneration = generation
 }
 
+// Debounced block-mode markdown exports (1B2) must be flushed before anything
+// snapshots the open document's text (save flush, navigation, mode switch).
+// Mounted BlockEditors register their synchronous flush here so code outside
+// the editor tree can force it without importing the lazy editor chunk.
+const pendingExportFlushes = new Set<() => void>()
+
+export function registerPendingExportFlush(flush: () => void): () => void {
+  pendingExportFlushes.add(flush)
+  return () => {
+    pendingExportFlushes.delete(flush)
+  }
+}
+
+/**
+ * Synchronously emit any debounced block-editor markdown export.
+ *
+ * Called from every save / close / reload / apply gate, so a failing export
+ * must not stop the save it precedes: each flush is isolated and the caller
+ * proceeds with whatever text the store holds.
+ */
+export function flushPendingBlockExports(): void {
+  for (const flush of [...pendingExportFlushes]) {
+    try {
+      flush()
+    } catch (err) {
+      console.error("[block editor] pending markdown export flush failed:", err)
+    }
+  }
+}
+
 export function canEmitHydrationChange(
   gate: HydrationGate,
   generation: number,

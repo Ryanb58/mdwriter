@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import React from "react"
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -33,9 +34,15 @@ vi.mock("../BlockEditor", () => ({
   },
 }))
 vi.mock("../RawEditor", () => ({
-  RawEditor: () => {
+  RawEditor: ({ docRev, value }: { docRev?: number; value: string }) => {
     const [instance] = React.useState(() => ++editorInstances.raw)
-    return <div data-testid="raw-editor">Raw editor surface {instance}</div>
+    return (
+      <div data-testid="raw-editor">
+        Raw editor surface {instance}
+        <span data-testid="raw-doc-rev">{docRev}</span>
+        <span data-testid="raw-value">{value}</span>
+      </div>
+    )
   },
 }))
 vi.mock("../FindBar", () => ({ FindBar: () => null }))
@@ -155,16 +162,24 @@ describe("EditorPane compatibility wiring", () => {
     expect(useStore.getState().docRev).toBe(revision)
   })
 
-  it("remounts CodeMirror between notes so undo history cannot cross buffers", async () => {
+  // 4.S17: the raw host is no longer keyed on docRev. It keeps one
+  // CodeMirror view and hands it the new docRev, which RawEditor turns into a
+  // fresh EditorState (fresh undo history) — see RawEditor.codemirror.test.
+  it("keeps one raw editor across notes and hands it each new docRev", async () => {
     useStore.setState({ preferredEditorMode: "raw" })
     useStore.getState().openAnalyzedDocument("/vault/a.md", "first", "disk")
     render(<EditorPane />)
-    expect(await screen.findByTestId("raw-editor")).toHaveTextContent("1")
+    expect(await screen.findByTestId("raw-editor")).toHaveTextContent("surface 1")
+    const firstRev = useStore.getState().docRev
+    expect(screen.getByTestId("raw-doc-rev")).toHaveTextContent(String(firstRev))
 
     act(() => {
       useStore.getState().openAnalyzedDocument("/vault/b.md", "second", "disk")
     })
-    expect(await screen.findByTestId("raw-editor")).toHaveTextContent("2")
+    expect(await screen.findByTestId("raw-value")).toHaveTextContent("second")
+    expect(screen.getByTestId("raw-editor")).toHaveTextContent("surface 1")
+    expect(editorInstances.raw).toBe(1)
+    expect(screen.getByTestId("raw-doc-rev")).toHaveTextContent(String(firstRev + 1))
   })
 
   it("remounts BlockNote exactly once for an accepted same-path external replacement", async () => {

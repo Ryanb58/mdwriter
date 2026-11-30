@@ -221,12 +221,58 @@ jobs:
             --notes "$BODY"
 
   # ──────────────────────────────────────────────────────────────
+  # Job 1b: Build the frontend (dist/) ONCE. The output is platform-
+  # independent (no version stamping or target-specific defines in
+  # vite.config.ts), so the four matrix builds download this instead of
+  # each re-running `tsc && vite build`.
+  # Artifact: name `frontend-dist`, contents = the dist/ directory
+  # (uploaded with path `dist`, so files sit at the artifact root and are
+  # restored into ./dist by the build job's download step).
+  # ──────────────────────────────────────────────────────────────
+  frontend:
+    name: Build frontend (dist)
+    needs: tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.tag.outputs.tag }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Install frontend deps
+        run: pnpm install --frozen-lockfile
+
+      - name: Build frontend
+        run: pnpm build
+
+      - name: Upload dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: dist
+          if-no-files-found: error
+          retention-days: 1
+
+  # ──────────────────────────────────────────────────────────────
   # Job 2: Build per-platform bundles in parallel and upload them
   # to a draft GitHub release.
   # ──────────────────────────────────────────────────────────────
   build:
     name: Build (${{ matrix.os }} ${{ matrix.arch }})
-    needs: tag
+    needs: [tag, frontend]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
@@ -276,16 +322,15 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # rust-cache keys on Cargo.lock + toolchain + the job key and prunes
+      # workspace-local artifacts before saving. The bundle/ output dir is
+      # still wiped below ("Clean stale bundle output") regardless of what
+      # the cache restores.
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            src-tauri/target
-          key: ${{ runner.os }}-cargo-${{ matrix.target }}-${{ hashFiles('src-tauri/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-${{ matrix.target }}-
+          workspaces: src-tauri -> target
+          key: ${{ matrix.target }}
 
       - name: Linux system deps
         if: runner.os == 'Linux'
@@ -306,6 +351,24 @@ jobs:
 
       - name: Install frontend deps
         run: pnpm install --frozen-lockfile
+
+      # Reuse the dist/ built once by the `frontend` job (artifact
+      # `frontend-dist` -> ./dist, which is tauri.conf.json's frontendDist).
+      - name: Download prebuilt frontend
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: dist
+
+      # tauri.conf.json's beforeBuildCommand is `pnpm build`, which would
+      # rebuild dist/ on every platform. Override it (JSON merge patch:
+      # null removes the key) via a CI-only config file passed with --config.
+      # tauri.conf.json itself is left untouched.
+      - name: Skip per-job frontend build
+        shell: bash
+        run: |
+          echo '{"build":{"beforeBuildCommand":null}}' > .tauri-ci.conf.json
+          test -f dist/index.html
 
       - name: Stamp version into manifests
         shell: bash
@@ -361,7 +424,7 @@ jobs:
           releaseBody: ${{ needs.tag.outputs.body }}
           releaseDraft: true
           prerelease: false
-          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config .tauri-ci.conf.json
 
       # Tauri's bundle naming on macOS is uneven:
       #   .app.tar.gz / .sig  →  mdwriter_${SUFFIX}.app.tar.gz      (no version!)
@@ -458,6 +521,8 @@ jobs:
       - name: Download all signature artifacts
         uses: actions/download-artifact@v4
         with:
+          # Only the per-platform signature artifacts; skip `frontend-dist`.
+          pattern: sigs-*
           path: sigs
 
       - name: Generate latest.json
@@ -569,7 +634,7 @@ jobs:
   # ──────────────────────────────────────────────────────────────
   cleanup-on-failure:
     name: Roll back tag on failure
-    needs: [tag, build, publish-manifest]
+    needs: [tag, frontend, build, publish-manifest]
     if: failure() && needs.tag.result == 'success'
     runs-on: ubuntu-latest
     permissions:

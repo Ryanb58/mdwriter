@@ -30,9 +30,9 @@ Releases are cut via the manual `Release` GitHub Actions workflow — see `docs/
 ### Two-process model
 
 - **Frontend** (`src/`) — React 19 + TypeScript + Tailwind v4 + Vite + Zustand. BlockNote for the block editor, CodeMirror for raw markdown (lazy-loaded in `EditorPane`).
-- **Backend** (`src-tauri/`) — Tauri 2 + Rust. Filesystem ops, frontmatter parsing, file watching, recent-folders persistence, AI agent subprocess management.
+- **Backend** (`src-tauri/`) — Tauri 2 + Rust. Filesystem ops, file watching, vault search, chat persistence, skills discovery, window management, recent-folders persistence, AI agent subprocess management.
 
-All cross-process calls funnel through **`src/lib/ipc.ts`**. It is the single facade — no other frontend code should call `invoke()` directly. Commands are registered in `src-tauri/src/lib.rs` under `tauri::generate_handler!` and live in `src-tauri/src/commands/{fs,recent,watch,agents,frontmatter}.rs`.
+All cross-process calls funnel through **`src/lib/ipc.ts`**. It is the single facade — no other frontend code should call `invoke()` directly. Commands are registered in `src-tauri/src/lib.rs` under `tauri::generate_handler!` and live in `src-tauri/src/commands/{fs,notes,search,recent,watch,chats,skills,windows,agents}`.
 
 ### Feature folders
 
@@ -85,14 +85,9 @@ Adapter contract: `detect()` finds the binary, `build_command()` returns args+en
 
 The subprocess child is held behind `Arc<Mutex<Child>>` so the reader thread and `stop_ai_session` can both reach it; the waiter polls `try_wait` so it never blocks the mutex.
 
-### Frontmatter round-trip
+### Frontmatter
 
-Two implementations have to stay in sync:
-
-- Rust: `commands/frontmatter.rs` uses `gray_matter` + `serde_yaml`. The canonical save path.
-- TS: `src/lib/yaml.ts` (`combineRaw`) and `useEditorMode.ts` (`parseRaw`) — only used to round-trip between block and raw mode in the editor. The simple-YAML parser handles strings/numbers/booleans/null and one-level arrays; complex YAML is filtered upstream by `inferType.ts`.
-
-If you change one side, change the other and update `inferType.test.ts` / the Rust `round_trip_preserves_content` test.
+There is no Rust frontmatter command: `src/lib/doc.ts` is the only parser/serializer for a document's YAML frontmatter (`parseDoc`, `getBody`/`setBody`, `getFrontmatterValues`, `setFrontmatterField`, …). The editors and the properties pane all work on the full `openDoc.text` through it, and `write_file` just saves the bytes. Complex YAML is filtered upstream by `features/properties/inferType.ts`. If you change the parsing/serialization rules, update `src/lib/__tests__/doc.test.ts` and `inferType.test.ts`. Rust parses frontmatter in exactly one place: `commands/skills.rs`, for `SKILL.md` metadata.
 
 ### Updater
 
@@ -104,4 +99,4 @@ Playwright (`e2e/`) drives `pnpm dev` (browser-only — no Tauri runtime). Anyth
 
 ### Vite chunking
 
-`vite.config.ts` splits BlockNote + CodeMirror + ProseMirror + Lezer + yjs + Shiki (used by `@blocknote/code-block` for fenced-block syntax highlighting) into an `editor-vendor` chunk. The 6 MB warning threshold is intentional — Shiki's precompiled language grammars dominate the chunk and that's the floor. Don't lower it.
+`vite.config.ts` uses `manualChunks` to split dependencies by when they are needed: `react-vendor` / `vendor` (startup, static from the entry), `blocknote-vendor` (block editor: BlockNote, ProseMirror, tiptap, Mantine), `codemirror-vendor` (raw editor: CodeMirror, Lezer), `markdown-vendor` (remark/rehype, used by the AI chat renderer and the block editor), and `shiki-vendor` (Shiki core + JS regex engine). Shiki's precompiled language grammars and themes are deliberately *not* in a vendor chunk: `src/lib/shikiHighlighter.ts` loads each language lazily on demand. Keep the dependency direction one-way (nothing static may import a lazy vendor chunk) — see the comment at the top of the `manualChunks` block. `chunkSizeWarningLimit` is currently 2500 (KB); the largest chunk is `blocknote-vendor`, so don't raise it to hide growth.

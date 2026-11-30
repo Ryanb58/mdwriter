@@ -146,6 +146,7 @@ fn round_trip(endpoint: &str, token: &str, args: &serde_json::Value) -> serde_js
         "tool_use_id": args.get("tool_use_id").cloned().unwrap_or(serde_json::Value::Null),
     });
     let body_bytes = body.to_string().into_bytes();
+    let request = build_http_request(endpoint, token, &body_bytes);
 
     let mut stream = match TcpStream::connect(endpoint) {
         Ok(s) => s,
@@ -158,18 +159,12 @@ fn round_trip(endpoint: &str, token: &str, args: &serde_json::Value) -> serde_js
     };
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_read_timeout(None);
+    // Headers and body used to go out as two writes. With Nagle on, the second
+    // small write waits for the ACK of the first, which delayed-ACK can hold
+    // back for 40-200ms on loopback. One buffer, one write, no Nagle.
+    let _ = stream.set_nodelay(true);
 
-    let request = format!(
-        "POST /permission HTTP/1.1\r\n\
-         Host: {endpoint}\r\n\
-         Authorization: Bearer {token}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\
-         \r\n",
-        body_bytes.len(),
-    );
-    if let Err(e) = stream.write_all(request.as_bytes()).and_then(|_| stream.write_all(&body_bytes)).and_then(|_| stream.flush()) {
+    if let Err(e) = stream.write_all(&request).and_then(|_| stream.flush()) {
         return serde_json::json!({
             "behavior": "deny",
             "message": format!("permission broker write failed: {e}"),
@@ -187,6 +182,25 @@ fn round_trip(endpoint: &str, token: &str, args: &serde_json::Value) -> serde_js
     };
 
     parse_decision(&response_body)
+}
+
+/// The complete POST /permission request — headers and body in one buffer so
+/// it goes out in a single write.
+fn build_http_request(endpoint: &str, token: &str, body: &[u8]) -> Vec<u8> {
+    let head = format!(
+        "POST /permission HTTP/1.1\r\n\
+         Host: {endpoint}\r\n\
+         Authorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         \r\n",
+        body.len(),
+    );
+    let mut request = Vec::with_capacity(head.len() + body.len());
+    request.extend_from_slice(head.as_bytes());
+    request.extend_from_slice(body);
+    request
 }
 
 /// Read an HTTP/1.1 response, validate the status code, parse the body
@@ -370,6 +384,71 @@ mod tests {
     fn parse_status_code_returns_none_on_garbage() {
         assert_eq!(parse_status_code(""), None);
         assert_eq!(parse_status_code("HTTP/1.1 OK"), None);
+    }
+
+    #[test]
+    fn the_request_is_one_buffer_with_headers_then_body() {
+        let body = br#"{"tool":"Bash"}"#;
+        let request = build_http_request("127.0.0.1:9", "tok", body);
+        let text = String::from_utf8(request).unwrap();
+        let (head, rest) = text.split_once("\r\n\r\n").expect("header terminator");
+        assert!(head.starts_with("POST /permission HTTP/1.1\r\n"));
+        assert!(head.contains("\r\nAuthorization: Bearer tok\r\n"));
+        assert!(head.contains(&format!("\r\nContent-Length: {}\r\n", body.len())));
+        assert!(head.ends_with("Connection: close"));
+        assert_eq!(rest.as_bytes(), body);
+    }
+
+    /// End to end over a real loopback socket: the single-buffer request still
+    /// parses as headers + body on the server side, and the decision comes back.
+    #[test]
+    fn round_trip_posts_the_request_and_parses_the_reply() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let mut content_length = 0;
+            let mut auth = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    content_length = v.trim().parse().unwrap();
+                }
+                if line.starts_with("Authorization:") {
+                    auth = line.trim().to_string();
+                }
+            }
+            let mut body = vec![0; content_length];
+            reader.read_exact(&mut body).unwrap();
+            let reply = r#"{"id":"","decision":"allow"}"#;
+            write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            (auth, String::from_utf8(body).unwrap())
+        });
+
+        let decision = round_trip(
+            &endpoint,
+            "tok",
+            &serde_json::json!({ "tool_name": "Bash", "input": { "command": "ls" } }),
+        );
+
+        assert_eq!(decision["behavior"], "allow");
+        let (auth, body) = server.join().unwrap();
+        assert_eq!(auth, "Authorization: Bearer tok");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["tool"], "Bash");
+        assert_eq!(body["input"]["command"], "ls");
     }
 
     #[test]

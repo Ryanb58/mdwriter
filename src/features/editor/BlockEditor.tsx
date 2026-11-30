@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import type { PartialBlock } from "@blocknote/core"
 import { useCreateBlockNote, SuggestionMenuController } from "@blocknote/react"
 import { BlockNoteView } from "@blocknote/mantine"
@@ -23,11 +23,13 @@ import {
 import { useLinkActivation } from "./useLinkActivation"
 import { fetchVaultNotes, useLoadedVaultNotes, type VaultNote } from "../../lib/vaultNotes"
 import { WikilinkSuggestionMenu } from "./WikilinkSuggestionMenu"
+import { findTargetShouldScroll, isFindOpen, useFindState } from "./findState"
 import { showToast, errorText } from "../../lib/toast"
 import { buildBlockTextIndex, findRenderedBlockMatches } from "./blockTextSearch"
 import { flashHighlight } from "./flashHighlight"
 import { highlightBlockFindTarget } from "./blockFindHighlight"
 import { headingCommitted } from "./headingCommit"
+import { headingCommitRelevant } from "./useAutoRename"
 import { filterMarkdownSlashMenuItems } from "./markdownSlashMenu"
 import { MarkdownTableHandles } from "./markdownTables"
 import {
@@ -41,6 +43,7 @@ import {
   createHydrationGate,
   finishHydration,
   isCurrentHydration,
+  registerPendingExportFlush,
   runWithHydrationSuppressed,
 } from "./blockEditorHydration"
 import {
@@ -48,6 +51,12 @@ import {
   prepareBlocksForMarkdownExport,
   restoreEmptyParagraphs,
 } from "./emptyParagraphRoundtrip"
+import type { BlockTextIndex } from "../../lib/store"
+
+/** Trailing debounce for block → markdown export (1B2). */
+export const MARKDOWN_EXPORT_DEBOUNCE_MS = 200
+/** Trailing debounce for republishing the Find index while Find is open. */
+export const FIND_INDEX_DEBOUNCE_MS = 150
 
 export function BlockEditor({
   initialMarkdown,
@@ -63,12 +72,31 @@ export function BlockEditor({
   // True while the init effect is awaiting the async parse — see usage below.
   const parsing = useRef(false)
   const lastEmitted = useRef<string>("")
+  // S17-F1: the current note failed to load (parse or replaceBlocks threw).
+  // Nothing typed would ever be saved (exports stay blocked), so lock the
+  // editor and tell the user instead of silently dropping their edits.
+  const [hydrationFailed, setHydrationFailed] = useState(false)
   const theme = useResolvedTheme()
   const hostRef = useRef<HTMLDivElement | null>(null)
   const activeFindCleanup = useRef<(() => void) | null>(null)
   const activeFindTimer = useRef<number | null>(null)
   const handledFindRequest = useRef<number | null>(null)
   const loadedNotes = useLoadedVaultNotes()
+  // Latest callback without re-subscribing every effect that may flush.
+  const onChangeMarkdownRef = useRef(onChangeMarkdown)
+  onChangeMarkdownRef.current = onChangeMarkdown
+  // 1B2: debounced export state. `exportSeq` increases per export started;
+  // a result only commits when it is newer than the last committed one.
+  const exportTimer = useRef<number | null>(null)
+  const exportPendingGeneration = useRef<number | null>(null)
+  const exportSeq = useRef(0)
+  const committedExportSeq = useRef(0)
+  // Find index cache: invalidated by every editor change so a fresh index is
+  // built at most once per document version (1B6).
+  const blockIndexCache = useRef<BlockTextIndex | null>(null)
+  const indexTimer = useRef<number | null>(null)
+  // [[ popup: one vault walk per open menu session (1B8).
+  const noteSession = useRef(createVaultNoteSessionCache(fetchVaultNotes))
 
   // Keep the inline-content renderer's module-local note list in sync with
   // the live vault. The renderer can't `useStore` because BlockNote renders
@@ -128,11 +156,83 @@ export function BlockEditor({
     ),
   )
 
+  const currentBlockIndex = useCallback((path: string): BlockTextIndex => {
+    const cached = blockIndexCache.current
+    if (cached && cached.path === path && cached.docKey === docKey) return cached
+    const next = buildBlockTextIndex(path, docKey, editor.document)
+    blockIndexCache.current = next
+    return next
+  }, [docKey, editor])
+
+  // Only Find consumes the published index, so skip the walk while closed.
   const publishBlockTextIndex = useCallback(() => {
+    if (indexTimer.current !== null) {
+      window.clearTimeout(indexTimer.current)
+      indexTimer.current = null
+    }
+    if (!isFindOpen()) return
     const { openDoc, setBlockTextIndex } = useStore.getState()
     if (!openDoc) return
-    setBlockTextIndex(buildBlockTextIndex(openDoc.path, docKey, editor.document))
-  }, [docKey, editor])
+    setBlockTextIndex(currentBlockIndex(openDoc.path))
+  }, [currentBlockIndex])
+
+  const scheduleBlockTextIndex = useCallback(() => {
+    if (!isFindOpen()) return
+    if (indexTimer.current !== null) window.clearTimeout(indexTimer.current)
+    indexTimer.current = window.setTimeout(() => {
+      indexTimer.current = null
+      publishBlockTextIndex()
+    }, FIND_INDEX_DEBOUNCE_MS)
+  }, [publishBlockTextIndex])
+
+  // Run the markdown export now. Synchronous whenever BlockNote's export is
+  // (it is in 0.50); an async export still commits in sequence order.
+  const runExport = useCallback(() => {
+    if (exportTimer.current !== null) {
+      window.clearTimeout(exportTimer.current)
+      exportTimer.current = null
+    }
+    const generation = exportPendingGeneration.current
+    exportPendingGeneration.current = null
+    if (generation === null) return
+    if (!canEmitHydrationChange(hydrationGate.current, generation)) return
+    const seq = ++exportSeq.current
+    const commit = (md: string) => {
+      if (!canEmitHydrationChange(hydrationGate.current, generation)) return
+      // A slower, older export must never overwrite newer text.
+      if (seq <= committedExportSeq.current) return
+      committedExportSeq.current = seq
+      // The export path emits our wikilinks as bracketed text already
+      // (via the inline spec's toExternalHTML); the postprocess only
+      // matters if BlockNote's HTML→markdown step escapes a bracket.
+      const out = encodeEmptyParagraphMarkers(postprocessWikilinks(md))
+      if (out !== lastEmitted.current) {
+        lastEmitted.current = out
+        onChangeMarkdownRef.current(out)
+      }
+    }
+    const result = editor.blocksToMarkdownLossy(
+      prepareBlocksForMarkdownExport(editor.document) as never,
+    ) as string | Promise<string>
+    if (typeof result === "string") commit(result)
+    else void Promise.resolve(result).then(commit, (err) => {
+      console.error("[block editor] markdown export failed:", err)
+    })
+  }, [editor])
+
+  const flushExport = useCallback(() => {
+    if (exportPendingGeneration.current === null) return
+    runExport()
+  }, [runExport])
+
+  const scheduleExport = useCallback((generation: number) => {
+    exportPendingGeneration.current = generation
+    if (exportTimer.current !== null) window.clearTimeout(exportTimer.current)
+    exportTimer.current = window.setTimeout(() => {
+      exportTimer.current = null
+      runExport()
+    }, MARKDOWN_EXPORT_DEBOUNCE_MS)
+  }, [runExport])
 
   const clearBlockFindHighlight = useCallback(() => {
     activeFindCleanup.current?.()
@@ -170,6 +270,7 @@ export function BlockEditor({
           blockId: request.blockId,
           from: request.from,
           to: request.to,
+          scroll: findTargetShouldScroll(request.requestId),
         })
         activeFindCleanup.current = result.cleanup
         activeFindTimer.current = window.setTimeout(() => {
@@ -185,7 +286,7 @@ export function BlockEditor({
     clearBlockFindHighlight()
     handledFindRequest.current = null
     const docBlocks = editor.document as unknown as SearchableEditorBlock[]
-    const index = buildBlockTextIndex(openDoc.path, docKey, docBlocks)
+    const index = currentBlockIndex(openDoc.path)
     const matches = findRenderedBlockMatches(index.blocks, pendingScroll.matchText)
     const match = matches[Math.min(pendingScroll.occurrence, matches.length - 1)]
     // Fall back to the first block when the match isn't in any block — the
@@ -231,72 +332,116 @@ export function BlockEditor({
       initializedKey.current = docKey
       parsing.current = false
       finishHydration(hydrationGate.current, generation)
+      setHydrationFailed(false)
+      revealHost(hostRef.current)
       publishBlockTextIndex()
       return
     }
     parsing.current = true
+    const failHydration = (err: unknown, what: string) => {
+      console.error(`[block editor] ${what} failed:`, err)
+      setHydrationFailed(true)
+      showToast("Couldn't load this note in block mode — switch to raw to edit it.", { kind: "error" })
+    }
     ;(async () => {
-      const pre = preprocessWikilinks(initialMarkdown)
-      const parsed = (await editor.tryParseMarkdownToBlocks(pre)) as PartialBlock[]
-      const hydrated = restoreEmptyParagraphs(
-        hydrateWikilinkBlocks(parsed),
-      ) as PartialBlock[]
+      let hydrated: PartialBlock[]
+      try {
+        const pre = preprocessWikilinks(initialMarkdown)
+        const parsed = (await editor.tryParseMarkdownToBlocks(pre)) as PartialBlock[]
+        hydrated = restoreEmptyParagraphs(
+          hydrateWikilinkBlocks(parsed),
+        ) as PartialBlock[]
+      } catch (err) {
+        // Never leave the pre-hydration host hidden after a failed parse.
+        if (!disposed && isCurrentHydration(hydrationGate.current, generation)) {
+          revealHost(hostRef.current)
+          failHydration(err, "markdown parse")
+        } else {
+          console.error("[block editor] markdown parse failed:", err)
+        }
+        return
+      }
       // A newer docKey may have taken over while the parse awaited (file
       // switch, external reload bumping docRev). Mutating the editor now
       // would load this stale parse's blocks into the new document. The
       // newer effect run owns `parsing` — leave it untouched.
       if (disposed || !isCurrentHydration(hydrationGate.current, generation)) return
-      // Only replace when there's actual content to load. For a brand-new
-      // empty file, BlockNote's editor already has the default empty
-      // paragraph it created in useCreateBlockNote — replacing it with a
-      // freshly-built paragraph swaps plugin state in a way that makes
-      // the heading input rule silently no-op against it.
-      if (hydrated.length > 0) {
-        runWithHydrationSuppressed(hydrationGate.current, generation, () => {
-          editor.replaceBlocks(editor.document, hydrated)
-        })
-      }
-      // Strict Mode can dispose and replay this effect while parsing. Mark
-      // the key only after hydration so the replay still loads the note.
-      initializedKey.current = docKey
-      lastEmitted.current = initialMarkdown
-      parsing.current = false
-      finishHydration(hydrationGate.current, generation)
-      publishBlockTextIndex()
-      // If a search/palette jump is queued, it owns cursor + focus. Also bail
-      // when the editor is already focused — happens when an external reload
-      // (file watcher / AI apply) lands while the user is typing. Otherwise
-      // land the cursor in the first block so the first keystroke after open
-      // goes somewhere.
-      const hadPendingScroll = !!useStore.getState().pendingScroll
-      tryConsumePendingScroll()
-      if (
-        !hadPendingScroll &&
-        !editor.isFocused() &&
-        !document.activeElement?.closest("[data-find-bar]")
-      ) {
-        // For freshly-created files (createNewFile sets pendingCursorAtEnd
-        // to the new path), land the cursor at the end of the first block —
-        // which for a `# ` seed is inside the empty H1, ready for the user's
-        // title keystrokes. For any other open, "start" keeps the prior
-        // behavior.
-        const { openDoc, pendingCursorAtEnd, setPendingCursorAtEnd } = useStore.getState()
-        const placement: "start" | "end" =
-          pendingCursorAtEnd && openDoc && pendingCursorAtEnd === openDoc.path ? "end" : "start"
-        if (placement === "end") setPendingCursorAtEnd(null)
-        const firstBlock = (editor.document as Array<{ id?: string }>)[0]
-        if (firstBlock) {
+      // 4.S17: from here on this is the current hydration, so whatever
+      // happens (replaceBlocks throwing on an invalid block, a failing index
+      // publish, …) the host must not stay visibility:hidden forever. The
+      // happy path still reveals explicitly before placing the caret.
+      try {
+        // Only replace when there's actual content to load. For a brand-new
+        // empty file, BlockNote's editor already has the default empty
+        // paragraph it created in useCreateBlockNote — replacing it with a
+        // freshly-built paragraph swaps plugin state in a way that makes
+        // the heading input rule silently no-op against it.
+        if (hydrated.length > 0) {
           try {
-            editor.setTextCursorPosition(firstBlock as never, placement)
-            focusFrame = requestAnimationFrame(() => {
-              focusFrame = null
-              if (!disposed && !document.activeElement?.closest("[data-find-bar]")) {
-                editor.focus()
-              }
+            runWithHydrationSuppressed(hydrationGate.current, generation, () => {
+              editor.replaceBlocks(editor.document, hydrated)
             })
-          } catch {
-            // Block went away mid-frame; nothing to recover.
+          } catch (err) {
+            // Treat like a parse failure: leave the doc un-initialized and
+            // `parsing` set so no export of the (possibly partial / default)
+            // editor content ever overwrites the file.
+            failHydration(err, "loading parsed blocks")
+            return
           }
+        }
+        // Strict Mode can dispose and replay this effect while parsing. Mark
+        // the key only after hydration so the replay still loads the note.
+        initializedKey.current = docKey
+        lastEmitted.current = initialMarkdown
+        parsing.current = false
+        finishHydration(hydrationGate.current, generation)
+        setHydrationFailed(false)
+        // The hydrated blocks are committed: show the host before placing the
+        // caret / focusing (a visibility:hidden element cannot take focus).
+        blockIndexCache.current = null
+        revealHost(hostRef.current)
+        publishBlockTextIndex()
+        // If a search/palette jump is queued, it owns cursor + focus. Also bail
+        // when the editor is already focused — happens when an external reload
+        // (file watcher / AI apply) lands while the user is typing. Otherwise
+        // land the cursor in the first block so the first keystroke after open
+        // goes somewhere.
+        const hadPendingScroll = !!useStore.getState().pendingScroll
+        tryConsumePendingScroll()
+        if (
+          !hadPendingScroll &&
+          !editor.isFocused() &&
+          canAutoFocusEditor(hostRef.current)
+        ) {
+          // For freshly-created files (createNewFile sets pendingCursorAtEnd
+          // to the new path), land the cursor at the end of the first block —
+          // which for a `# ` seed is inside the empty H1, ready for the user's
+          // title keystrokes. For any other open, "start" keeps the prior
+          // behavior.
+          const { openDoc, pendingCursorAtEnd, setPendingCursorAtEnd } = useStore.getState()
+          const placement: "start" | "end" =
+            pendingCursorAtEnd && openDoc && pendingCursorAtEnd === openDoc.path ? "end" : "start"
+          if (placement === "end") setPendingCursorAtEnd(null)
+          const firstBlock = (editor.document as Array<{ id?: string }>)[0]
+          if (firstBlock) {
+            try {
+              editor.setTextCursorPosition(firstBlock as never, placement)
+              focusFrame = requestAnimationFrame(() => {
+                focusFrame = null
+                if (!disposed && canAutoFocusEditor(hostRef.current)) {
+                  editor.focus()
+                }
+              })
+            } catch {
+              // Block went away mid-frame; nothing to recover.
+            }
+          }
+        }
+      } catch (err) {
+        console.error("[block editor] hydration failed:", err)
+      } finally {
+        if (!disposed && isCurrentHydration(hydrationGate.current, generation)) {
+          revealHost(hostRef.current)
         }
       }
     })()
@@ -324,6 +469,13 @@ export function BlockEditor({
   }, [pendingScroll, docKey, clearBlockFindHighlight])
 
   useEffect(() => () => {
+    // Emit the final debounced keystrokes while this document is still the
+    // current one (unmount, mode switch, docKey change).
+    flushExport()
+    if (indexTimer.current !== null) {
+      window.clearTimeout(indexTimer.current)
+      indexTimer.current = null
+    }
     // Invalidate any markdown export still awaiting BlockNote serialization.
     // Without a successor hydration generation, an unmounted editor's async
     // onChange could otherwise publish into the next open note.
@@ -331,13 +483,68 @@ export function BlockEditor({
     clearBlockFindHighlight()
     const { blockTextIndex, setBlockTextIndex } = useStore.getState()
     if (blockTextIndex?.docKey === docKey) setBlockTextIndex(null)
-  }, [docKey, clearBlockFindHighlight])
+  }, [docKey, clearBlockFindHighlight, flushExport])
+
+  // Flush the debounced export before anything else reads the document:
+  // blur, a mode switch or file navigation (both observed synchronously as
+  // the store changes, before React unmounts us), page hide, and any save
+  // flush that calls `flushPendingBlockExports`.
+  useEffect(() => {
+    const host = hostRef.current
+    const unregister = registerPendingExportFlush(flushExport)
+    const unsubscribe = useStore.subscribe((state, prev) => {
+      if (
+        state.editorMode !== prev.editorMode ||
+        state.selectedPath !== prev.selectedPath ||
+        state.openDoc?.path !== prev.openDoc?.path
+      ) {
+        flushExport()
+      }
+    })
+    host?.addEventListener("focusout", flushExport)
+    window.addEventListener("pagehide", flushExport)
+    window.addEventListener("beforeunload", flushExport)
+    return () => {
+      unregister()
+      unsubscribe()
+      host?.removeEventListener("focusout", flushExport)
+      window.removeEventListener("pagehide", flushExport)
+      window.removeEventListener("beforeunload", flushExport)
+    }
+  }, [flushExport])
+
+  // Publish the Find index once when Find opens; drop it when Find closes.
+  useEffect(() => useFindState.subscribe((state, prev) => {
+    if (state.open === prev.open) return
+    if (state.open) {
+      if (initializedKey.current === docKey && !parsing.current) publishBlockTextIndex()
+      return
+    }
+    if (indexTimer.current !== null) {
+      window.clearTimeout(indexTimer.current)
+      indexTimer.current = null
+    }
+    const { blockTextIndex, setBlockTextIndex } = useStore.getState()
+    if (blockTextIndex?.docKey === docKey) setBlockTextIndex(null)
+  }), [docKey, publishBlockTextIndex])
+
+  // Pre-hydration frame (4.S17): BlockNote mounts with a default empty
+  // paragraph before the async parse lands. Hide the host before first paint
+  // and reveal it when hydration commits, so the blank frame never shows.
+  useLayoutEffect(() => {
+    const host = hostRef.current
+    if (host && initializedKey.current === null) host.style.visibility = "hidden"
+  }, [])
 
   // WKWebView reports clipboard images as types=["Files"] with empty
   // items/files. BlockNote's paste plugin never fires uploadFile, so
   // catch it ourselves and insert via the editor API.
   useEffect(() => {
     async function onPaste(e: ClipboardEvent) {
+      // Document-level capture sees every paste in the window. Only handle
+      // the ones aimed at this editor (not the AI composer, Properties, …).
+      const host = hostRef.current
+      if (!host || !(e.target instanceof Node) || !host.contains(e.target)) return
       const cd = e.clipboardData
       if (!cd) return
       // WKWebView surfaces a clipboard image as types=["Files"] with empty
@@ -421,6 +628,9 @@ export function BlockEditor({
       const mod = e.metaKey || e.ctrlKey
       if (!mod || !e.shiftKey) return
       if (e.key !== "v" && e.key !== "V") return
+      // BlockNote's own inputs (link URL, etc.) keep the native paste.
+      const target = e.target as Element | null
+      if (target?.closest?.("input, textarea")) return
       e.preventDefault()
       e.stopPropagation()
       try {
@@ -437,6 +647,7 @@ export function BlockEditor({
         }
       } catch (err) {
         console.error("[plain paste] failed:", err)
+        showToast(`Couldn't paste as plain text: ${errorText(err)}`, { kind: "error" })
       }
     }
     host.addEventListener("keydown", onKeyDown, true)
@@ -444,6 +655,17 @@ export function BlockEditor({
   }, [editor])
 
   useLinkActivation(hostRef)
+
+  // BlockNote mounts the suggestion component only while the `[[` menu is
+  // open, so its unmount marks the end of a popup session.
+  const wikilinkMenu = useMemo(() => {
+    const session = noteSession.current
+    function WikilinkMenuSession(props: Parameters<typeof WikilinkSuggestionMenu>[0]) {
+      useEffect(() => () => session.end(), [])
+      return <WikilinkSuggestionMenu {...props} />
+    }
+    return WikilinkMenuSession
+  }, [])
 
   // Publish the auto-rename "title is done" signal: the first H1 is committed
   // once the cursor has left the heading block (Enter pressed / clicked away).
@@ -453,6 +675,9 @@ export function BlockEditor({
   const publishHeadingCommit = useCallback(() => {
     const path = useStore.getState().openDoc?.path ?? null
     if (!path) return
+    // 1B9: only auto-rename consumes this; skip the cursor lookup + scan
+    // for every note it can't act on.
+    if (!headingCommitRelevant(path)) return
     let cursorBlockId: string | undefined
     try {
       cursorBlockId = editor.getTextCursorPosition()?.block?.id
@@ -488,30 +713,24 @@ export function BlockEditor({
       <BlockNoteView
         editor={editor}
         theme={theme}
+        editable={!hydrationFailed}
         formattingToolbar={false}
         sideMenu={false}
         slashMenu={false}
         emojiPicker={false}
         tableHandles={false}
-        onChange={async () => {
+        onChange={() => {
+          // Any document change (hydration included) invalidates the index.
+          blockIndexCache.current = null
           const generation = hydrationGate.current.generation
           if (!canEmitHydrationChange(hydrationGate.current, generation)) return
-          publishBlockTextIndex()
+          scheduleBlockTextIndex()
           // Keep the auto-rename commitment signal fresh on structural edits
           // too (e.g. the Enter that adds the block after the heading).
           publishHeadingCommit()
-          const md = await editor.blocksToMarkdownLossy(
-            prepareBlocksForMarkdownExport(editor.document) as never,
-          )
-          if (!canEmitHydrationChange(hydrationGate.current, generation)) return
-          // The export path emits our wikilinks as bracketed text already
-          // (via the inline spec's toExternalHTML); the postprocess only
-          // matters if BlockNote's HTML→markdown step escapes a bracket.
-          const out = encodeEmptyParagraphMarkers(postprocessWikilinks(md))
-          if (out !== lastEmitted.current) {
-            lastEmitted.current = out
-            onChangeMarkdown(out)
-          }
+          // Serializing the whole document per transaction is the hot path
+          // (1B2): debounce it, flushing on blur / navigation / unmount.
+          scheduleExport(generation)
         }}
       >
         <MarkdownFormattingToolbar />
@@ -532,14 +751,14 @@ export function BlockEditor({
             const root = useStore.getState().rootPath
             if (!root) return []
             try {
-              const notes = await fetchVaultNotes(root)
+              const notes = await noteSession.current.get(root)
               if (useStore.getState().rootPath !== root) return []
               return filterForMenu(notes, query)
             } catch {
               return []
             }
           }}
-          suggestionMenuComponent={WikilinkSuggestionMenu}
+          suggestionMenuComponent={wikilinkMenu}
           onItemClick={(item) => {
             // BlockNote's SuggestionMenuWrapper has already deleted the
             // `[[` trigger plus any query characters before invoking us.
@@ -633,4 +852,57 @@ function filterForMenu(notes: VaultNote[], query: string): WikilinkMenuItem[] {
   }
   scored.sort((a, b) => a.score - b.score || a.item.title.localeCompare(b.item.title))
   return scored.slice(0, 12).map((s) => s.item)
+}
+
+function revealHost(host: HTMLElement | null) {
+  if (host && host.style.visibility === "hidden") host.style.visibility = ""
+}
+
+/**
+ * 4.S2: mount-time auto-focus must not steal focus from another surface
+ * the user is working in (AI composer, Properties, a modal, …). Focus on the
+ * body, inside this editor's pane (except the Find bar), or inside the file
+ * tree is fair game; an editable control or modal elsewhere is not.
+ */
+export function canAutoFocusEditor(host: HTMLElement | null): boolean {
+  const active = document.activeElement as HTMLElement | null
+  if (!active || active === document.body || active === document.documentElement) return true
+  if (active.closest("[data-find-bar]")) return false
+  if (host && host.contains(active)) return true
+  if (active.closest('[aria-modal="true"]')) return false
+  const pane = host?.parentElement
+  if (pane && pane.contains(active)) return true
+  if (active.closest("[data-file-tree]")) return true
+  const editable =
+    active.tagName === "INPUT" ||
+    active.tagName === "TEXTAREA" ||
+    active.tagName === "SELECT" ||
+    active.isContentEditable ||
+    active.closest('[contenteditable="true"], [contenteditable=""]') !== null
+  return !editable
+}
+
+/**
+ * 1B8: one vault-note fetch per `[[` popup session instead of one per typed
+ * character. `end()` (menu closed) or a vault switch starts a new session;
+ * a failed fetch is not cached so the next keystroke retries.
+ */
+export function createVaultNoteSessionCache(
+  fetchNotes: (root: string) => Promise<VaultNote[]>,
+) {
+  let session: { root: string; notes: Promise<VaultNote[]> } | null = null
+  return {
+    get(root: string): Promise<VaultNote[]> {
+      if (session && session.root === root) return session.notes
+      const current = { root, notes: fetchNotes(root) }
+      session = current
+      current.notes.catch(() => {
+        if (session === current) session = null
+      })
+      return current.notes
+    },
+    end() {
+      session = null
+    },
+  }
 }

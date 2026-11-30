@@ -1,12 +1,17 @@
+// @vitest-environment jsdom
 import { describe, expect, it } from "vitest"
 import {
   PILL_CLASS,
+  SENTINEL_ATTR,
   SKILL_PILL_CLASS,
   insertLineBreakAtCaret,
   insertTextAtCaret,
+  isSentinel,
   makeSkillPill,
+  normalizeSentinel,
   readEditorState,
   renderTextToEditor,
+  serializePill,
   setCaretAtTextOffset,
 } from "../composerDOM"
 
@@ -149,7 +154,93 @@ describe("insertLineBreakAtCaret", () => {
     insertLineBreakAtCaret()
     const { text } = readEditorState(div)
     expect(text).toBe("one\n")
-    expect(div.querySelectorAll("br")).toHaveLength(1)
+    // One real break; a trailing break also gets a zero-width sentinel so
+    // the empty last line renders (see the sentinel tests below).
+    expect(div.querySelectorAll(`br:not([${SENTINEL_ATTR}])`)).toHaveLength(1)
+    cleanup(div)
+  })
+
+  it("adds a trailing sentinel <br> when the break ends the content", () => {
+    const div = mount()
+    renderTextToEditor(div, "one")
+    setCaretAtTextOffset(div, 3)
+    insertLineBreakAtCaret(div)
+    const brs = div.querySelectorAll("br")
+    expect(brs).toHaveLength(2)
+    expect(isSentinel(brs[1])).toBe(true)
+    // Caret sits between the real break and the sentinel — on the new line.
+    expect(readEditorState(div)).toEqual({ text: "one\n", caret: 4 })
+    cleanup(div)
+  })
+
+  it("does not add a sentinel for a break in the middle of text", () => {
+    const div = mount()
+    renderTextToEditor(div, "onetwo")
+    setCaretAtTextOffset(div, 3)
+    insertLineBreakAtCaret(div)
+    expect(div.querySelectorAll(`br[${SENTINEL_ATTR}]`)).toHaveLength(0)
+    expect(readEditorState(div)).toEqual({ text: "one\ntwo", caret: 4 })
+    cleanup(div)
+  })
+
+  it("a second Shift+Enter at the end keeps exactly one sentinel", () => {
+    const div = mount()
+    renderTextToEditor(div, "one")
+    setCaretAtTextOffset(div, 3)
+    insertLineBreakAtCaret(div)
+    insertLineBreakAtCaret(div)
+    expect(div.querySelectorAll(`br[${SENTINEL_ATTR}]`)).toHaveLength(1)
+    expect(readEditorState(div)).toEqual({ text: "one\n\n", caret: 5 })
+    cleanup(div)
+  })
+})
+
+describe("trailing sentinel", () => {
+  it("renderTextToEditor adds one for a trailing newline and the text round-trips", () => {
+    const div = mount()
+    renderTextToEditor(div, "a\n")
+    expect(div.querySelectorAll(`br[${SENTINEL_ATTR}]`)).toHaveLength(1)
+    expect(readEditorState(div).text).toBe("a\n")
+    setCaretAtTextOffset(div, 2)
+    expect(readEditorState(div).caret).toBe(2)
+    cleanup(div)
+  })
+
+  it("normalizeSentinel drops a sentinel once text follows the break", () => {
+    const div = mount()
+    renderTextToEditor(div, "a\n")
+    // Simulate the browser inserting typed text before the sentinel.
+    const sentinel = div.querySelector(`br[${SENTINEL_ATTR}]`)!
+    sentinel.before(document.createTextNode("b"))
+    expect(normalizeSentinel(div)).toBe(true)
+    expect(div.querySelectorAll(`br[${SENTINEL_ATTR}]`)).toHaveLength(0)
+    expect(readEditorState(div).text).toBe("a\nb")
+    cleanup(div)
+  })
+
+  it("normalizeSentinel drops a sentinel whose real break was deleted", () => {
+    const div = mount()
+    renderTextToEditor(div, "a\n")
+    div.querySelector(`br:not([${SENTINEL_ATTR}])`)!.remove()
+    expect(normalizeSentinel(div)).toBe(true)
+    expect(div.querySelectorAll("br")).toHaveLength(0)
+    cleanup(div)
+  })
+
+  it("normalizeSentinel leaves a valid sentinel alone", () => {
+    const div = mount()
+    renderTextToEditor(div, "a\n")
+    expect(normalizeSentinel(div)).toBe(false)
+    expect(div.querySelectorAll(`br[${SENTINEL_ATTR}]`)).toHaveLength(1)
+    cleanup(div)
+  })
+
+  it("serializePill matches the serialized length of skill and note pills", () => {
+    const div = mount()
+    renderTextToEditor(div, "[[skill:critique]][[Alpha]]")
+    const [skill, note] = Array.from(div.querySelectorAll<HTMLElement>(`.${PILL_CLASS}`))
+    expect(serializePill(skill)).toBe("[[skill:critique]]")
+    expect(serializePill(note)).toBe("[[Alpha]]")
     cleanup(div)
   })
 })

@@ -4,6 +4,7 @@ import { useStore } from "../../lib/store"
 import { flushOpenDocSave } from "../../lib/writeDoc"
 import { errorText } from "../../lib/toast"
 import { findNode } from "../tree/findNode"
+import { flushPendingBlockExports } from "./blockEditorHydration"
 
 export function useOpenFile() {
   const selectedPath = useStore((s) => s.selectedPath)
@@ -58,12 +59,44 @@ export function useOpenFile() {
       })
     }
 
+    // Before the buffer is replaced (or closed) after an await, the user may
+    // have typed into the old note — focus can stay in the block editor, e.g.
+    // after a wikilink click. Pull any debounced block export into the store
+    // FIRST (once the buffer is swapped, EditorPane's docRev guard drops it),
+    // then decide on FRESH state and save those bytes while the old path is
+    // still current. Repeat while each save's await lets newer keystrokes in;
+    // stop if a save leaves the same text dirty (nothing more to do here).
+    // Returns false when navigation must stop (cancelled, superseded, the
+    // target is already open, or the save failed and selection was restored).
+    let lastFlushedText: string | null = null
+    const saveLatestSource = async (): Promise<boolean> => {
+      while (true) {
+        if (cancelled || useStore.getState().selectedPath !== selectedPath) return false
+        flushPendingBlockExports()
+        const current = useStore.getState().openDoc
+        if (selectedPath && current?.path === selectedPath) return false
+        if (!current?.dirty || current.text === lastFlushedText) return true
+        sourcePath = current.path
+        lastFlushedText = current.text
+        try {
+          await flushOpenDocSave(sourcePath)
+        } catch {
+          restoreSourceSelection()
+          return false
+        }
+      }
+    }
+
     ;(async () => {
       if (sourcePath) {
         try {
           // Await the coordinator before crossing the read boundary. This
           // serializes the old document's bytes ahead of any replacement and
           // prevents a later path from replacing its single queued snapshot.
+          // (flushOpenDocSave also drains pending block exports; doing it here
+          // keeps that guarantee local to the navigation decision.)
+          flushPendingBlockExports()
+          lastFlushedText = useStore.getState().openDoc?.text ?? null
           await flushOpenDocSave(sourcePath)
           // A concurrent rename can move the buffer while this navigation is
           // waiting at the coordinator barrier. Follow the live source path
@@ -78,6 +111,8 @@ export function useOpenFile() {
       if (cancelled || useStore.getState().selectedPath !== selectedPath) return
 
       if (!selectedPath) {
+        // Keystrokes may have landed while the save above was in flight.
+        if (!(await saveLatestSource())) return
         setOpenDoc(null)
         setLoadError(null)
         return
@@ -88,20 +123,7 @@ export function useOpenFile() {
         if (cancelled || useStore.getState().selectedPath !== selectedPath) return
 
         // The read can be slow enough for the user to type into the old note.
-        // Flush those latest bytes while the old path is still current before
-        // replacing the buffer with the newly read document.
-        const current = useStore.getState().openDoc
-        if (current?.path === selectedPath) return
-        if (current?.dirty) {
-          sourcePath = current.path
-          try {
-            await flushOpenDocSave(sourcePath)
-          } catch {
-            restoreSourceSelection()
-            return
-          }
-        }
-        if (cancelled || useStore.getState().selectedPath !== selectedPath) return
+        if (!(await saveLatestSource())) return
         if (useStore.getState().openDoc?.path === selectedPath) return
         // The digest travels with the text: it is the precondition every save
         // of this buffer asserts against (S2.3).

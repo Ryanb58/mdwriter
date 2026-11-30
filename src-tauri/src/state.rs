@@ -1,8 +1,8 @@
+use crate::commands::watch::VaultDebouncer;
 use crate::errors::{AppError, Result};
-use notify::RecommendedWatcher;
-use notify_debouncer_full::{Debouncer, FileIdMap};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Everything that is scoped to one editor window: which vault it has open and
@@ -15,7 +15,11 @@ use std::sync::{Arc, Mutex, RwLock};
 #[derive(Default)]
 pub struct WindowState {
     pub active_vault: Mutex<Option<PathBuf>>,
-    pub watcher: Mutex<Option<Debouncer<RecommendedWatcher, FileIdMap>>>,
+    pub watcher: Mutex<Option<VaultDebouncer>>,
+    /// Bumped by every `search_vault` call from this window. An in-flight
+    /// search polls it and gives up as soon as a newer one has started, so
+    /// typing quickly never leaves stale vault walks running.
+    pub search_generation: AtomicU64,
 }
 
 impl WindowState {
@@ -40,15 +44,29 @@ impl WindowState {
     /// arbitrary directory — including at another window's vault. `list_tree`
     /// is the authority that sets the scope; everything else only validates
     /// against it.
+    ///
+    /// The returned path is canonical; callers pass it on rather than
+    /// canonicalizing again.
     pub fn ensure_within_active_vault(&self, path: &Path) -> Result<PathBuf> {
         let canon = path
             .canonicalize()
             .map_err(|_| AppError::NotFound(path.display().to_string()))?;
         let root = self.active_vault_root()?;
+        // The stored root is canonical already (`list_tree` canonicalizes
+        // before claiming scope), so the common case needs no second
+        // `canonicalize` syscall. This is sound for any stored root: `canon`
+        // has no symlinks, `.` or `..`, so a root that is a component-wise
+        // prefix of it is itself a canonical path to an ancestor directory.
+        // A stored root that is *not* canonical simply fails this check and
+        // takes the slow path below, which is the old comparison. (An empty or
+        // relative root would be a vacuous prefix, hence `is_absolute`.)
+        if root.is_absolute() && canon.starts_with(&root) {
+            return Ok(canon);
+        }
         let root_canon = root
             .canonicalize()
             .map_err(|_| AppError::NotFound(root.display().to_string()))?;
-        if canon == root_canon || canon.starts_with(&root_canon) {
+        if canon.starts_with(&root_canon) {
             Ok(canon)
         } else {
             Err(AppError::InvalidPath(format!(
@@ -235,16 +253,15 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::watch::new_vault_debouncer;
     use notify::{RecursiveMode, Watcher};
-    use notify_debouncer_full::new_debouncer;
     use std::sync::Weak;
-    use std::time::Duration;
     use tempfile::{tempdir, TempDir};
 
     /// A real watcher of the exact production type, so drop behavior under test
     /// is the drop behavior that ships.
-    fn watch(dir: &TempDir) -> Debouncer<RecommendedWatcher, FileIdMap> {
-        let mut debouncer = new_debouncer(Duration::from_millis(150), None, |_result| {}).unwrap();
+    fn watch(dir: &TempDir) -> VaultDebouncer {
+        let mut debouncer = new_vault_debouncer(|_result| {}).unwrap();
         debouncer
             .watcher()
             .watch(dir.path(), RecursiveMode::Recursive)
@@ -558,6 +575,80 @@ mod tests {
                 .unwrap()
                 .ensure_within_active_vault(&vault.path().join("missing.md")),
             Err(AppError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn ensure_within_active_vault_rejects_dotdot_escapes_and_prefix_siblings() {
+        let parent = tempdir().unwrap();
+        let vault = parent.path().join("vault");
+        let sibling = parent.path().join("vault2");
+        std::fs::create_dir(&vault).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(sibling.join("s.md"), "s").unwrap();
+        let app = AppState::default();
+        let state = app.get_or_create("a");
+        state.set_active_vault(Some(vault.canonicalize().unwrap()));
+
+        // `vault/../vault2/s.md` textually starts with the vault root; it must
+        // be judged by where it resolves, not by its spelling.
+        assert!(matches!(
+            state.ensure_within_active_vault(&vault.join("..").join("vault2").join("s.md")),
+            Err(AppError::InvalidPath(_))
+        ));
+        // A sibling whose name merely has the vault's name as a string prefix.
+        assert!(matches!(
+            state.ensure_within_active_vault(&sibling),
+            Err(AppError::InvalidPath(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_within_active_vault_rejects_symlink_escapes() {
+        let vault = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.md"), "secret").unwrap();
+        std::os::unix::fs::symlink(outside.path(), vault.path().join("link")).unwrap();
+        let app = AppState::default();
+        let state = app.get_or_create("a");
+        state.set_active_vault(Some(vault.path().canonicalize().unwrap()));
+
+        assert!(matches!(
+            state.ensure_within_active_vault(&vault.path().join("link")),
+            Err(AppError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            state.ensure_within_active_vault(&vault.path().join("link").join("secret.md")),
+            Err(AppError::InvalidPath(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_within_active_vault_still_accepts_a_non_canonical_stored_root() {
+        // The fast path compares against the stored root as-is; a stored root
+        // that goes through a symlink must still work via the slow path, and
+        // must still reject what lies outside the resolved vault.
+        let real = tempdir().unwrap();
+        let links = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let alias = links.path().join("alias");
+        std::os::unix::fs::symlink(real.path(), &alias).unwrap();
+        std::fs::write(real.path().join("n.md"), "n").unwrap();
+        let app = AppState::default();
+        let state = app.get_or_create("a");
+        state.set_active_vault(Some(alias.clone()));
+
+        assert_eq!(
+            state
+                .ensure_within_active_vault(&alias.join("n.md"))
+                .unwrap(),
+            real.path().canonicalize().unwrap().join("n.md")
+        );
+        assert!(matches!(
+            state.ensure_within_active_vault(outside.path()),
+            Err(AppError::InvalidPath(_))
         ));
     }
 

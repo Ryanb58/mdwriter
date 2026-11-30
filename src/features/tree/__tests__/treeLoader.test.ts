@@ -200,4 +200,50 @@ describe("treeLoader", () => {
     expect(findNode(useStore.getState().tree, "/vault/notes/new.md")?.kind).toBe("file")
     expect(findNode(useStore.getState().tree, "/vault/notes/old.md")).toBeNull()
   })
+
+  it("reloads loaded folders in parallel per depth with a single tree commit", async () => {
+    useStore.setState({
+      tree: dir("/vault", [
+        dir("/vault/a", [dir("/vault/a/deep", [file("/vault/a/deep/x.md")])]),
+        dir("/vault/b", [file("/vault/b/y.md")]),
+      ]),
+    })
+    harness.listTree.mockResolvedValue(
+      dir("/vault", [dir("/vault/a", [], false), dir("/vault/b", [], false)]),
+    )
+    const gates = new Map<string, ReturnType<typeof deferred<TreeNode>>>()
+    harness.listDirectory.mockImplementation((path: string) => {
+      const g = deferred<TreeNode>()
+      gates.set(path, g)
+      return g.promise
+    })
+    let treeWrites = 0
+    const unsub = useStore.subscribe((s, prev) => { if (s.tree !== prev.tree) treeWrites++ })
+
+    const reloading = reloadLoadedDirectories()
+    // Depth 1 siblings are both in flight before either resolves.
+    await vi.waitFor(() => expect(gates.size).toBe(2))
+    expect([...gates.keys()].sort()).toEqual(["/vault/a", "/vault/b"])
+    gates.get("/vault/a")!.resolve(dir("/vault/a", [dir("/vault/a/deep", [], false)]))
+    gates.get("/vault/b")!.resolve(dir("/vault/b", [file("/vault/b/y2.md")]))
+    await vi.waitFor(() => expect(gates.has("/vault/a/deep")).toBe(true))
+    gates.get("/vault/a/deep")!.resolve(dir("/vault/a/deep", [file("/vault/a/deep/x2.md")]))
+    await reloading
+    unsub()
+
+    expect(treeWrites).toBe(1)
+    const tree = useStore.getState().tree
+    expect(findNode(tree, "/vault/a/deep/x2.md")?.kind).toBe("file")
+    expect(findNode(tree, "/vault/b/y2.md")?.kind).toBe("file")
+  })
+
+  it("records a per-folder error without failing the whole reload", async () => {
+    useStore.setState({ tree: dir("/vault", [dir("/vault/a", [file("/vault/a/x.md")])]) })
+    harness.listTree.mockResolvedValue(dir("/vault", [dir("/vault/a", [], false)]))
+    harness.listDirectory.mockRejectedValue(new Error("denied"))
+
+    await reloadLoadedDirectories()
+
+    expect(useStore.getState().folderLoadErrors["/vault/a"]).toBe("denied")
+  })
 })

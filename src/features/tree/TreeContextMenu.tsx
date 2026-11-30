@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { createPortal } from "react-dom"
 
 export type ContextAction = {
   label: string
@@ -37,7 +38,8 @@ export function TreeContextMenu({
     }
   }, [onClose])
 
-  // Flip the menu if it would overflow viewport edges.
+  // Position from the *current* x/y every time (so reopening at a new spot
+  // moves the menu), flipping when it would overflow the viewport.
   useLayoutEffect(() => {
     const el = ref.current
     if (!el) return
@@ -51,13 +53,46 @@ export function TreeContextMenu({
     if (top + rect.height > window.innerHeight - margin) {
       top = Math.max(margin, window.innerHeight - rect.height - margin)
     }
-    if (top !== y || left !== x) setPos({ top, left })
+    setPos((prev) => (prev.top === top && prev.left === left ? prev : { top, left }))
   }, [x, y])
 
-  return (
+  // Focus management: move focus into the menu on open, give it back to the
+  // opener on close (unless the action already moved focus somewhere real,
+  // e.g. an inline rename input).
+  useLayoutEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const menu = ref.current
+    menu?.querySelector<HTMLElement>('[role="menuitem"]')?.focus()
+    return () => {
+      const active = document.activeElement
+      const focusLost = !active || active === document.body || (menu?.contains(active) ?? false)
+      if (focusLost && opener?.isConnected) opener.focus()
+    }
+  }, [])
+
+  function onMenuKeyDown(e: React.KeyboardEvent) {
+    const items = Array.from(
+      ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [],
+    )
+    if (items.length === 0) return
+    const i = items.indexOf(document.activeElement as HTMLElement)
+    let next: number | null = null
+    if (e.key === "ArrowDown") next = (i + 1) % items.length
+    else if (e.key === "ArrowUp") next = (i - 1 + items.length) % items.length
+    else if (e.key === "Home") next = 0
+    else if (e.key === "End") next = items.length - 1
+    else if (e.key === "Tab") { e.preventDefault(); onClose(); return }
+    if (next === null) return
+    e.preventDefault()
+    items[next].focus()
+  }
+
+  return createPortal(
     <div
       ref={ref}
       role="menu"
+      onKeyDown={onMenuKeyDown}
+      onContextMenu={(e) => e.preventDefault()}
       className="fixed z-50 min-w-[200px] rounded-lg border border-border-strong bg-elevated py-1 text-[13px] select-none"
       style={{
         top: pos.top,
@@ -71,6 +106,7 @@ export function TreeContextMenu({
           {group.map((a) => (
             <button
               key={a.label}
+              type="button"
               role="menuitem"
               onClick={() => { a.onClick(); onClose() }}
               className={[
@@ -95,6 +131,7 @@ export function TreeContextMenu({
           ))}
         </div>
       ))}
-    </div>
+    </div>,
+    document.body,
   )
 }

@@ -1,23 +1,9 @@
 import { useStore, type AppStore } from "./store"
+import { pathIsWithin, remapPath } from "./paths"
 
-/** True when path is root itself or a descendant separated by `/` or `\\`. */
-export function pathIsWithin(path: string, root: string): boolean {
-  if (path === root) return true
-  if (root.endsWith("/") || root.endsWith("\\")) return path.startsWith(root)
-  return path.startsWith(`${root}/`) || path.startsWith(`${root}\\`)
-}
-
-function remapPath(path: string, from: string, to: string): string | null {
-  if (path === from) return to
-  for (const separator of ["/", "\\"]) {
-    const prefix = from.endsWith(separator) ? from : `${from}${separator}`
-    if (path.startsWith(prefix)) {
-      const targetPrefix = to.endsWith(separator) ? to : `${to}${separator}`
-      return `${targetPrefix}${path.slice(prefix.length)}`
-    }
-  }
-  return null
-}
+// Re-exported: callers import it from here; the implementation lives with the
+// other path helpers.
+export { pathIsWithin }
 
 function remapOptional(path: string | null, from: string, to: string): string | null {
   return path ? remapPath(path, from, to) ?? path : null

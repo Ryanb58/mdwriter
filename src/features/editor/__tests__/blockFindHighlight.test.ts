@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { highlightBlockFindTarget } from "../blockFindHighlight"
 
@@ -93,6 +94,26 @@ describe("highlightBlockFindTarget", () => {
 
     result.cleanup()
     expect(document.querySelector(".block-find-highlight-overlay")).toBeNull()
+  })
+
+  it("redraws without scrolling when the target is a non-navigation refresh (4.C3)", () => {
+    const host = document.createElement("div")
+    host.innerHTML = '<div data-id="block-a"><span>Read the visible label</span></div>'
+    document.body.append(host)
+
+    const result = highlightBlockFindTarget(
+      host,
+      { blockId: "block-a", from: 0, to: 4, scroll: false },
+      vi.fn(),
+    )
+
+    expect(result.exact).toBe(true)
+    expect(document.querySelectorAll(".block-find-highlight-overlay").length).toBeGreaterThan(0)
+    expect(HTMLElement.prototype.scrollIntoView).not.toHaveBeenCalled()
+    result.cleanup()
+
+    highlightBlockFindTarget(host, { blockId: "block-a", from: 0, to: 4, scroll: true }, vi.fn())
+    expect(HTMLElement.prototype.scrollIntoView).toHaveBeenCalledTimes(1)
   })
 
   it("does not count text from nested block nodes toward the parent range", () => {

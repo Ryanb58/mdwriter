@@ -6,7 +6,27 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use tauri::State;
+use std::time::SystemTime;
+use tauri::Manager;
+
+/// Run blocking filesystem work on Tauri's blocking pool.
+///
+/// A non-`async` `#[tauri::command]` runs on the platform main thread, so any
+/// disk I/O it does (`sync_all` is `F_FULLFSYNC` on macOS, `canonicalize` can
+/// hang on a dead network mount, a `read_dir` of a big folder) freezes
+/// rendering and input in every window until it returns. Commands that touch
+/// the disk are `async` and hand the work to this instead. The closure's own
+/// `Result` is passed through untouched, so error kinds reach the frontend
+/// exactly as they did from the synchronous version.
+pub(crate) async fn run_blocking<T, F>(work: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| AppError::Io(format!("background task failed: {e}")))?
+}
 
 #[derive(Serialize, Debug)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -23,7 +43,11 @@ pub enum TreeNode {
 }
 
 fn file_mtime_secs(path: &Path) -> Option<i64> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    metadata_mtime_secs(&std::fs::metadata(path).ok()?)
+}
+
+fn metadata_mtime_secs(meta: &std::fs::Metadata) -> Option<i64> {
+    let modified = meta.modified().ok()?;
     let dur = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
     i64::try_from(dur.as_secs()).ok()
 }
@@ -80,9 +104,7 @@ fn lexical_join(base: &Path, tail: &[Component<'_>]) -> Result<PathBuf> {
 /// Resolve `target` to a canonical path and verify it lies within `root`.
 /// `root` must exist; `target` may or may not exist yet.
 fn resolve_in_root(root: &Path, target: &Path) -> Result<PathBuf> {
-    let root_canon = root
-        .canonicalize()
-        .map_err(|_| AppError::NotFound(root.display().to_string()))?;
+    let root_canon = canonical_root(root)?;
 
     // Walk from `target` up to its nearest existing ancestor, canonicalize
     // that, then re-append the missing components lexically. This handles
@@ -114,6 +136,47 @@ fn resolve_in_root(root: &Path, target: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Canonical form of a vault root, memoized per root.
+///
+/// Every scoped command used to `canonicalize()` the root on each call: one
+/// `lstat`/`readlink` per path component, on every autosave. The root a window
+/// stores is already canonical (`list_tree` canonicalizes before claiming
+/// scope), so the answer only changes if the folder vanishes. A cache hit is
+/// therefore re-validated with a single `stat`, and a failed `stat` evicts the
+/// entry and reports `NotFound` exactly as the uncached `canonicalize` did.
+fn canonical_root(root: &Path) -> Result<PathBuf> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let not_found = || AppError::NotFound(root.display().to_string());
+
+    let cached = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(root)
+        .cloned();
+    if let Some(canon) = cached {
+        // Stat the canonical path, not `root`: if a component of `root` was
+        // swapped for a symlink since, the canonical path is still the real
+        // directory the window was scoped to, and it is that one that must
+        // still exist.
+        if std::fs::metadata(&canon).is_ok() {
+            return Ok(canon);
+        }
+        cache.lock().unwrap_or_else(|e| e.into_inner()).remove(root);
+        return Err(not_found());
+    }
+
+    let canon = root.canonicalize().map_err(|_| not_found())?;
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    // Roots are vaults a user opened; this stays tiny. Bound it anyway so a
+    // long-lived process can't accumulate entries without limit.
+    if map.len() >= 64 {
+        map.clear();
+    }
+    map.insert(root.to_path_buf(), canon.clone());
+    Ok(canon)
+}
+
 // `tail` is pushed leaf-first while walking up; reverse it to root-first.
 fn collect_rev<'a>(tail: &[Component<'a>]) -> Vec<Component<'a>> {
     tail.iter().rev().copied().collect()
@@ -135,14 +198,22 @@ fn active_vault_root(state: &AppState, label: &str) -> Result<PathBuf> {
     state.get_or_create(label).active_vault_root()
 }
 
+// Every command below follows one shape: pull the window label and an owned
+// `AppHandle` out of the borrowed `WebviewWindow` on the async side, then do
+// all locking, canonicalizing and disk I/O inside `run_blocking`, resolving
+// `AppState` from the handle there. The `*_scoped` bodies are unchanged, so the
+// tests that drive them still exercise exactly what ships.
+
 #[tauri::command]
-pub fn list_tree<R: tauri::Runtime>(
+pub async fn list_tree<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
-    state: State<'_, AppState>,
     root: PathBuf,
     options: Option<TreeOptions>,
 ) -> Result<TreeNode> {
-    list_tree_scoped(state.inner(), window.label(), root, options)
+    let app = window.app_handle().clone();
+    let label = window.label().to_string();
+    run_blocking(move || list_tree_scoped(app.state::<AppState>().inner(), &label, root, options))
+        .await
 }
 
 fn list_tree_scoped(
@@ -165,15 +236,19 @@ fn list_tree_inner(canonical: &Path, options: Option<TreeOptions>) -> Result<Tre
 }
 
 #[tauri::command]
-pub fn list_directory<R: tauri::Runtime>(
+pub async fn list_directory<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
-    state: State<'_, AppState>,
     path: PathBuf,
     options: Option<TreeOptions>,
 ) -> Result<TreeNode> {
-    let root = active_vault_root(state.inner(), window.label())?;
-    let canonical = resolve_in_root(&root, &path)?;
-    list_directory_inner(&root, &canonical, options)
+    let app = window.app_handle().clone();
+    let label = window.label().to_string();
+    run_blocking(move || {
+        let root = active_vault_root(app.state::<AppState>().inner(), &label)?;
+        let canonical = resolve_in_root(&root, &path)?;
+        list_directory_inner(&root, &canonical, options)
+    })
+    .await
 }
 
 fn list_directory_inner(root: &Path, path: &Path, options: Option<TreeOptions>) -> Result<TreeNode> {
@@ -181,14 +256,60 @@ fn list_directory_inner(root: &Path, path: &Path, options: Option<TreeOptions>) 
         return Err(AppError::InvalidPath(format!("not a directory: {}", path.display())));
     }
     let opts = options.unwrap_or_default();
-    let gi = if opts.hide_gitignored { build_gitignore(root) } else { None };
-    build_shallow_directory(path, &opts, gi.as_ref())
+    let gi = if opts.hide_gitignored {
+        cached_gitignore(root)
+    } else {
+        None
+    };
+    build_shallow_directory(path, &opts, gi.as_deref())
 }
 
 fn build_gitignore(root: &Path) -> Option<Gitignore> {
     let mut builder = GitignoreBuilder::new(root);
     let _ = builder.add(root.join(".gitignore"));
     builder.build().ok()
+}
+
+/// Identity of `<root>/.gitignore` on disk: `(mtime, len)`, or `None` when the
+/// file is absent/unreadable. Length is folded in so a rewrite that lands in
+/// the same mtime tick (coarse-mtime filesystems) still invalidates unless it
+/// also keeps the exact byte count.
+type GitignoreStamp = Option<(Option<SystemTime>, u64)>;
+
+fn gitignore_stamp(root: &Path) -> GitignoreStamp {
+    let meta = std::fs::metadata(root.join(".gitignore")).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+type GitignoreCache = HashMap<PathBuf, (GitignoreStamp, Option<Arc<Gitignore>>)>;
+
+fn gitignore_cache() -> &'static Mutex<GitignoreCache> {
+    static CACHE: OnceLock<Mutex<GitignoreCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The compiled root `.gitignore`, rebuilt only when the file's stamp moves.
+/// Expanding a folder used to re-read and recompile it on every
+/// `list_directory`; now a cache hit costs one `stat`.
+fn cached_gitignore(root: &Path) -> Option<Arc<Gitignore>> {
+    let stamp = gitignore_stamp(root);
+    if let Some((cached_stamp, gi)) = gitignore_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(root)
+    {
+        if *cached_stamp == stamp {
+            return gi.clone();
+        }
+    }
+    // Compile outside the lock: it reads the file.
+    let gi = build_gitignore(root).map(Arc::new);
+    let mut map = gitignore_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 64 {
+        map.clear();
+    }
+    map.insert(root.to_path_buf(), (stamp, gi.clone()));
+    gi
 }
 
 fn build_shallow_directory(
@@ -208,15 +329,38 @@ fn build_shallow_directory(
     let mut children: Vec<TreeNode> = Vec::new();
     for entry in std::fs::read_dir(path)? {
         let entry = entry?;
+        let file_name = entry.file_name();
+        // Leading `.` is ASCII, so a byte check agrees with the old
+        // `to_string_lossy().starts_with('.')` without allocating for hidden
+        // entries.
+        if file_name.as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
         let entry_path = entry.path();
-        let entry_name = entry.file_name().to_string_lossy().into_owned();
-        if entry_name.starts_with('.') { continue; }
 
-        let is_dir = entry_path.is_dir();
+        // `file_type()` comes from the `readdir` record on most platforms (no
+        // syscall). Symlinks — and the rare platform/error case where the type
+        // is unknown — fall back to a `stat` that follows the link, which is
+        // what the old `entry_path.is_dir()` did, so a symlinked folder is
+        // still listed as a folder and a broken link as a (mtime-less) file.
+        let file_type = entry.file_type().ok();
+        let follows_link = file_type.is_none_or(|t| t.is_symlink());
+        let followed = if follows_link {
+            std::fs::metadata(&entry_path).ok()
+        } else {
+            None
+        };
+        let is_dir = match &followed {
+            Some(meta) => meta.is_dir(),
+            None => !follows_link && file_type.is_some_and(|t| t.is_dir()),
+        };
         if let Some(g) = gi {
             if g.matched(&entry_path, is_dir).is_ignore() { continue; }
         }
 
+        let entry_name = file_name
+            .into_string()
+            .unwrap_or_else(|raw| raw.to_string_lossy().into_owned());
         if is_dir {
             children.push(TreeNode::Dir {
                 name: entry_name,
@@ -225,7 +369,14 @@ fn build_shallow_directory(
                 loaded: false,
             });
         } else if is_visible_file(&entry_path, opts) {
-            let mtime = file_mtime_secs(&entry_path);
+            // One metadata call per *visible* file: reuse the followed stat
+            // for links, otherwise ask the entry (an `lstat`, identical to
+            // `stat` for a non-link).
+            let mtime = if follows_link {
+                followed.as_ref().and_then(metadata_mtime_secs)
+            } else {
+                entry.metadata().ok().as_ref().and_then(metadata_mtime_secs)
+            };
             children.push(TreeNode::File {
                 name: entry_name,
                 path: entry_path,
@@ -234,7 +385,7 @@ fn build_shallow_directory(
         }
     }
 
-    children.sort_by_key(sort_key);
+    children.sort_by_cached_key(sort_key);
 
     Ok(TreeNode::Dir { name, path: path.to_path_buf(), children, loaded: true })
 }
@@ -246,28 +397,40 @@ fn sort_key(node: &TreeNode) -> (u8, String) {
     }
 }
 
-fn ext_lower(p: &Path) -> Option<String> {
-    p.extension().and_then(|e| e.to_str()).map(|s| s.to_lowercase())
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FileKind {
+    Markdown,
+    Pdf,
+    Image,
+    Other,
 }
 
-fn is_markdown_file(p: &Path) -> bool {
-    matches!(ext_lower(p).as_deref(), Some("md") | Some("markdown"))
-}
-
-fn is_pdf_file(p: &Path) -> bool {
-    ext_lower(p).as_deref().map(|e| PDF_EXTS.contains(&e)).unwrap_or(false)
-}
-
-fn is_image_file(p: &Path) -> bool {
-    ext_lower(p).as_deref().map(|e| IMAGE_EXTS.contains(&e)).unwrap_or(false)
+/// Classify by extension without allocating. All known extensions are ASCII,
+/// so an ASCII case-insensitive compare matches what the old
+/// `to_lowercase()` + `==` did for every real file name.
+fn file_kind(p: &Path) -> FileKind {
+    let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+        return FileKind::Other;
+    };
+    let is_any = |list: &[&str]| list.iter().any(|known| ext.eq_ignore_ascii_case(known));
+    if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") {
+        FileKind::Markdown
+    } else if is_any(PDF_EXTS) {
+        FileKind::Pdf
+    } else if is_any(IMAGE_EXTS) {
+        FileKind::Image
+    } else {
+        FileKind::Other
+    }
 }
 
 fn is_visible_file(p: &Path, opts: &TreeOptions) -> bool {
-    if is_markdown_file(p) { return true; }
-    if opts.include_pdfs && is_pdf_file(p) { return true; }
-    if opts.include_images && is_image_file(p) { return true; }
-    if opts.include_unsupported && !is_markdown_file(p) && !is_pdf_file(p) && !is_image_file(p) { return true; }
-    false
+    match file_kind(p) {
+        FileKind::Markdown => true,
+        FileKind::Pdf => opts.include_pdfs,
+        FileKind::Image => opts.include_images,
+        FileKind::Other => opts.include_unsupported,
+    }
 }
 
 // --- Save preconditions (reference behavior S2.3) --------------------------
@@ -371,12 +534,13 @@ pub struct FileSnapshot {
 /// The returned `digest` is the window's save precondition: hand it back to
 /// `write_file` and the write is refused if disk has moved on since.
 #[tauri::command]
-pub fn read_file<R: tauri::Runtime>(
+pub async fn read_file<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
-    state: State<'_, AppState>,
     path: PathBuf,
 ) -> Result<FileSnapshot> {
-    read_file_scoped(state.inner(), window.label(), &path)
+    let app = window.app_handle().clone();
+    let label = window.label().to_string();
+    run_blocking(move || read_file_scoped(app.state::<AppState>().inner(), &label, &path)).await
 }
 
 fn read_file_scoped(state: &AppState, label: &str, path: &Path) -> Result<FileSnapshot> {
@@ -401,20 +565,26 @@ fn read_file_inner(path: &Path) -> Result<FileSnapshot> {
 /// only correct for callers that have no read to base a precondition on.
 /// Returns the digest of the bytes written.
 #[tauri::command]
-pub fn write_file<R: tauri::Runtime>(
+pub async fn write_file<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
-    state: State<'_, AppState>,
     path: PathBuf,
     text: String,
     expected_digest: Option<String>,
 ) -> Result<String> {
-    write_file_scoped(
-        state.inner(),
-        window.label(),
-        &path,
-        &text,
-        expected_digest.as_deref(),
-    )
+    let app = window.app_handle().clone();
+    let label = window.label().to_string();
+    // The per-path write lock in `write_checked` is a std `Mutex` taken and
+    // released entirely inside this closure — never held across an `.await`.
+    run_blocking(move || {
+        write_file_scoped(
+            app.state::<AppState>().inner(),
+            &label,
+            &path,
+            &text,
+            expected_digest.as_deref(),
+        )
+    })
+    .await
 }
 
 fn write_file_scoped(
@@ -434,13 +604,17 @@ fn write_file_scoped(
 /// — without it, BlockNote serializes the heading as `\n` and the
 /// auto-rename heuristic can't pick up an empty heading.
 #[tauri::command]
-pub fn create_file<R: tauri::Runtime>(
+pub async fn create_file<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
-    state: State<'_, AppState>,
     path: PathBuf,
 ) -> Result<()> {
-    let path = guard_path(state.inner(), window.label(), &path)?;
-    create_file_inner(&path)
+    let app = window.app_handle().clone();
+    let label = window.label().to_string();
+    run_blocking(move || {
+        let path = guard_path(app.state::<AppState>().inner(), &label, &path)?;
+        create_file_inner(&path)
+    })
+    .await
 }
 
 fn create_file_inner(path: &Path) -> Result<()> {
@@ -452,13 +626,17 @@ fn create_file_inner(path: &Path) -> Result<()> {
 }
 
 #[tauri::command]
-pub fn create_dir<R: tauri::Runtime>(
+pub async fn create_dir<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
-    state: State<'_, AppState>,
     path: PathBuf,
 ) -> Result<()> {
-    let path = guard_path(state.inner(), window.label(), &path)?;
-    create_dir_inner(&path)
+    let app = window.app_handle().clone();
+    let label = window.label().to_string();
+    run_blocking(move || {
+        let path = guard_path(app.state::<AppState>().inner(), &label, &path)?;
+        create_dir_inner(&path)
+    })
+    .await
 }
 
 fn create_dir_inner(path: &Path) -> Result<()> {
@@ -470,18 +648,22 @@ fn create_dir_inner(path: &Path) -> Result<()> {
 }
 
 #[tauri::command]
-pub fn rename_path<R: tauri::Runtime>(
+pub async fn rename_path<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
-    state: State<'_, AppState>,
     from: PathBuf,
     to: PathBuf,
 ) -> Result<()> {
-    // Both endpoints must be inside the vault — you can't rename a vault file
-    // out of scope, nor pull an external file in by renaming over it.
-    let label = window.label();
-    let from = guard_path(state.inner(), label, &from)?;
-    let to = guard_path(state.inner(), label, &to)?;
-    rename_path_inner(&from, &to)
+    let app = window.app_handle().clone();
+    let label = window.label().to_string();
+    run_blocking(move || {
+        // Both endpoints must be inside the vault — you can't rename a vault
+        // file out of scope, nor pull an external file in by renaming over it.
+        let state = app.state::<AppState>();
+        let from = guard_path(state.inner(), &label, &from)?;
+        let to = guard_path(state.inner(), &label, &to)?;
+        rename_path_inner(&from, &to)
+    })
+    .await
 }
 
 fn rename_path_inner(from: &Path, to: &Path) -> Result<()> {
@@ -493,14 +675,18 @@ fn rename_path_inner(from: &Path, to: &Path) -> Result<()> {
 }
 
 #[tauri::command]
-pub fn trash_path<R: tauri::Runtime>(
+pub async fn trash_path<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
-    state: State<'_, AppState>,
     path: PathBuf,
 ) -> Result<()> {
-    let path = guard_path(state.inner(), window.label(), &path)?;
-    trash::delete(&path).map_err(|e| AppError::Io(e.to_string()))?;
-    Ok(())
+    let app = window.app_handle().clone();
+    let label = window.label().to_string();
+    run_blocking(move || {
+        let path = guard_path(app.state::<AppState>().inner(), &label, &path)?;
+        trash::delete(&path).map_err(|e| AppError::Io(e.to_string()))?;
+        Ok(())
+    })
+    .await
 }
 
 fn write_atomic(path: &Path, contents: &str) -> Result<()> {
@@ -555,13 +741,21 @@ fn write_bytes_atomic_no_clobber(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Used on vault open so AI agents started from the vault have a baseline
 /// understanding of the format (wikilinks, H1-as-title, frontmatter).
 #[tauri::command]
-pub fn ensure_vault_agents_md<R: tauri::Runtime>(
+pub async fn ensure_vault_agents_md<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
-    state: State<'_, AppState>,
     vault_path: PathBuf,
 ) -> Result<bool> {
-    let target = guard_path(state.inner(), window.label(), &vault_path.join("AGENTS.md"))?;
-    ensure_vault_agents_md_inner(&target)
+    let app = window.app_handle().clone();
+    let label = window.label().to_string();
+    run_blocking(move || {
+        let target = guard_path(
+            app.state::<AppState>().inner(),
+            &label,
+            &vault_path.join("AGENTS.md"),
+        )?;
+        ensure_vault_agents_md_inner(&target)
+    })
+    .await
 }
 
 fn ensure_vault_agents_md_inner(target: &Path) -> Result<bool> {
@@ -579,15 +773,19 @@ const DEFAULT_AGENTS_MD: &str = include_str!("default_agents.md");
 // message channel. Frontend base64-encodes via FileReader (fast for
 // large blobs) and we decode here.
 #[tauri::command]
-pub fn write_image<R: tauri::Runtime>(
+pub async fn write_image<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
-    state: State<'_, AppState>,
     path: PathBuf,
     bytes_b64: String,
 ) -> Result<()> {
-    let path = guard_path(state.inner(), window.label(), &path)?;
-    let bytes = decode_b64(&bytes_b64)?;
-    write_image_bytes(&path, &bytes)
+    let app = window.app_handle().clone();
+    let label = window.label().to_string();
+    run_blocking(move || {
+        let path = guard_path(app.state::<AppState>().inner(), &label, &path)?;
+        let bytes = decode_b64(&bytes_b64)?;
+        write_image_bytes(&path, &bytes)
+    })
+    .await
 }
 
 fn decode_b64(b64: &str) -> Result<Vec<u8>> {
@@ -610,15 +808,19 @@ pub fn write_image_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
 // Used by the Finder-drop importer to copy markdown or image bytes
 // into the vault without risking an accidental overwrite.
 #[tauri::command]
-pub fn import_file<R: tauri::Runtime>(
+pub async fn import_file<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
-    state: State<'_, AppState>,
     path: PathBuf,
     bytes_b64: String,
 ) -> Result<()> {
-    let path = guard_path(state.inner(), window.label(), &path)?;
-    let bytes = decode_b64(&bytes_b64)?;
-    write_image_bytes(&path, &bytes)
+    let app = window.app_handle().clone();
+    let label = window.label().to_string();
+    run_blocking(move || {
+        let path = guard_path(app.state::<AppState>().inner(), &label, &path)?;
+        let bytes = decode_b64(&bytes_b64)?;
+        write_image_bytes(&path, &bytes)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -812,6 +1014,166 @@ mod tests {
         assert_eq!(children.len(), 1);
         let TreeNode::File { name, .. } = &children[0] else { panic!() };
         assert_eq!(name, "keep.md");
+    }
+
+    fn child_names(tree: &TreeNode) -> Vec<String> {
+        let TreeNode::Dir { children, .. } = tree else {
+            panic!("expected dir")
+        };
+        children
+            .iter()
+            .map(|c| match c {
+                TreeNode::Dir { name, .. } | TreeNode::File { name, .. } => name.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn gitignore_cache_picks_up_an_edited_gitignore() {
+        // The compiled .gitignore is cached per root; editing the file must
+        // invalidate it rather than keep hiding the old pattern.
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a.md"), "").unwrap();
+        fs::write(dir.path().join("b.md"), "").unwrap();
+        let gi_path = dir.path().join(".gitignore");
+        fs::write(&gi_path, "a.md\n").unwrap();
+        let opts = TreeOptions {
+            hide_gitignored: true,
+            ..Default::default()
+        };
+
+        let first = list_tree(dir.path().to_path_buf(), Some(opts)).unwrap();
+        assert_eq!(child_names(&first), vec!["b.md"]);
+        // A second listing with no edit is served from the cache: same Arc.
+        let root = dir.path().canonicalize().unwrap();
+        let hit_a = cached_gitignore(&root).unwrap();
+        let hit_b = cached_gitignore(&root).unwrap();
+        assert!(
+            Arc::ptr_eq(&hit_a, &hit_b),
+            "unchanged .gitignore was recompiled"
+        );
+
+        // Same length on purpose, and an explicit mtime bump, so the test
+        // doesn't depend on the filesystem's mtime granularity.
+        fs::write(&gi_path, "b.md\n").unwrap();
+        let later = SystemTime::now() + std::time::Duration::from_secs(5);
+        fs::File::options()
+            .write(true)
+            .open(&gi_path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+
+        let second = list_tree(dir.path().to_path_buf(), Some(opts)).unwrap();
+        assert_eq!(child_names(&second), vec!["a.md"]);
+
+        // Deleting the .gitignore also invalidates: nothing is hidden.
+        fs::remove_file(&gi_path).unwrap();
+        let third = list_tree(dir.path().to_path_buf(), Some(opts)).unwrap();
+        assert_eq!(child_names(&third), vec!["a.md", "b.md"]);
+    }
+
+    #[test]
+    fn extension_matching_is_ascii_case_insensitive() {
+        let all = TreeOptions {
+            include_pdfs: false,
+            include_images: false,
+            include_unsupported: false,
+            hide_gitignored: false,
+        };
+        assert!(is_visible_file(Path::new("/v/A.MD"), &all));
+        assert!(is_visible_file(Path::new("/v/a.MarkDown"), &all));
+        assert!(!is_visible_file(Path::new("/v/a.PDF"), &all));
+        assert!(!is_visible_file(Path::new("/v/noext"), &all));
+        assert_eq!(file_kind(Path::new("/v/x.JPeG")), FileKind::Image);
+        assert_eq!(file_kind(Path::new("/v/x.Pdf")), FileKind::Pdf);
+        assert_eq!(file_kind(Path::new("/v/x.txt")), FileKind::Other);
+        // Unsupported never pulls pdfs/images in through the back door.
+        let unsupported = TreeOptions {
+            include_unsupported: true,
+            ..all
+        };
+        assert!(!is_visible_file(Path::new("/v/x.pdf"), &unsupported));
+        assert!(!is_visible_file(Path::new("/v/x.png"), &unsupported));
+        assert!(is_visible_file(Path::new("/v/x.txt"), &unsupported));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_classified_by_their_target() {
+        // `file_type()` reports a symlink as a symlink; the listing must still
+        // treat a link to a folder as a folder, a link to a note as a note
+        // (with the *target's* mtime), a dangling link as an mtime-less file,
+        // and a hidden link as hidden — exactly what `path.is_dir()` +
+        // `fs::metadata` did before.
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        let real_dir = dir.path().join("real");
+        fs::create_dir(&real_dir).unwrap();
+        let real_md = dir.path().join("real.md");
+        fs::write(&real_md, "x").unwrap();
+        symlink(&real_dir, dir.path().join("linkdir")).unwrap();
+        symlink(&real_md, dir.path().join("link.md")).unwrap();
+        symlink(
+            dir.path().join("missing.md"),
+            dir.path().join("dangling.md"),
+        )
+        .unwrap();
+        symlink(&real_md, dir.path().join(".hidden.md")).unwrap();
+
+        let tree = list_tree(dir.path().to_path_buf(), None).unwrap();
+        let TreeNode::Dir { children, .. } = tree else {
+            panic!()
+        };
+        let summary: Vec<(String, &str, bool)> = children
+            .iter()
+            .map(|c| match c {
+                TreeNode::Dir { name, loaded, .. } => {
+                    assert!(!loaded);
+                    (name.clone(), "dir", false)
+                }
+                TreeNode::File { name, mtime, .. } => (name.clone(), "file", mtime.is_some()),
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("linkdir".to_string(), "dir", false),
+                ("real".to_string(), "dir", false),
+                ("dangling.md".to_string(), "file", false),
+                ("link.md".to_string(), "file", true),
+                ("real.md".to_string(), "file", true),
+            ]
+        );
+        let TreeNode::File {
+            mtime: link_mtime, ..
+        } = &children[3]
+        else {
+            panic!()
+        };
+        assert_eq!(*link_mtime, file_mtime_secs(&real_md));
+    }
+
+    #[test]
+    fn canonical_root_is_cached_but_still_reports_a_vanished_root() {
+        let parent = tempdir().unwrap();
+        let root = parent.path().join("vault");
+        fs::create_dir(&root).unwrap();
+        let expected = root.canonicalize().unwrap();
+        assert_eq!(canonical_root(&root).unwrap(), expected);
+        // Served from the cache.
+        assert_eq!(canonical_root(&root).unwrap(), expected);
+
+        fs::remove_dir(&root).unwrap();
+        assert!(matches!(canonical_root(&root), Err(AppError::NotFound(_))));
+        assert!(matches!(
+            resolve_in_root(&root, &root.join("a.md")),
+            Err(AppError::NotFound(_))
+        ));
+
+        // Recreated: resolvable again.
+        fs::create_dir(&root).unwrap();
+        assert_eq!(canonical_root(&root).unwrap(), expected);
     }
 }
 

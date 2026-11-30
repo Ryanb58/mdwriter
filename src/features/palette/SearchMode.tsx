@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { MagnifyingGlass, FileText, Warning } from "@phosphor-icons/react"
 import { ipc, type SearchHit, type SearchResult } from "../../lib/ipc"
 import { useStore } from "../../lib/store"
@@ -23,6 +23,7 @@ export function SearchMode({
   const rootPath = useStore((s) => s.rootPath)
   const setSelected = useStore((s) => s.setSelected)
   const setPendingScroll = useStore((s) => s.setPendingScroll)
+  const hideGitignored = useStore((s) => s.settings.hideGitignored)
   const [query, setQuery] = useState(initialQuery)
   const [result, setResult] = useState<SearchResult | null>(null)
   const [status, setStatus] = useState<"idle" | "loading" | "error">("idle")
@@ -35,10 +36,10 @@ export function SearchMode({
 
   const runSearch = useMemo(
     () =>
-      debounce(async (root: string, q: string) => {
+      debounce(async (root: string, q: string, hideIgnored: boolean) => {
         const token = ++tokenRef.current
         try {
-          const r = await ipc.searchVault(root, q)
+          const r = await ipc.searchVault(root, q, { hideGitignored: hideIgnored })
           if (token !== tokenRef.current) return
           setResult(r)
           setStatus("idle")
@@ -56,16 +57,24 @@ export function SearchMode({
   useEffect(() => {
     if (!rootPath) return
     const trimmed = query.trim()
+    // Bumping the token invalidates any search already awaiting the backend:
+    // without it a response for the old query / old vault could land after the
+    // box was cleared (or the vault switched) and repopulate the list.
     if (trimmed.length < MIN_QUERY) {
       runSearch.cancel()
+      tokenRef.current++
       setResult(null)
       setStatus("idle")
+      setError(null)
       return
     }
     setStatus("loading")
-    runSearch.call(rootPath, trimmed)
-    return () => runSearch.cancel()
-  }, [query, rootPath, runSearch])
+    runSearch.call(rootPath, trimmed, hideGitignored)
+    return () => {
+      runSearch.cancel()
+      tokenRef.current++
+    }
+  }, [query, rootPath, hideGitignored, runSearch])
 
   const groups = useMemo<Group[]>(() => {
     if (!result) return []
@@ -86,11 +95,19 @@ export function SearchMode({
   // Flat list for keyboard nav + a hit→index map so FileGroup doesn't run an
   // O(n) `flat.indexOf(h)` on every render of every row (which compounded to
   // O(hits²) at large result sizes).
-  const { flat, flatIndex } = useMemo(() => {
+  const { flat, flatIndex, groupStarts } = useMemo(() => {
     const flat = groups.flatMap((g) => g.hits)
     const flatIndex = new Map<SearchHit, number>()
     flat.forEach((h, i) => flatIndex.set(h, i))
-    return { flat, flatIndex }
+    // Flat index of each group's first hit, so a group can tell cheaply
+    // whether the highlighted row is one of its own.
+    const groupStarts: number[] = []
+    let n = 0
+    for (const g of groups) {
+      groupStarts.push(n)
+      n += g.hits.length
+    }
+    return { flat, flatIndex, groupStarts }
   }, [groups])
 
   function openHit(hit: SearchHit) {
@@ -109,6 +126,12 @@ export function SearchMode({
     close()
   }
 
+  // Stable handler identity so memoized rows don't re-render when `openHit`
+  // (re-created every render) changes.
+  const openHitRef = useRef(openHit)
+  openHitRef.current = openHit
+  const onSelect = useCallback((h: SearchHit) => openHitRef.current(h), [])
+
   function onKey(e: React.KeyboardEvent<HTMLInputElement>) {
     if (flat.length === 0) return
     const forward = e.key === "ArrowDown" || (e.key === "Tab" && !e.shiftKey)
@@ -121,6 +144,9 @@ export function SearchMode({
       setActiveIdx((i) => (i - 1 + flat.length) % flat.length)
     } else if (e.key === "Enter") {
       e.preventDefault()
+      // `flat` is the previous query's result while a new search is in flight;
+      // opening it would jump to a hit the user is no longer looking for.
+      if (status === "loading") return
       openHit(flat[Math.min(activeIdx, flat.length - 1)])
     }
   }
@@ -157,7 +183,14 @@ export function SearchMode({
         <kbd className="text-[10px] font-mono text-text-subtle border border-border rounded px-1.5 py-0.5">esc</kbd>
       </div>
 
-      <div ref={listRef} className="max-h-[420px] overflow-y-auto py-1.5">
+      <div
+        ref={listRef}
+        aria-busy={status === "loading"}
+        className={
+          "max-h-[420px] overflow-y-auto py-1.5 transition-opacity " +
+          (status === "loading" ? "opacity-60" : "")
+        }
+      >
         {!rootPath && (
           <EmptyState message="Open a vault to search its contents." />
         )}
@@ -179,16 +212,19 @@ export function SearchMode({
             />
           )}
         {groups.length > 0 &&
-          groups.map((g) => (
-            <FileGroup
-              key={g.path}
-              group={g}
-              flatIndex={flatIndex}
-              activeIdx={activeIdx}
-              onHover={setActiveIdx}
-              onSelect={openHit}
-            />
-          ))}
+          groups.map((g, gi) => {
+            const local = activeIdx - groupStarts[gi]
+            return (
+              <FileGroup
+                key={g.path}
+                group={g}
+                flatIndex={flatIndex}
+                activeLocal={local >= 0 && local < g.hits.length ? local : -1}
+                onHover={setActiveIdx}
+                onSelect={onSelect}
+              />
+            )
+          })}
         {result?.truncated && (
           <div className="px-4 py-2 text-[11px] text-text-subtle italic text-center">
             More results truncated — refine your query.
@@ -213,19 +249,24 @@ export function SearchMode({
   )
 }
 
-function FileGroup({
+/** Render counters, for the "arrow keys don't re-render every row" test. */
+export const __renderCounts = { group: 0, row: 0 }
+
+const FileGroup = memo(function FileGroup({
   group,
   flatIndex,
-  activeIdx,
+  activeLocal,
   onHover,
   onSelect,
 }: {
   group: Group
   flatIndex: Map<SearchHit, number>
-  activeIdx: number
+  /** Index of the highlighted hit within this group, or -1 when it is elsewhere. */
+  activeLocal: number
   onHover: (i: number) => void
   onSelect: (h: SearchHit) => void
 }) {
+  __renderCounts.group++
   return (
     <div className="mb-1.5">
       <div className="px-3 pt-2 pb-1 flex items-center gap-1.5 text-[11px] text-text-subtle font-mono">
@@ -233,33 +274,54 @@ function FileGroup({
         <span className="truncate">{group.rel || group.name}</span>
         <span className="ml-auto">{group.hits.length}</span>
       </div>
-      {group.hits.map((h) => {
-        const idx = flatIndex.get(h) ?? -1
-        const active = idx === activeIdx
-        return (
-          <div
-            key={`${h.path}:${h.line}:${h.colStart}`}
-            data-hit-idx={idx}
-            onMouseEnter={() => onHover(idx)}
-            onMouseDown={(e) => {
-              e.preventDefault()
-              onSelect(h)
-            }}
-            className={
-              "mx-1.5 px-2.5 py-1 rounded-md text-[12.5px] cursor-pointer flex items-baseline gap-2.5 " +
-              (active ? "bg-accent-soft text-text" : "text-text-muted hover:bg-accent-soft/50")
-            }
-          >
-            <span className="font-mono text-[11px] text-text-subtle min-w-[3ch] text-right">
-              {h.line}
-            </span>
-            <SnippetText snippet={h.snippet} start={h.colStart} end={h.colEnd} />
-          </div>
-        )
-      })}
+      {group.hits.map((h, i) => (
+        <HitRow
+          key={`${h.path}:${h.line}:${h.colStart}`}
+          hit={h}
+          idx={flatIndex.get(h) ?? -1}
+          active={i === activeLocal}
+          onHover={onHover}
+          onSelect={onSelect}
+        />
+      ))}
     </div>
   )
-}
+})
+
+const HitRow = memo(function HitRow({
+  hit: h,
+  idx,
+  active,
+  onHover,
+  onSelect,
+}: {
+  hit: SearchHit
+  idx: number
+  active: boolean
+  onHover: (i: number) => void
+  onSelect: (h: SearchHit) => void
+}) {
+  __renderCounts.row++
+  return (
+    <div
+      data-hit-idx={idx}
+      onMouseEnter={() => onHover(idx)}
+      onMouseDown={(e) => {
+        e.preventDefault()
+        onSelect(h)
+      }}
+      className={
+        "mx-1.5 px-2.5 py-1 rounded-md text-[12.5px] cursor-pointer flex items-baseline gap-2.5 " +
+        (active ? "bg-accent-soft text-text" : "text-text-muted hover:bg-accent-soft/50")
+      }
+    >
+      <span className="font-mono text-[11px] text-text-subtle min-w-[3ch] text-right">
+        {h.line}
+      </span>
+      <SnippetText snippet={h.snippet} start={h.colStart} end={h.colEnd} />
+    </div>
+  )
+})
 
 function SnippetText({
   snippet,

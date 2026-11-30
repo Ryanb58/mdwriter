@@ -4,6 +4,12 @@ export type BlockFindRange = {
   blockId: string
   from: number
   to: number
+  /**
+   * Scroll the block into view. Only explicit Find navigation should; a
+   * geometry redraw after a document edit must leave the viewport alone.
+   * Defaults to true.
+   */
+  scroll?: boolean
 }
 
 export type BlockFindHighlightResult = {
@@ -23,7 +29,9 @@ export function highlightBlockFindTarget(
   const block = findBlockElement(host, target.blockId)
   if (!block) return emptyResult()
 
-  block.scrollIntoView?.({ block: "center", behavior: "auto" })
+  if (target.scroll !== false) {
+    block.scrollIntoView?.({ block: "center", behavior: "auto" })
+  }
   const range = createTextRange(block, target.from, target.to)
   if (!range) {
     fallback(block)

@@ -83,6 +83,81 @@ describe("resolveLinkTarget", () => {
   })
 })
 
+// The pre-index linear implementation, kept verbatim as an oracle so the
+// WeakMap index (1B8) is proven to return exactly the same note.
+function linearResolve(rawTarget: string, list: VaultNote[]): VaultNote | null {
+  let decoded: string
+  try { decoded = decodeURIComponent(rawTarget) } catch { decoded = rawTarget }
+  let out = decoded.trim().replace(/\\/g, "/")
+  while (out.startsWith("./") || out.startsWith("/")) {
+    out = out.startsWith("./") ? out.slice(2) : out.slice(1)
+  }
+  const target = stripMdExt(out)
+  if (!target) return null
+  const lc = target.toLowerCase()
+  for (const n of list) if (stripMdExt(n.rel).toLowerCase() === lc) return n
+  if (lc.includes("/")) {
+    for (const n of list) {
+      const rel = stripMdExt(n.rel).toLowerCase()
+      if (rel === lc || rel.endsWith("/" + lc)) return n
+    }
+  }
+  for (const n of list) if (n.name.toLowerCase() === lc) return n
+  return null
+}
+
+describe("resolveLinkTarget index (1B8)", () => {
+  const tricky: VaultNote[] = [
+    { name: "Note", path: "/v/a/b/Note.md", rel: "a/b/Note.md" },
+    { name: "note", path: "/v/x/b/note.markdown", rel: "x/b/note.markdown" },
+    { name: "NOTE", path: "/v/NOTE.MD", rel: "NOTE.MD" },
+    { name: "b", path: "/v/b.md", rel: "b.md" },
+    { name: "Note", path: "/v/deep/a/b/Note.md", rel: "deep/a/b/Note.md" },
+    { name: "Ab", path: "/v/x/ab/c.md", rel: "x/ab/c.md" },
+    { name: "Plan.md", path: "/v/Plan.md.md", rel: "Plan.md.md" },
+    { name: "Café", path: "/v/fr/Café.md", rel: "fr/Café.md" },
+  ]
+
+  it("matches the linear oracle for duplicates, case, extensions and suffixes", () => {
+    const targets = [
+      "Note", "note", "NOTE", "note.md", "Note.MD", "NOTE.markdown",
+      "b/Note", "B/NOTE.md", "a/b/note", "deep/a/b/Note", "x/b/note",
+      "b", "b.md", "ab/c", "b/c", "c", "Plan", "Plan.md", "Plan.md.md",
+      "café", "fr/CAFÉ", "Caf%C3%A9", "/a/b/Note", "./x/b/note", "missing",
+      "a\\b\\Note", "", "  ", "%E0%A4%A",
+    ]
+    for (const t of targets) {
+      expect(resolveLinkTarget(t, tricky), t).toBe(linearResolve(t, tricky))
+    }
+    for (const t of ["Inertia", "physics/inertia", "biographies/Inertia.md", "index", "/Index.md"]) {
+      expect(resolveLinkTarget(t, notes), t).toBe(linearResolve(t, notes))
+    }
+  })
+
+  it("prefers the first exact rel over an earlier stem or suffix match", () => {
+    const list: VaultNote[] = [
+      { name: "b", path: "/v/a/b.md", rel: "a/b.md" },
+      { name: "x", path: "/v/b.md", rel: "b.md" },
+    ]
+    // Exact rel "b" beats the earlier note whose stem is "b".
+    expect(resolveLinkTarget("b", list)?.path).toBe("/v/b.md")
+  })
+
+  it("returns the first note in tree order among duplicate names", () => {
+    expect(resolveLinkTarget("note", tricky)?.path).toBe("/v/NOTE.MD")
+    expect(resolveLinkTarget("b/note", tricky)?.path).toBe("/v/a/b/Note.md")
+  })
+
+  it("builds a separate index per note array, so a new list is never stale", () => {
+    const first: VaultNote[] = [{ name: "Old", path: "/v/Old.md", rel: "Old.md" }]
+    expect(resolveLinkTarget("Old", first)?.path).toBe("/v/Old.md")
+    const second: VaultNote[] = [{ name: "New", path: "/v/New.md", rel: "New.md" }]
+    expect(resolveLinkTarget("Old", second)).toBeNull()
+    expect(resolveLinkTarget("New", second)?.path).toBe("/v/New.md")
+    expect(resolveLinkTarget("Old", first)?.path).toBe("/v/Old.md")
+  })
+})
+
 describe("isInternalHref", () => {
   it("treats relative paths as internal", () => {
     expect(isInternalHref("Three%20laws%20of%20motion.md")).toBe(true)

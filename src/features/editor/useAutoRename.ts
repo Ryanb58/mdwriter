@@ -20,6 +20,20 @@ function stripFrontmatter(markdown: string): string {
   return markdown.replace(/^---\n[\s\S]*?\n---\n?/, "")
 }
 
+/**
+ * Whether the block editor's "heading committed" signal can matter for
+ * `path` (1B9). It is only consumed by auto-rename, which only acts on
+ * `untitled*.md` files with `autoRenameFromH1` on — for every other note
+ * the editor can skip the cursor lookup + document scan entirely.
+ */
+export function headingCommitRelevant(
+  path: string | null | undefined,
+  autoRenameFromH1: boolean = useStore.getState().settings.autoRenameFromH1,
+): boolean {
+  if (!path || !autoRenameFromH1) return false
+  return UNTITLED_PATTERN.test(basename(path))
+}
+
 export function extractFirstH1(markdown: string): string | null {
   for (const line of stripFrontmatter(markdown).split("\n")) {
     const m = line.match(H1_LINE_RE)

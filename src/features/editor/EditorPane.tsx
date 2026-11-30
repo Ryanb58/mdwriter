@@ -1,48 +1,51 @@
-import { lazy, Suspense, useState } from "react"
+import { lazy, memo, Suspense, useCallback, useDeferredValue, useMemo, useRef, useState } from "react"
 import { useStore } from "../../lib/store"
 import { useOpenFile } from "./useOpenFile"
 import { useAutoSave } from "./useAutoSave"
 import { useEditorMode } from "./useEditorMode"
 import { useAutoRename } from "./useAutoRename"
-import { renameOpenDoc } from "./renameOpenDoc"
+import { renameOpenDoc, RenameOpenDocError } from "./renameOpenDoc"
+import { revealPath, loadDirectory } from "../tree/treeLoader"
+import { findNode } from "../tree/findNode"
+import { errorText, showToast } from "../../lib/toast"
 import { buildBreadcrumbTrail, type BreadcrumbFolder } from "./breadcrumbTrail"
-import { getBody, setBody } from "../../lib/doc"
+import { countWords, findFrontmatterEnd, getBody, setBody } from "../../lib/doc"
 import { TextAa, Code, NotePencil, FolderOpen, MagnifyingGlass } from "@phosphor-icons/react"
 import { openPalette } from "../palette/openPalette"
 import { createNewFile } from "../tree/useTreeActions"
 import { targetParentDir } from "../tree/targetDir"
 import { FindBar } from "./FindBar"
-import { MarkdownCompatibilityBanner } from "./MarkdownCompatibilityBanner"
+import { MarkdownCompatibilityBanner, notifyBlockViewBlocked } from "./MarkdownCompatibilityBanner"
 import { DocumentLoadState } from "./DocumentLoadState"
 import { documentRenderKey } from "./documentRenderKey"
 
-// The block editor pulls the multi-megabyte editor-vendor chunk (BlockNote +
-// ProseMirror + Shiki grammars). Loading it lazily keeps that chunk out of
-// the first-paint critical path — the app shell renders in the small main
-// chunk, then App warms this import up immediately after mount so the editor
-// is ready by the time a document opens.
+// The block editor pulls in BlockNote + ProseMirror (its own vendor chunks),
+// and the raw editor pulls in CodeMirror. Both load lazily so they stay out
+// of the first-paint critical path. `useEditorPreload` (called from App)
+// warms the *preferred* editor's chunk when the browser is idle once a vault
+// is open; the other editor still loads on demand when the user switches.
+//
+// Memoized (1B5): the editors only need to re-render when their own props
+// change, not whenever the pane does. Their callbacks below are stable.
 const BlockEditor = lazy(() =>
-  import("./BlockEditor").then((m) => ({ default: m.BlockEditor })),
+  import("./BlockEditor").then((m) => ({ default: memo(m.BlockEditor) })),
 )
 
-// CodeMirror only loads when the user enters raw mode.
 const RawEditor = lazy(() =>
-  import("./RawEditor").then((m) => ({ default: m.RawEditor })),
+  import("./RawEditor").then((m) => ({ default: memo(m.RawEditor) })),
 )
-
-function wordCount(s: string): number {
-  return s.split(/\s+/).filter(Boolean).length
-}
 
 export function EditorPane() {
   const { retry } = useOpenFile()
   useAutoSave()
   useAutoRename()
   const { requestMode } = useEditorMode()
-  const doc = useStore((s) => s.openDoc)
+  // Narrow selectors (1B5): the pane itself depends on the document's
+  // identity, never its text, so typing does not re-render it. The text
+  // consumers (word count, editor hosts) subscribe on their own below.
+  const docPath = useStore((s) => s.openDoc?.path ?? null)
   const docRev = useStore((s) => s.docRev)
   const editorView = useStore((s) => s.editorMode)
-  const editOpenDoc = useStore((s) => s.editOpenDoc)
   const loadError = useStore((s) => s.loadError)
   const rootPath = useStore((s) => s.rootPath)
   const focusMode = useStore((s) => s.focusMode)
@@ -55,16 +58,18 @@ export function EditorPane() {
     )
   }
 
-  if (!doc) return <EmptyEditorState />
+  if (docPath === null) return <EmptyEditorState />
 
   // Breadcrumb: vault name → ...subdirs → filename. Subdir segments are
   // clickable — they reveal the folder in the tree sidebar.
-  const { vaultName, folders, fileName } = buildBreadcrumbTrail(rootPath, doc.path)
+  const { vaultName, folders, fileName } = buildBreadcrumbTrail(rootPath, docPath)
 
   // Switch to a target mode without toggling. Both modes are pure views
   // over the same `doc.text` — toggling is just a renderer swap, no
   // parse/serialize round-trip happens here.
-  function setBlock() { requestMode("block") }
+  function setBlock() {
+    if (requestMode("block") === "blocked") notifyBlockViewBlocked()
+  }
   function setRaw() { requestMode("raw") }
 
   return (
@@ -72,10 +77,10 @@ export function EditorPane() {
       <div className="flex items-center justify-between border-b border-border px-5 py-2.5">
         <div className="flex items-baseline gap-2 min-w-0">
           <FolderBreadcrumb vaultName={vaultName} folders={folders} />
-          <EditableFileName fileName={fileName} />
+          <EditableFileName key={docPath} path={docPath} fileName={fileName} />
         </div>
         <div className="flex items-center gap-3 flex-none">
-          <span className="text-[11px] text-text-subtle">{wordCount(getBody(doc.text))} words</span>
+          <WordCount />
           <ModeSegmented mode={editorView} onBlock={setBlock} onRaw={setRaw} />
         </div>
       </div>
@@ -94,39 +99,80 @@ export function EditorPane() {
           // Empty fallback (not a spinner): the chunk is usually warm by the
           // time a doc opens, so any flash would just be visual noise.
           <Suspense fallback={<div className="h-full" />}>
-          <BlockEditor
-            key={docRev}
-            docKey={documentRenderKey(docRev)}
-            initialMarkdown={getBody(doc.text)}
-            onChangeMarkdown={(body) => {
-              const state = useStore.getState()
-              const cur = state.openDoc
-              // BlockNote's markdown export is asynchronous. If this editor
-              // was replaced while it awaited serialization, its result
-              // belongs to the previous buffer and must not touch the newly
-              // opened note. Renames intentionally keep the same revision.
-              if (!cur || state.docRev !== docRev) return
-              // Idempotent emit guard: BlockNote re-fires onChange after
-              // its own renders even when the resulting markdown is
-              // byte-identical. Suppress the patch entirely so we don't
-              // mark the doc dirty and trigger a no-op save loop.
-              if (getBody(cur.text) === body) return
-              editOpenDoc(setBody(cur.text, body))
-            }}
-          />
+            <BlockEditorHost key={docRev} docRev={docRev} />
           </Suspense>
         ) : (
           <Suspense fallback={<div className="p-4 text-text-subtle text-sm">Loading raw editor…</div>}>
-            <RawEditor
-              key={docRev}
-              value={doc.text}
-              onChange={editOpenDoc}
-            />
+            {/* Not keyed on docRev (4.S17): RawEditor keeps its CodeMirror
+                view and swaps in a fresh state (fresh undo history) when
+                docRev changes, so a reload doesn't flash a blank frame. */}
+            <RawEditorHost docRev={docRev} />
           </Suspense>
         )}
       </div>
     </div>
   )
+}
+
+/**
+ * Word count of the body, off the typing path: subscribes to the text by
+ * itself (so the pane doesn't), counts at deferred priority, and counts in
+ * place from the end of the frontmatter without slicing or splitting.
+ */
+function WordCount() {
+  const text = useStore((s) => s.openDoc?.text ?? "")
+  const deferred = useDeferredValue(text)
+  const words = useMemo(() => countWords(deferred, findFrontmatterEnd(deferred)), [deferred])
+  return <span className="text-[11px] text-text-subtle">{words} words</span>
+}
+
+/**
+ * Feeds the block editor. `initialMarkdown` only matters when the editor
+ * (re)initializes — BlockEditor ignores later changes for the same `docKey` —
+ * so the body this editor itself just emitted is not passed back down. That
+ * keeps the memoized editor's props stable while typing; any *other* change
+ * to the body (an external write that did not bump `docRev`) still flows
+ * through exactly as before.
+ */
+function BlockEditorHost({ docRev }: { docRev: number }) {
+  const text = useStore((s) => s.openDoc?.text ?? "")
+  const body = getBody(text)
+  const emitted = useRef<string | null>(null)
+  const shown = useRef(body)
+  if (body !== shown.current && body !== emitted.current) shown.current = body
+
+  const onChangeMarkdown = useCallback((next: string) => {
+    const state = useStore.getState()
+    const cur = state.openDoc
+    // BlockNote's markdown export is asynchronous. If this editor
+    // was replaced while it awaited serialization, its result
+    // belongs to the previous buffer and must not touch the newly
+    // opened note. Renames intentionally keep the same revision.
+    if (!cur || state.docRev !== docRev) return
+    // Idempotent emit guard: BlockNote re-fires onChange after
+    // its own renders even when the resulting markdown is
+    // byte-identical. Suppress the patch entirely so we don't
+    // mark the doc dirty and trigger a no-op save loop.
+    if (getBody(cur.text) === next) return
+    emitted.current = next
+    state.editOpenDoc(setBody(cur.text, next))
+  }, [docRev])
+
+  const docKey = useMemo(() => documentRenderKey(docRev), [docRev])
+  return (
+    <BlockEditor
+      docKey={docKey}
+      initialMarkdown={shown.current}
+      onChangeMarkdown={onChangeMarkdown}
+    />
+  )
+}
+
+/** Feeds the raw editor the live text; `editOpenDoc` is a stable store action. */
+function RawEditorHost({ docRev }: { docRev: number }) {
+  const text = useStore((s) => s.openDoc?.text ?? "")
+  const editOpenDoc = useStore((s) => s.editOpenDoc)
+  return <RawEditor value={text} onChange={editOpenDoc} docRev={docRev} />
 }
 
 function EmptyEditorState() {
@@ -208,13 +254,9 @@ function FolderBreadcrumb({
   function revealInTree(index: number) {
     const target = folders[index]
     if (!target) return
-    const { toggleFolderExpanded, setSelected } = useStore.getState()
-    // Expand every ancestor up to and including the clicked folder so the
-    // row is actually visible after we select it.
-    for (let i = 0; i <= index; i++) {
-      toggleFolderExpanded(folders[i].path, true)
-    }
-    setSelected(target.path)
+    void revealFolderInTree(target.path).catch((e) =>
+      console.error("breadcrumb reveal failed", e),
+    )
   }
 
   return (
@@ -239,27 +281,79 @@ function FolderBreadcrumb({
   )
 }
 
-function EditableFileName({ fileName }: { fileName: string }) {
+/**
+ * Reveal a folder from the breadcrumb (4.S7). The tree is lazy, so the
+ * ancestors (and the folder itself) may not be loaded yet: `revealPath`
+ * loads and expands every ancestor, then we load + expand the folder and
+ * select it. Bails if the vault changed while a listing was in flight.
+ */
+export async function revealFolderInTree(path: string): Promise<void> {
+  const root = useStore.getState().rootPath
+  if (!root) return
+  const result = await revealPath(path)
+  // `revealPath` reports "missing" for directories (it looks for a file);
+  // only "stale" means the vault moved under us.
+  if (result === "stale" || useStore.getState().rootPath !== root) return
+  const node = findNode(useStore.getState().tree, path)
+  if (node?.kind !== "dir") return
+  if (!node.loaded) {
+    const loaded = await loadDirectory(path)
+    if (loaded === "stale" || useStore.getState().rootPath !== root) return
+  }
+  const { toggleFolderExpanded, setSelected } = useStore.getState()
+  toggleFolderExpanded(path, true)
+  setSelected(path)
+}
+
+/**
+ * Inline rename of the open note. Callers key it on the doc path, so a
+ * file switch mid-edit discards the draft instead of carrying it over; the
+ * path captured when editing began is also re-checked at commit, so a blur
+ * that lands after the switch can never rename the newly opened note (4.S6).
+ */
+export function EditableFileName({ fileName, path }: { fileName: string; path: string }) {
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState("")
+  // Guards against the Enter → unmount → blur double commit, and against a
+  // second commit while the first rename is still in flight.
+  const committing = useRef(false)
+  const editingPath = useRef<string | null>(null)
   const dotIdx = fileName.lastIndexOf(".")
   const stem = dotIdx > 0 ? fileName.slice(0, dotIdx) : fileName
   const ext = dotIdx > 0 ? fileName.slice(dotIdx) : ""
 
   function begin() {
+    if (committing.current) return
+    editingPath.current = path
     setDraft(stem)
     setEditing(true)
   }
 
+  function cancel() {
+    editingPath.current = null
+    setEditing(false)
+  }
+
   async function commit() {
+    const startedFor = editingPath.current
+    if (committing.current || startedFor === null) return
+    editingPath.current = null
     const trimmed = draft.trim()
     setEditing(false)
     if (!trimmed || trimmed === stem) return
+    // The note changed under the input (switch, external move): drop it.
+    if (useStore.getState().openDoc?.path !== startedFor) return
+    committing.current = true
     try {
       await renameOpenDoc(trimmed)
     } catch (e) {
-      // Keep the prior name visible; surface details in the console.
+      if (e instanceof RenameOpenDocError && e.reason === "unchanged") return
       console.error("breadcrumb rename failed", e)
+      showToast(`Couldn't rename: ${e instanceof RenameOpenDocError ? e.message : errorText(e)}`, {
+        kind: "error",
+      })
+    } finally {
+      committing.current = false
     }
   }
 
@@ -271,14 +365,15 @@ function EditableFileName({ fileName }: { fileName: string }) {
         onChange={(e) => setDraft(e.target.value)}
         onBlur={commit}
         onKeyDown={(e) => {
-          if (e.key === "Enter") { e.preventDefault(); commit() }
-          if (e.key === "Escape") { e.preventDefault(); setEditing(false) }
+          if (e.key === "Enter") { e.preventDefault(); void commit() }
+          if (e.key === "Escape") { e.preventDefault(); cancel() }
         }}
         onClick={(e) => e.stopPropagation()}
         aria-label="Rename file"
         title={fileName}
         className="text-[14px] font-medium text-text bg-elevated border border-border-strong rounded px-1 -mx-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent min-w-0"
-        style={{ width: `${Math.max(draft.length + 1, 4)}ch` }}
+        // Grow with the draft but never past the header row.
+        style={{ width: `${Math.max(draft.length + 1, 4)}ch`, maxWidth: "100%" }}
       />
     )
   }

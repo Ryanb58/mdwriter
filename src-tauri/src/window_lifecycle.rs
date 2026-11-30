@@ -291,6 +291,10 @@ fn get_or_create_main_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<We
 /// same size, title bar style, traffic-light inset — with the label rewritten
 /// and centering turned off, then explicitly offset from the window it was
 /// opened from (S1.6).
+///
+/// It is built *hidden*, moved, and only then shown and focused. Building it
+/// visible put it on screen wherever the OS chose and then visibly jumped it to
+/// the cascade position.
 pub(crate) fn open_new_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<WebviewWindow<R>> {
     // Resolve the source window *before* the new one exists, or "the focused
     // window" could resolve to the window being created.
@@ -315,6 +319,11 @@ pub(crate) fn open_new_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<W
     };
 
     offset_from_source(&window, source.as_ref());
+    // The user asked for this window: it must appear even if positioning
+    // failed (which `offset_from_source` already logged and tolerated).
+    if let Err(error) = show_and_focus(&window) {
+        log::error!("failed to show new window {label}: {error}");
+    }
     log::info!("opened window {label}");
     Ok(window)
 }
@@ -404,11 +413,48 @@ fn apply_close_action<R: Runtime>(
 /// a window whose webview never registered the close handler — which is why the
 /// agent shutdown is repeated here rather than only in `apply_close_action`.
 /// Both calls are idempotent: the second finds no session it owns.
+///
+/// This runs on the main event loop, so the teardown is split: the map removal
+/// (cheap, and the part that has to be ordered — a later `register` of the same
+/// label must not be undone by it) happens here, while the drop that joins the
+/// debouncer's thread is handed to a short-lived thread of its own.
 pub(crate) fn on_window_destroyed<R: Runtime>(app: &AppHandle<R>, label: &str) {
     crate::commands::agents::shutdown_session_if_owned(app, label);
-    release_window_state(app.state::<AppState>().inner(), label);
+    if let Some(removed) = app.state::<AppState>().remove(label) {
+        drop_off_thread(removed, label);
+    }
 }
 
+/// Drop a removed window's state on a thread of its own, so the debouncer join
+/// in its `Drop` never runs on the caller's (event-loop) thread. Returns the
+/// handle so tests can wait for the drop; production lets it detach.
+fn drop_off_thread<T: Send + 'static>(
+    removed: T,
+    label: &str,
+) -> Option<std::thread::JoinHandle<()>> {
+    let owned_label = label.to_string();
+    let spawned = std::thread::Builder::new()
+        .name("window-teardown".into())
+        .spawn(move || {
+            drop(removed);
+            log::debug!("released state for destroyed window {owned_label}");
+        });
+    match spawned {
+        Ok(handle) => Some(handle),
+        // The closure (and `removed` with it) was dropped by the failed spawn,
+        // so the teardown has already happened — inline. Rare and still correct.
+        Err(error) => {
+            log::warn!(
+                "teardown thread for window {label} failed to start ({error}); released inline"
+            );
+            None
+        }
+    }
+}
+
+/// Remove and drop `label`'s state on the calling thread. Only for callers that
+/// are already off the event loop (`close_window` runs on the blocking pool)
+/// or that hold state with no watcher yet (a failed open).
 fn release_window_state(state: &AppState, label: &str) {
     match state.remove(label) {
         // The drop — not the map removal — is the teardown: it runs
@@ -445,10 +491,13 @@ fn new_window_config(base: Option<&WindowConfig>, label: String) -> WindowConfig
     config.center = false;
     config.x = None;
     config.y = None;
-    // A window the user explicitly asked for must appear and take focus, even
-    // if the configured first window is created hidden.
-    config.visible = true;
-    config.focus = true;
+    // Built hidden so it can be positioned before anyone sees it (no jump);
+    // `open_new_window` then shows and focuses it unconditionally — a window
+    // the user explicitly asked for must appear even if the configured first
+    // window is created hidden. Focus is deferred to that `show` because
+    // focusing an invisible window is platform-dependent.
+    config.visible = false;
+    config.focus = false;
     config
 }
 
@@ -656,9 +705,8 @@ fn show_and_focus<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::RecommendedWatcher;
+    use crate::commands::watch::{new_vault_debouncer, VaultDebouncer};
     use notify::{RecursiveMode, Watcher};
-    use notify_debouncer_full::{new_debouncer, Debouncer, FileIdMap};
     use std::cell::Cell;
     use std::collections::HashSet;
     use std::sync::Arc;
@@ -843,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_window_is_not_centered_and_starts_visible() {
+    fn a_new_window_is_not_centered_and_is_built_hidden() {
         let config = new_window_config(Some(&configured_window()), "w-abc".to_string());
 
         // S1.6: centering is exactly what stacks the new window on the old one.
@@ -852,10 +900,11 @@ mod tests {
         // stack them just as precisely as centering.
         assert_eq!(config.x, None);
         assert_eq!(config.y, None);
-        // The user asked for this window, so it shows even though the configured
-        // window is created hidden.
-        assert!(config.visible);
-        assert!(config.focus);
+        // Built hidden so the cascade move happens before it is on screen (it
+        // used to appear, then jump). `open_new_window` shows and focuses it
+        // unconditionally after positioning.
+        assert!(!config.visible);
+        assert!(!config.focus);
     }
 
     #[test]
@@ -864,7 +913,7 @@ mod tests {
 
         assert_eq!(config.label, "w-abc");
         assert!(!config.center);
-        assert!(config.visible);
+        assert!(!config.visible);
     }
 
     // ---- cascade position (S1.6) ------------------------------------------
@@ -963,8 +1012,8 @@ mod tests {
 
     /// A real watcher of the production type, so the drop under test is the drop
     /// that ships.
-    fn watch(dir: &TempDir) -> Debouncer<RecommendedWatcher, FileIdMap> {
-        let mut debouncer = new_debouncer(Duration::from_millis(150), None, |_result| {}).unwrap();
+    fn watch(dir: &TempDir) -> VaultDebouncer {
+        let mut debouncer = new_vault_debouncer(|_result| {}).unwrap();
         debouncer
             .watcher()
             .watch(dir.path(), RecursiveMode::Recursive)
@@ -1085,6 +1134,78 @@ mod tests {
         assert_eq!(
             survivor.active_vault_root().unwrap(),
             vault_b.path().canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn the_destroy_event_tears_the_watcher_down_off_the_calling_thread() {
+        // `on_window_destroyed` runs on the main event loop; the debouncer join
+        // in the state's drop must not.
+        let vault = tempdir().unwrap();
+        let state = AppState::default();
+        let observer = {
+            let window = state.register("w-1");
+            *window.watcher.lock().unwrap() = Some(watch(&vault));
+            Arc::downgrade(&window)
+        };
+        let caller = std::thread::current().id();
+        let removed = state.remove("w-1").expect("registered");
+        // The map removal is synchronous: the label is gone before any drop.
+        assert!(state.get("w-1").is_none());
+
+        // A sentinel riding along with the state reports the dropping thread.
+        struct Probe(std::sync::mpsc::Sender<std::thread::ThreadId>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        drop_off_thread((removed, Probe(tx)), "w-1")
+            .expect("teardown thread spawned")
+            .join()
+            .unwrap();
+
+        assert_ne!(
+            rx.recv().unwrap(),
+            caller,
+            "the teardown ran on the calling thread"
+        );
+        assert!(
+            observer.upgrade().is_none(),
+            "the destroyed window's state (and its watcher) outlived the teardown"
+        );
+    }
+
+    #[test]
+    fn on_window_destroyed_releases_the_state_without_joining_inline() {
+        // Through the real entry point: the label is gone on return and the
+        // watcher is released shortly after, on the teardown thread.
+        let app = tauri::test::mock_builder()
+            .manage(AppState::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let vault = tempdir().unwrap();
+        let observer = {
+            let window = app.state::<AppState>().register("w-1");
+            *window.watcher.lock().unwrap() = Some(watch(&vault));
+            Arc::downgrade(&window)
+        };
+
+        on_window_destroyed(app.handle(), "w-1");
+
+        assert!(app.state::<AppState>().get("w-1").is_none());
+        let released = (0..200).any(|_| {
+            if observer.upgrade().is_none() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            false
+        });
+        assert!(
+            released,
+            "the destroyed window's watcher was never released"
         );
     }
 

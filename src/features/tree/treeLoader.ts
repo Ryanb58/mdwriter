@@ -1,4 +1,4 @@
-import { ipc } from "../../lib/ipc"
+import { ipc, type TreeNode } from "../../lib/ipc"
 import { useStore, treeOptionsFromSettings } from "../../lib/store"
 import { errorText } from "../../lib/toast"
 import { parent } from "../../lib/paths"
@@ -17,11 +17,29 @@ type RevealResult = "found" | "missing" | "stale"
 const inFlight = new Map<string, Promise<LoadResult>>()
 const requestGuards = new DirectoryRequestGuards()
 
+/**
+ * Monotonic sequence of loadDirectory outcomes (listing committed or error
+ * recorded), keyed by `${root}\0${path}`. reloadLoadedDirectories snapshots
+ * the sequence when it starts and, at its single commit, re-applies every
+ * directory a concurrent loadDirectory/refreshDirectories touched after that
+ * point — otherwise the reload's locally built tree would overwrite them
+ * (expanded folder left empty, freshly created file vanishing).
+ */
+let outcomeSeq = 0
+const directoryOutcomes = new Map<string, number>()
+
+function recordOutcome(key: string) {
+  directoryOutcomes.set(key, ++outcomeSeq)
+}
+
 function invalidateDirectoryRequests(root: string) {
   const prefix = `${root}\0`
   requestGuards.invalidateRoot(root)
   for (const key of inFlight.keys()) {
     if (key.startsWith(prefix)) inFlight.delete(key)
+  }
+  for (const key of directoryOutcomes.keys()) {
+    if (key.startsWith(prefix)) directoryOutcomes.delete(key)
   }
 }
 
@@ -55,6 +73,7 @@ export function loadDirectory(path: string): Promise<LoadResult> {
       const tree = replaceDirectory(current.tree, listing)
       if (tree === current.tree) return "missing"
       useStore.setState({ tree })
+      recordOutcome(key)
       return "loaded"
     } catch (error) {
       const current = useStore.getState()
@@ -65,6 +84,7 @@ export function loadDirectory(path: string): Promise<LoadResult> {
         return "stale"
       }
       current.setFolderLoadError(path, errorText(error))
+      recordOutcome(key)
       return "missing"
     } finally {
       const current = useStore.getState()
@@ -126,6 +146,23 @@ async function refreshDirectory(path: string): Promise<void> {
   if (current?.kind === "dir" && current.loaded) await loadDirectory(path)
 }
 
+function pathDepth(path: string): number {
+  return path.split(/[\\/]/).filter(Boolean).length
+}
+
+/**
+ * Re-list the root, then re-list every previously loaded descendant. Folders
+ * at the same depth are listed in parallel (a parent must land before its
+ * children so they exist in the working tree); all results are applied to a
+ * local tree and committed with ONE store write, so the sidebar never renders
+ * the intermediate collapsed state or re-renders once per folder.
+ *
+ * loadDirectory is NOT serialized behind the reload (expanding a folder must
+ * not wait for a whole-vault re-list). Instead, the commit merges onto the
+ * current store: any directory a loadDirectory touched after the reload began
+ * keeps that newer listing/error, and loading flags of requests still in
+ * flight survive.
+ */
 export async function reloadLoadedDirectories(): Promise<void> {
   await runVaultListingExclusive(async () => {
     const state = useStore.getState()
@@ -134,17 +171,65 @@ export async function reloadLoadedDirectories(): Promise<void> {
     const loaded = loadedDirectoryPaths(state.tree)
     const options = treeOptionsFromSettings(state.settings)
     invalidateDirectoryRequests(root)
-    const tree = await ipc.listTree(root, options)
+    const startSeq = outcomeSeq
+    let tree: TreeNode | null = await ipc.listTree(root, options)
     if (useStore.getState().rootPath !== root) return
-    useStore.setState({ tree, loadingFolders: new Set(), folderLoadErrors: {} })
 
-    const descendants = loaded
-      .filter((path) => path !== root)
-      .sort((a, b) => a.length - b.length)
-    for (const path of descendants) {
-      if (useStore.getState().rootPath !== root) return
-      const node = findNode(useStore.getState().tree, path)
-      if (node?.kind === "dir" && !node.loaded) await loadDirectory(path)
+    const byDepth = new Map<number, string[]>()
+    for (const path of loaded) {
+      if (path === root) continue
+      const depth = pathDepth(path)
+      const level = byDepth.get(depth)
+      if (level) level.push(path)
+      else byDepth.set(depth, [path])
     }
+
+    const errors: Record<string, string> = {}
+    for (const depth of [...byDepth.keys()].sort((a, b) => a - b)) {
+      const level = byDepth.get(depth)!.filter((path) => {
+        const node = findNode(tree, path)
+        return node?.kind === "dir" && !node.loaded
+      })
+      const results = await Promise.all(
+        level.map(async (path) => {
+          try {
+            return { path, listing: await ipc.listDirectory(path, options), error: null }
+          } catch (error) {
+            return { path, listing: null, error: errorText(error) }
+          }
+        }),
+      )
+      if (useStore.getState().rootPath !== root) return
+      for (const result of results) {
+        if (result.listing) tree = replaceDirectory(tree, result.listing)
+        else if (result.error) errors[result.path] = result.error
+      }
+    }
+
+    const current = useStore.getState()
+    if (current.rootPath !== root) return
+    const prefix = `${root}\0`
+    const touched: string[] = []
+    for (const [key, seq] of directoryOutcomes) {
+      if (seq > startSeq && key.startsWith(prefix)) touched.push(key.slice(prefix.length))
+    }
+    touched.sort((a, b) => pathDepth(a) - pathDepth(b))
+    for (const path of touched) {
+      const node = findNode(current.tree, path)
+      if (node?.kind === "dir" && node.loaded) tree = replaceDirectory(tree, node)
+      const error = current.folderLoadErrors[path]
+      if (error) errors[path] = error
+      else delete errors[path]
+    }
+    const loadingFolders = new Set<string>()
+    for (const key of inFlight.keys()) {
+      if (key.startsWith(prefix)) loadingFolders.add(key.slice(prefix.length))
+    }
+
+    useStore.setState({
+      tree,
+      loadingFolders,
+      folderLoadErrors: errors,
+    })
   })
 }

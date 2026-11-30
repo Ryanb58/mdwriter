@@ -20,6 +20,7 @@ export function AiPanel() {
         <PermissionModeButton />
         {activeChatId && (
           <button
+            type="button"
             onClick={() => setEditingInstructions(true)}
             className={`flex-none p-1 rounded transition-colors ${
               systemPrompt
@@ -77,6 +78,7 @@ function PermissionModeButton() {
   const { Icon, tone } = modePresentation(mode)
   return (
     <button
+      type="button"
       onClick={cycle}
       className={`flex-none flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] uppercase tracking-[0.08em] font-medium transition-colors ${tone}`}
       title={`Permission mode: ${permissionModeLabel(mode)} — click to cycle`}

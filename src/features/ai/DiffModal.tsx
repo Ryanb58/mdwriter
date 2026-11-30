@@ -1,7 +1,9 @@
-import { useEffect, useMemo } from "react"
+import { useId, useMemo, useRef } from "react"
 import { Check, X } from "@phosphor-icons/react"
 import { applyToOpenDoc, previewApply, type ApplyOp } from "./applyToNote"
 import { diffLines } from "./lineDiff"
+import { useFocusTrap } from "../../layout/useFocusTrap"
+import { errorText, showToast } from "../../lib/toast"
 
 type Props = {
   op: ApplyOp
@@ -17,17 +19,6 @@ type Props = {
 export function DiffModal({ op, label, onClose }: Props) {
   const preview = useMemo(() => previewApply(op), [op])
 
-  useEffect(() => {
-    function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        e.preventDefault()
-        onClose()
-      }
-    }
-    document.addEventListener("keydown", onKey)
-    return () => document.removeEventListener("keydown", onKey)
-  }, [onClose])
-
   if (!preview) {
     return (
       <ModalShell onClose={onClose} title={label}>
@@ -38,14 +29,28 @@ export function DiffModal({ op, label, onClose }: Props) {
     )
   }
 
-  const diff = diffLines(preview.before, preview.after)
-  const added = diff.filter((d) => d.kind === "add").length
-  const removed = diff.filter((d) => d.kind === "remove").length
+  return <DiffBody op={op} label={label} onClose={onClose} before={preview.before} after={preview.after} />
+}
+
+function DiffBody({
+  op, label, onClose, before, after,
+}: Props & { before: string; after: string }) {
+  const diff = useMemo(() => diffLines(before, after), [before, after])
+  const added = useMemo(() => diff.filter((d) => d.kind === "add").length, [diff])
+  const removed = useMemo(() => diff.filter((d) => d.kind === "remove").length, [diff])
+  const noChanges = added === 0 && removed === 0
 
   const accept = () => {
-    const result = applyToOpenDoc(op)
-    if (!result.ok) {
-      console.error("Apply failed:", result.reason)
+    if (noChanges) return
+    try {
+      const result = applyToOpenDoc(op)
+      if (!result.ok) {
+        console.error("Apply failed:", result.reason)
+        showToast(`Couldn’t apply the change: ${errorText(result.reason)}`, { kind: "error" })
+      }
+    } catch (e) {
+      console.error("Apply failed:", e)
+      showToast(`Couldn’t apply the change: ${errorText(e)}`, { kind: "error" })
     }
     onClose()
   }
@@ -74,7 +79,8 @@ export function DiffModal({ op, label, onClose }: Props) {
         <button
           type="button"
           onClick={accept}
-          className="px-3 py-1 rounded-md text-[12px] bg-accent text-accent-fg hover:opacity-90 flex items-center gap-1.5"
+          disabled={noChanges}
+          className="px-3 py-1 rounded-md text-[12px] bg-accent text-accent-fg hover:opacity-90 flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           <Check size={11} weight="bold" />
           Apply
@@ -116,14 +122,23 @@ function ModalShell({
   title: string
   children: React.ReactNode
 }) {
+  const cardRef = useRef<HTMLDivElement>(null)
+  const titleId = useId()
+  useFocusTrap(cardRef, true, onClose)
   return (
     <div
       className="fixed inset-0 z-[200] flex items-center justify-center bg-black/40 backdrop-blur-[1px]"
       onMouseDown={(e) => { if (e.target === e.currentTarget) onClose() }}
     >
-      <div className="w-[min(720px,90vw)] h-[min(640px,80vh)] flex flex-col rounded-lg border border-border-strong bg-surface shadow-2xl">
+      <div
+        ref={cardRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        className="w-[min(720px,90vw)] h-[min(640px,80vh)] flex flex-col rounded-lg border border-border-strong bg-surface shadow-2xl"
+      >
         <header className="flex items-center justify-between gap-2 border-b border-border px-4 py-2.5">
-          <span className="text-[12px] font-medium text-text">{title}</span>
+          <span id={titleId} className="text-[12px] font-medium text-text">{title}</span>
           <button
             type="button"
             onClick={onClose}

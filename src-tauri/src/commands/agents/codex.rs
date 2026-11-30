@@ -49,15 +49,18 @@ impl Agent for CodexAgent {
     }
 
     fn parse_line(&self, line: &str) -> Vec<AiStreamEvent> {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(line) else {
             return Vec::new();
         };
+        // The parsed line is owned here, so payloads are moved out with
+        // `take()` instead of deep-cloned (command output and file diffs can be
+        // large). `take()` on a present key yields what `.cloned()` did.
         let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match kind {
-            "item.started" => parse_item(&value, /*completed=*/ false),
-            "item.completed" => parse_item(&value, /*completed=*/ true),
+            "item.started" => parse_item(&mut value, /*completed=*/ false),
+            "item.completed" => parse_item(&mut value, /*completed=*/ true),
             "turn.completed" => vec![AiStreamEvent::Done {
-                usage: value.get("usage").cloned(),
+                usage: value.get_mut("usage").map(serde_json::Value::take),
             }],
             "turn.failed" => {
                 let msg = value
@@ -82,23 +85,29 @@ impl Agent for CodexAgent {
     }
 }
 
-fn parse_item(value: &serde_json::Value, completed: bool) -> Vec<AiStreamEvent> {
-    let Some(item) = value.get("item") else { return Vec::new(); };
-    let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+fn parse_item(value: &mut serde_json::Value, completed: bool) -> Vec<AiStreamEvent> {
+    let Some(item) = value.get_mut("item") else {
+        return Vec::new();
+    };
+    let item_type = item
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
 
-    match item_type {
+    match item_type.as_str() {
         // Final assistant text. Codex emits the entire message at once on
         // completion (no token streaming via JSONL), so we surface it then.
         "agent_message" => {
             if !completed {
                 return Vec::new();
             }
-            let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            if text.is_empty() {
-                Vec::new()
-            } else {
-                vec![AiStreamEvent::Text { text: text.to_string() }]
+            match item.get_mut("text").map(serde_json::Value::take) {
+                Some(serde_json::Value::String(text)) if !text.is_empty() => {
+                    vec![AiStreamEvent::Text { text }]
+                }
+                _ => Vec::new(),
             }
         }
         // Tool-like items: shell commands, file edits, MCP calls, web search.
@@ -109,8 +118,8 @@ fn parse_item(value: &serde_json::Value, completed: bool) -> Vec<AiStreamEvent> 
         | "web_search"
         | "plan_update" => {
             if !completed {
-                let name = friendly_tool_name(item_type);
-                let input = tool_input(item);
+                let name = friendly_tool_name(&item_type);
+                let input = tool_input(&item_type, item);
                 vec![AiStreamEvent::ToolStart { id, name, input }]
             } else {
                 let is_error = item
@@ -148,38 +157,37 @@ fn friendly_tool_name(item_type: &str) -> String {
 
 /// Pull a "request" payload out of an item for display. We pass through the
 /// most relevant field per item type and fall back to the whole item.
-fn tool_input(item: &serde_json::Value) -> serde_json::Value {
-    let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+///
+/// Moves the payload out of `item` (the item is discarded after this).
+fn tool_input(item_type: &str, item: &mut serde_json::Value) -> serde_json::Value {
     match item_type {
-        "command_execution" => item
-            .get("command")
-            .cloned()
-            .unwrap_or_else(|| item.clone()),
-        "file_change" => item
-            .get("changes")
-            .or_else(|| item.get("path"))
-            .cloned()
-            .unwrap_or_else(|| item.clone()),
+        "command_execution" => take_first(item, &["command"]),
+        "file_change" => take_first(item, &["changes", "path"]),
         "mcp_tool_call" => serde_json::json!({
-            "server": item.get("server"),
-            "tool": item.get("tool"),
-            "arguments": item.get("arguments"),
+            "server": item.get_mut("server").map(serde_json::Value::take),
+            "tool": item.get_mut("tool").map(serde_json::Value::take),
+            "arguments": item.get_mut("arguments").map(serde_json::Value::take),
         }),
-        "web_search" => item
-            .get("query")
-            .cloned()
-            .unwrap_or_else(|| item.clone()),
-        _ => item.clone(),
+        "web_search" => take_first(item, &["query"]),
+        _ => item.take(),
     }
 }
 
 /// Pull a result payload for display. Falls back to the whole item.
-fn tool_output(item: &serde_json::Value) -> serde_json::Value {
-    item.get("output")
-        .or_else(|| item.get("result"))
-        .or_else(|| item.get("text"))
-        .cloned()
-        .unwrap_or_else(|| item.clone())
+fn tool_output(item: &mut serde_json::Value) -> serde_json::Value {
+    take_first(item, &["output", "result", "text"])
+}
+
+/// Move out the first of `keys` present on `item`, or else the whole item —
+/// the owning equivalent of `item.get(k1).or_else(|| item.get(k2))…
+/// .cloned().unwrap_or_else(|| item.clone())`.
+fn take_first(item: &mut serde_json::Value, keys: &[&str]) -> serde_json::Value {
+    let Some(key) = keys.iter().find(|key| item.get(**key).is_some()) else {
+        return item.take();
+    };
+    item.get_mut(*key)
+        .map(serde_json::Value::take)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

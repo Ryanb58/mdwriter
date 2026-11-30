@@ -49,10 +49,25 @@ export function findRenderedBlockMatches(
 ): RenderedBlockMatch[] {
   if (!blocks || !query) return []
   const matches: RenderedBlockMatch[] = []
+  // Fold the query once for the whole scan (4.C3/1B6), not once per block.
+  const foldedQuery = query.toLowerCase()
 
   for (const block of blocks) {
-    for (const range of findRanges(block.text, query)) {
-      matches.push({ ...block, ...range })
+    const foldedText = block.text.toLowerCase()
+    let from = foldedText.indexOf(foldedQuery)
+    if (from < 0) continue
+    if (foldedText.length !== block.text.length) {
+      // Case folding changed UTF-16 lengths (e.g. `İ`); the shared helper
+      // owns the offset mapping back to rendered text.
+      for (const range of findRanges(block.text, query)) {
+        matches.push({ ...block, ...range })
+      }
+      continue
+    }
+    while (from >= 0) {
+      const to = from + foldedQuery.length
+      matches.push({ ...block, from, to })
+      from = foldedText.indexOf(foldedQuery, to)
     }
   }
 

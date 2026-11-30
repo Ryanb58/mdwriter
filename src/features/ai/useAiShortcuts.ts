@@ -1,5 +1,6 @@
 import { useEffect } from "react"
 import { openPanel } from "../../layout/layoutControl"
+import { useStore } from "../../lib/store"
 
 /**
  * Cmd/Ctrl+L → reveal the AI panel and focus the composer. Mirrors common
@@ -29,6 +30,9 @@ export function useAiShortcuts() {
 
       e.preventDefault()
       openPanel("right")
+      // The right pane hosts both Properties and the Assistant; opening it
+      // isn't enough if it's showing Properties.
+      useStore.getState().setRightPaneTab("ai")
       // Defer focus until the panel has had a render to mount the composer.
       requestAnimationFrame(() => {
         const el = document.querySelector<HTMLElement>("[data-mdwriter-ai-composer] .ai-composer-input")

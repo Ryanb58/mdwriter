@@ -23,6 +23,7 @@ export function CommandMode({
 }) {
   const rootPath = useStore((s) => s.rootPath)
   const requestSkillInsert = useStore((s) => s.requestAiSkillInsert)
+  const setRightPaneTab = useStore((s) => s.setRightPaneTab)
   const [skills, setSkills] = useState<Skill[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const listRef = useRef<HTMLDivElement>(null)
@@ -57,6 +58,9 @@ export function CommandMode({
 
   function pick(skill: Skill) {
     openPanel("right")
+    // The skill pill lands in the Assistant composer — make sure it's the
+    // visible tab, not Properties.
+    setRightPaneTab("ai")
     requestSkillInsert(skill.name)
     close()
   }

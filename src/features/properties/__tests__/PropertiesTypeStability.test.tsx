@@ -112,6 +112,43 @@ describe("Properties type stability (4.C2)", () => {
     expect(input).toHaveValue("-3.5")
   })
 
+  it.each([
+    ["0.0000001", "count: 0.0000001", 1e-7],
+    ["1000000000000000000000", "count: 1000000000000000000000", 1e21],
+  ])("number field: %j is written without exponent and stays a number input", (typed, line, num) => {
+    open("---\ncount: 5\n---\n\nbody")
+    render(<PropertiesPane />)
+    const input = screen.getByRole("textbox", { name: "count value" })
+    input.focus()
+    fireEvent.change(input, { target: { value: "" } })
+    for (let i = 1; i <= typed.length; i++) {
+      fireEvent.change(screen.getByRole("textbox", { name: "count value" }), {
+        target: { value: typed.slice(0, i) },
+      })
+      expect(screen.getByRole("textbox", { name: "count value" })).toBe(input)
+    }
+    expect(text()).toContain(`\n${line}\n`)
+    expect(text()).not.toMatch(/e[-+]?\d/)
+    expect(values()).toEqual({ count: num })
+    // Blur redisplays the committed value in the same committable digits.
+    fireEvent.blur(input)
+    expect(input).toHaveValue(typed)
+    expect(input).not.toHaveAttribute("aria-invalid")
+  })
+
+  it.each(["a\u2028b", "a\u2029b", "a\u0085b", "\u2028"])(
+    "string field: %j with a Unicode line separator keeps the field",
+    (typed) => {
+      open("---\nnote: hello\n---\n\nbody")
+      render(<PropertiesPane />)
+      const input = screen.getByRole("textbox", { name: "note value" })
+      fireEvent.change(input, { target: { value: typed } })
+      expect(text()).not.toMatch(/[\u0085\u2028\u2029]/)
+      expect(values()).toEqual({ note: typed })
+      expect(screen.getByRole("textbox", { name: "note value" })).toBe(input)
+    },
+  )
+
   it("number field picks up external edits", () => {
     open("---\ncount: 5\n---\n\nbody")
     render(<PropertiesPane />)

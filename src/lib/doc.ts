@@ -293,6 +293,29 @@ const NON_STRING_PLAIN_RE = new RegExp(
   ].join("|"),
 )
 
+const YAML_UNSAFE_UNICODE_RE = /[\u0080-\u009f\u2028\u2029]/
+const YAML_UNSAFE_UNICODE_GLOBAL_RE = /[\u0080-\u009f\u2028\u2029]/g
+
+/**
+ * A finite number as plain decimal digits — never exponent notation, which
+ * `parseScalar` would read back as a string (4.C2: `1e-7`, `1e+21`). Expands
+ * JS's shortest round-trip representation, so `parseFloat`/`parseInt` of the
+ * result is exactly `n`. `-0` formats as `0`.
+ */
+export function formatYamlNumber(n: number): string {
+  const s = String(n)
+  const m = /^(-?)(\d+)(?:\.(\d+))?e([+-]\d+)$/.exec(s)
+  if (!m) return s
+  const [, sign, int, frac = "", expText] = m
+  const digits = int + frac
+  const point = int.length + Number(expText)
+  let out: string
+  if (point <= 0) out = `0.${"0".repeat(-point)}${digits}`
+  else if (point >= digits.length) out = digits + "0".repeat(point - digits.length)
+  else out = `${digits.slice(0, point)}.${digits.slice(point)}`
+  return sign + out
+}
+
 /**
  * Serialize a scalar for a `key: value` line. Strings are written plain only
  * when they would read back as the very same string; anything ambiguous —
@@ -317,13 +340,22 @@ export function yamlScalar(v: unknown): string {
       // A leading YAML indicator would start a quoted/flow/anchor/tag/block
       // scalar instead of a plain string.
       /^[\]["'{}&*!|>%@`?,]/.test(v) ||
+      // Unicode line/paragraph separators and NEL (U+0085) plus the other C1
+      // controls: line breaks or non-printables to YAML readers (4.C2).
+      YAML_UNSAFE_UNICODE_RE.test(v) ||
       NON_STRING_PLAIN_RE.test(v)
     ) {
-      return JSON.stringify(v)
+      // JSON.stringify leaves U+0080–U+009F and U+2028/U+2029 raw; escape
+      // them as `\uXXXX`, which both YAML and `parseScalar`'s JSON.parse
+      // decode back to the identical character.
+      return JSON.stringify(v).replace(
+        YAML_UNSAFE_UNICODE_GLOBAL_RE,
+        (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+      )
     }
     return v
   }
-  if (typeof v === "number") return Number.isFinite(v) ? String(v) : "null"
+  if (typeof v === "number") return Number.isFinite(v) ? formatYamlNumber(v) : "null"
   if (typeof v === "boolean") return String(v)
   if (v === null || v === undefined) return "null"
   return JSON.stringify(v)

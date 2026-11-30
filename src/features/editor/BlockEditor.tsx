@@ -354,61 +354,81 @@ export function BlockEditor({
       // would load this stale parse's blocks into the new document. The
       // newer effect run owns `parsing` — leave it untouched.
       if (disposed || !isCurrentHydration(hydrationGate.current, generation)) return
-      // Only replace when there's actual content to load. For a brand-new
-      // empty file, BlockNote's editor already has the default empty
-      // paragraph it created in useCreateBlockNote — replacing it with a
-      // freshly-built paragraph swaps plugin state in a way that makes
-      // the heading input rule silently no-op against it.
-      if (hydrated.length > 0) {
-        runWithHydrationSuppressed(hydrationGate.current, generation, () => {
-          editor.replaceBlocks(editor.document, hydrated)
-        })
-      }
-      // Strict Mode can dispose and replay this effect while parsing. Mark
-      // the key only after hydration so the replay still loads the note.
-      initializedKey.current = docKey
-      lastEmitted.current = initialMarkdown
-      parsing.current = false
-      finishHydration(hydrationGate.current, generation)
-      // The hydrated blocks are committed: show the host before placing the
-      // caret / focusing (a visibility:hidden element cannot take focus).
-      blockIndexCache.current = null
-      revealHost(hostRef.current)
-      publishBlockTextIndex()
-      // If a search/palette jump is queued, it owns cursor + focus. Also bail
-      // when the editor is already focused — happens when an external reload
-      // (file watcher / AI apply) lands while the user is typing. Otherwise
-      // land the cursor in the first block so the first keystroke after open
-      // goes somewhere.
-      const hadPendingScroll = !!useStore.getState().pendingScroll
-      tryConsumePendingScroll()
-      if (
-        !hadPendingScroll &&
-        !editor.isFocused() &&
-        canAutoFocusEditor(hostRef.current)
-      ) {
-        // For freshly-created files (createNewFile sets pendingCursorAtEnd
-        // to the new path), land the cursor at the end of the first block —
-        // which for a `# ` seed is inside the empty H1, ready for the user's
-        // title keystrokes. For any other open, "start" keeps the prior
-        // behavior.
-        const { openDoc, pendingCursorAtEnd, setPendingCursorAtEnd } = useStore.getState()
-        const placement: "start" | "end" =
-          pendingCursorAtEnd && openDoc && pendingCursorAtEnd === openDoc.path ? "end" : "start"
-        if (placement === "end") setPendingCursorAtEnd(null)
-        const firstBlock = (editor.document as Array<{ id?: string }>)[0]
-        if (firstBlock) {
+      // 4.S17: from here on this is the current hydration, so whatever
+      // happens (replaceBlocks throwing on an invalid block, a failing index
+      // publish, …) the host must not stay visibility:hidden forever. The
+      // happy path still reveals explicitly before placing the caret.
+      try {
+        // Only replace when there's actual content to load. For a brand-new
+        // empty file, BlockNote's editor already has the default empty
+        // paragraph it created in useCreateBlockNote — replacing it with a
+        // freshly-built paragraph swaps plugin state in a way that makes
+        // the heading input rule silently no-op against it.
+        if (hydrated.length > 0) {
           try {
-            editor.setTextCursorPosition(firstBlock as never, placement)
-            focusFrame = requestAnimationFrame(() => {
-              focusFrame = null
-              if (!disposed && canAutoFocusEditor(hostRef.current)) {
-                editor.focus()
-              }
+            runWithHydrationSuppressed(hydrationGate.current, generation, () => {
+              editor.replaceBlocks(editor.document, hydrated)
             })
-          } catch {
-            // Block went away mid-frame; nothing to recover.
+          } catch (err) {
+            // Treat like a parse failure: leave the doc un-initialized and
+            // `parsing` set so no export of the (possibly partial / default)
+            // editor content ever overwrites the file.
+            console.error("[block editor] loading parsed blocks failed:", err)
+            return
           }
+        }
+        // Strict Mode can dispose and replay this effect while parsing. Mark
+        // the key only after hydration so the replay still loads the note.
+        initializedKey.current = docKey
+        lastEmitted.current = initialMarkdown
+        parsing.current = false
+        finishHydration(hydrationGate.current, generation)
+        // The hydrated blocks are committed: show the host before placing the
+        // caret / focusing (a visibility:hidden element cannot take focus).
+        blockIndexCache.current = null
+        revealHost(hostRef.current)
+        publishBlockTextIndex()
+        // If a search/palette jump is queued, it owns cursor + focus. Also bail
+        // when the editor is already focused — happens when an external reload
+        // (file watcher / AI apply) lands while the user is typing. Otherwise
+        // land the cursor in the first block so the first keystroke after open
+        // goes somewhere.
+        const hadPendingScroll = !!useStore.getState().pendingScroll
+        tryConsumePendingScroll()
+        if (
+          !hadPendingScroll &&
+          !editor.isFocused() &&
+          canAutoFocusEditor(hostRef.current)
+        ) {
+          // For freshly-created files (createNewFile sets pendingCursorAtEnd
+          // to the new path), land the cursor at the end of the first block —
+          // which for a `# ` seed is inside the empty H1, ready for the user's
+          // title keystrokes. For any other open, "start" keeps the prior
+          // behavior.
+          const { openDoc, pendingCursorAtEnd, setPendingCursorAtEnd } = useStore.getState()
+          const placement: "start" | "end" =
+            pendingCursorAtEnd && openDoc && pendingCursorAtEnd === openDoc.path ? "end" : "start"
+          if (placement === "end") setPendingCursorAtEnd(null)
+          const firstBlock = (editor.document as Array<{ id?: string }>)[0]
+          if (firstBlock) {
+            try {
+              editor.setTextCursorPosition(firstBlock as never, placement)
+              focusFrame = requestAnimationFrame(() => {
+                focusFrame = null
+                if (!disposed && canAutoFocusEditor(hostRef.current)) {
+                  editor.focus()
+                }
+              })
+            } catch {
+              // Block went away mid-frame; nothing to recover.
+            }
+          }
+        }
+      } catch (err) {
+        console.error("[block editor] hydration failed:", err)
+      } finally {
+        if (!disposed && isCurrentHydration(hydrationGate.current, generation)) {
+          revealHost(hostRef.current)
         }
       }
     })()

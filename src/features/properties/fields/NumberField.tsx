@@ -1,4 +1,5 @@
 import { useRef, useState } from "react"
+import { formatYamlNumber } from "../../../lib/doc"
 
 /** Text that reads back from YAML as the same number (`parseScalar`'s forms). */
 const COMMITTABLE = /^-?\d+(?:\.\d+)?$/
@@ -56,6 +57,8 @@ export function NumberField({
   )
 }
 
+// Same exponent-free digits the YAML line gets, so a committed 0.0000001
+// doesn't redisplay as the uncommittable `1e-7` on blur / external change.
 function format(v: number | null): string {
-  return v === null ? "" : String(v)
+  return v === null ? "" : formatYamlNumber(v)
 }

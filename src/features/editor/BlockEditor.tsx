@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import type { PartialBlock } from "@blocknote/core"
 import { useCreateBlockNote, SuggestionMenuController } from "@blocknote/react"
 import { BlockNoteView } from "@blocknote/mantine"
@@ -72,6 +72,10 @@ export function BlockEditor({
   // True while the init effect is awaiting the async parse — see usage below.
   const parsing = useRef(false)
   const lastEmitted = useRef<string>("")
+  // S17-F1: the current note failed to load (parse or replaceBlocks threw).
+  // Nothing typed would ever be saved (exports stay blocked), so lock the
+  // editor and tell the user instead of silently dropping their edits.
+  const [hydrationFailed, setHydrationFailed] = useState(false)
   const theme = useResolvedTheme()
   const hostRef = useRef<HTMLDivElement | null>(null)
   const activeFindCleanup = useRef<(() => void) | null>(null)
@@ -328,11 +332,17 @@ export function BlockEditor({
       initializedKey.current = docKey
       parsing.current = false
       finishHydration(hydrationGate.current, generation)
+      setHydrationFailed(false)
       revealHost(hostRef.current)
       publishBlockTextIndex()
       return
     }
     parsing.current = true
+    const failHydration = (err: unknown, what: string) => {
+      console.error(`[block editor] ${what} failed:`, err)
+      setHydrationFailed(true)
+      showToast("Couldn't load this note in block mode — switch to raw to edit it.", { kind: "error" })
+    }
     ;(async () => {
       let hydrated: PartialBlock[]
       try {
@@ -345,8 +355,10 @@ export function BlockEditor({
         // Never leave the pre-hydration host hidden after a failed parse.
         if (!disposed && isCurrentHydration(hydrationGate.current, generation)) {
           revealHost(hostRef.current)
+          failHydration(err, "markdown parse")
+        } else {
+          console.error("[block editor] markdown parse failed:", err)
         }
-        console.error("[block editor] markdown parse failed:", err)
         return
       }
       // A newer docKey may have taken over while the parse awaited (file
@@ -373,7 +385,7 @@ export function BlockEditor({
             // Treat like a parse failure: leave the doc un-initialized and
             // `parsing` set so no export of the (possibly partial / default)
             // editor content ever overwrites the file.
-            console.error("[block editor] loading parsed blocks failed:", err)
+            failHydration(err, "loading parsed blocks")
             return
           }
         }
@@ -383,6 +395,7 @@ export function BlockEditor({
         lastEmitted.current = initialMarkdown
         parsing.current = false
         finishHydration(hydrationGate.current, generation)
+        setHydrationFailed(false)
         // The hydrated blocks are committed: show the host before placing the
         // caret / focusing (a visibility:hidden element cannot take focus).
         blockIndexCache.current = null
@@ -700,6 +713,7 @@ export function BlockEditor({
       <BlockNoteView
         editor={editor}
         theme={theme}
+        editable={!hydrationFailed}
         formattingToolbar={false}
         sideMenu={false}
         slashMenu={false}

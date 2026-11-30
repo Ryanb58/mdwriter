@@ -40,8 +40,22 @@ export function SidePanel({
       aria-label={ariaLabel}
       aria-hidden={state === "closed" ? "true" : undefined}
     >
-      <div className="layout-panel-content">{children}</div>
-      {rail && <div className="layout-panel-rail">{rail}</div>}
+      <div
+        className="layout-panel-content"
+        inert={state !== "open"}
+        aria-hidden={state !== "open" ? "true" : undefined}
+      >
+        {children}
+      </div>
+      {rail && (
+        <div
+          className="layout-panel-rail"
+          inert={state !== "rail"}
+          aria-hidden={state !== "rail" ? "true" : undefined}
+        >
+          {rail}
+        </div>
+      )}
     </aside>
   )
 }

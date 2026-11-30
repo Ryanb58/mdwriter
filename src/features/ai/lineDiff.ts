@@ -15,8 +15,38 @@ export type DiffLine =
 export function diffLines(before: string, after: string): DiffLine[] {
   const a = splitLines(before)
   const b = splitLines(after)
+
+  // Trim the common prefix/suffix: typical edits touch a small region, so the
+  // quadratic LCS only runs on the differing middle.
+  let start = 0
+  const minLen = Math.min(a.length, b.length)
+  while (start < minLen && a[start] === b[start]) start++
+  let endA = a.length
+  let endB = b.length
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--
+    endB--
+  }
+
+  const out: DiffLine[] = []
+  for (let k = 0; k < start; k++) out.push({ kind: "equal", text: a[k] })
+  diffMiddle(a.slice(start, endA), b.slice(start, endB), out)
+  for (let k = endA; k < a.length; k++) out.push({ kind: "equal", text: a[k] })
+  return out
+}
+
+/** Above this many DP cells the LCS table is too costly; fall back to a
+ * remove-all / add-all of the (already trimmed) middle. */
+const MAX_LCS_CELLS = 1_000_000
+
+function diffMiddle(a: string[], b: string[], out: DiffLine[]) {
   const n = a.length
   const m = b.length
+  if (n * m > MAX_LCS_CELLS) {
+    for (const t of a) out.push({ kind: "remove", text: t })
+    for (const t of b) out.push({ kind: "add", text: t })
+    return
+  }
 
   // LCS DP table.
   const dp: number[][] = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0))
@@ -27,7 +57,6 @@ export function diffLines(before: string, after: string): DiffLine[] {
     }
   }
 
-  const out: DiffLine[] = []
   let i = 0
   let j = 0
   while (i < n && j < m) {
@@ -44,7 +73,6 @@ export function diffLines(before: string, after: string): DiffLine[] {
   }
   while (i < n) out.push({ kind: "remove", text: a[i++] })
   while (j < m) out.push({ kind: "add", text: b[j++] })
-  return out
 }
 
 function splitLines(s: string): string[] {

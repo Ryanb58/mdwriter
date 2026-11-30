@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 import { Info, Warning, X } from "@phosphor-icons/react"
-import { dismissToast, subscribeToasts, type Toast } from "../lib/toast"
+import { dismissToast, pauseToast, resumeToast, subscribeToasts, type Toast } from "../lib/toast"
 
 /**
  * Toast stack, bottom-left. (Bottom-right belongs to UpdateBanner —
@@ -10,10 +10,14 @@ export function Toasts() {
   const [toasts, setToasts] = useState<Toast[]>([])
   useEffect(() => subscribeToasts(setToasts), [])
 
-  if (toasts.length === 0) return null
-
+  // The live-region container is always mounted: screen readers only announce
+  // content inserted into a region that already exists.
   return (
-    <div className="fixed bottom-9 left-3 z-[60] flex flex-col gap-2 w-[300px] max-w-[80vw] pointer-events-none">
+    <div
+      aria-live="polite"
+      aria-relevant="additions"
+      className="fixed bottom-9 left-3 z-[60] flex flex-col gap-2 w-[300px] max-w-[80vw] pointer-events-none"
+    >
       {toasts.map((t) => (
         <ToastCard key={t.id} toast={t} />
       ))}
@@ -32,7 +36,11 @@ function ToastCard({ toast }: { toast: Toast }) {
   const isError = toast.kind === "error"
   return (
     <div
-      role="status"
+      role={isError ? "alert" : "status"}
+      onMouseEnter={() => pauseToast(toast.id)}
+      onMouseLeave={() => resumeToast(toast.id)}
+      onFocus={() => pauseToast(toast.id)}
+      onBlur={() => resumeToast(toast.id)}
       className={[
         "pointer-events-auto flex items-start gap-2 rounded-md border bg-elevated px-3 py-2 text-[12.5px] shadow-lg",
         "transition-all duration-200 ease-out",

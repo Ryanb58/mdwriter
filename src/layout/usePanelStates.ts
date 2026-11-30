@@ -76,7 +76,16 @@ function derive(
   return { left, right }
 }
 
-export function usePanelStates(mode: LayoutMode) {
+/** Map a state onto the vocabulary of a layout family: docked has no "closed"
+ * (it is "rail"); overlay has no "rail" (it is "closed"). */
+function normalizeFor(family: PanelFamily, state: PanelState): PanelState {
+  if (state === "open") return state
+  return family === "docked" ? "rail" : "closed"
+}
+
+export function usePanelStates(mode: LayoutMode, onExplicitOpen?: (side: PanelSide) => void) {
+  const openCb = useRef(onExplicitOpen)
+  openCb.current = onExplicitOpen
   const [persisted, setPersisted] = useState<PersistedState>(loadState)
   const [lastExpanded, setLastExpanded] = useState<PanelSide | null>(null)
 
@@ -93,11 +102,14 @@ export function usePanelStates(mode: LayoutMode) {
 
   const setPanelState = useCallback(
     (side: PanelSide, state: PanelState) => {
-      if (state === "open") setLastExpanded(side)
+      if (state === "open") {
+        setLastExpanded(side)
+        openCb.current?.(side)
+      }
       setPersisted((p) => {
         const f = familyForMode(mode)
         const other: PanelSide = side === "left" ? "right" : "left"
-        const next = { ...p[f], [side]: state }
+        const next = { ...p[f], [side]: normalizeFor(f, state) }
         // In overlay modes, opening one drawer auto-closes the other so the
         // persisted state stays consistent across reloads.
         if (state === "open" && isOverlayMode(mode) && next[other] === "open") {

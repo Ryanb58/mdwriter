@@ -13,6 +13,11 @@ export type Toast = {
 }
 
 const DEFAULT_DURATION_MS = 4000
+/** Visible stack cap — the oldest toast is evicted when exceeded. */
+export const MAX_TOASTS = 4
+
+type Timer = { handle: ReturnType<typeof setTimeout> | null; remaining: number; startedAt: number }
+const timers = new Map<number, Timer>()
 
 let nextId = 1
 let toasts: Toast[] = []
@@ -32,13 +37,47 @@ export function showToast(
 ): number {
   const id = nextId++
   toasts = [...toasts, { id, message, kind: opts?.kind ?? "info" }]
+  const duration = opts?.duration ?? DEFAULT_DURATION_MS
+  timers.set(id, {
+    handle: setTimeout(() => dismissToast(id), duration),
+    remaining: duration,
+    startedAt: Date.now(),
+  })
+  while (toasts.length > MAX_TOASTS) {
+    const oldest = toasts[0].id
+    toasts = toasts.slice(1)
+    clearTimer(oldest)
+  }
   emit()
-  setTimeout(() => dismissToast(id), opts?.duration ?? DEFAULT_DURATION_MS)
   return id
+}
+
+function clearTimer(id: number) {
+  const t = timers.get(id)
+  if (t?.handle != null) clearTimeout(t.handle)
+  timers.delete(id)
+}
+
+/** Pause a toast's auto-dismiss (hover / focus). */
+export function pauseToast(id: number): void {
+  const t = timers.get(id)
+  if (!t || t.handle == null) return
+  clearTimeout(t.handle)
+  t.handle = null
+  t.remaining = Math.max(0, t.remaining - (Date.now() - t.startedAt))
+}
+
+/** Resume a paused toast's auto-dismiss with its remaining time. */
+export function resumeToast(id: number): void {
+  const t = timers.get(id)
+  if (!t || t.handle != null) return
+  t.startedAt = Date.now()
+  t.handle = setTimeout(() => dismissToast(id), t.remaining)
 }
 
 /** Remove a toast by id. No-op when it already auto-dismissed. */
 export function dismissToast(id: number): void {
+  clearTimer(id)
   if (!toasts.some((t) => t.id === id)) return
   toasts = toasts.filter((t) => t.id !== id)
   emit()
@@ -58,6 +97,7 @@ export function subscribeToasts(cb: (toasts: Toast[]) => void): () => void {
 
 /** Drop every toast. Exposed for tests. */
 export function clearToasts(): void {
+  for (const id of [...timers.keys()]) clearTimer(id)
   if (toasts.length === 0) return
   toasts = []
   emit()

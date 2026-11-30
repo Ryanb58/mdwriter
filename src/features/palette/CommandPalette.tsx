@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { Command } from "cmdk"
 import { MagnifyingGlass, FileText, Sparkle, ArrowUp } from "@phosphor-icons/react"
 import { useStore } from "../../lib/store"
@@ -16,6 +16,7 @@ import { CommandMode } from "./CommandMode"
 import { onOpenPalette } from "./openPalette"
 import { revealPath } from "../tree/treeLoader"
 import { handleTabAsArrow } from "./tabNav"
+import { useFocusTrap } from "../../layout/useFocusTrap"
 import { rankFiles, toPaletteFile } from "./fileRank"
 
 type Mode = "file" | "ask" | "search" | "command"
@@ -31,6 +32,8 @@ export function CommandPalette() {
   const [open, setOpen] = useState(false)
   const [initialMode, setInitialMode] = useState<Mode>("file")
   const [query, setQuery] = useState("")
+  const dialogRef = useRef<HTMLDivElement>(null)
+  const dialogLabelId = useId()
 
   // Latest state for the (single, stable) key listener: it needs to know the
   // current mode to decide between "switch" and "toggle closed".
@@ -93,6 +96,10 @@ export function CommandPalette() {
     })
   }, [])
 
+  // Modes own their initial focus (cmdk input / ask textarea) and the global
+  // key handler owns Escape, so the trap only wraps Tab and restores focus.
+  useFocusTrap(dialogRef, open, undefined, { autoFocus: false })
+
   if (!open) return null
 
   // When opened via Cmd+P, the user can pivot to ask-mode by typing `> ` or
@@ -111,12 +118,24 @@ export function CommandPalette() {
   return (
     <div
       className="fixed inset-0 z-50 flex items-start justify-center pt-[18vh] bg-black/40 backdrop-blur-[2px]"
-      onClick={() => setOpen(false)}
+      onMouseDown={(e) => { if (e.target === e.currentTarget) setOpen(false) }}
     >
       <div
-        onClick={(e) => e.stopPropagation()}
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={dialogLabelId}
         className="w-[560px] max-w-[90vw]"
       >
+        <h2 id={dialogLabelId} className="sr-only">
+          {derivedMode === "ask"
+            ? "Ask the agent"
+            : derivedMode === "search"
+              ? "Search vault"
+              : derivedMode === "command"
+                ? "Command palette"
+                : "Open file"}
+        </h2>
         {derivedMode === "ask" ? (
           <AskMode
             initialQuery={rest}

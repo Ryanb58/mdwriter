@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useId, useRef, useState } from "react"
 import { X } from "@phosphor-icons/react"
 import { useFocusTrap } from "../../layout/useFocusTrap"
 
@@ -43,9 +43,30 @@ const GROUPS: Group[] = [
   },
 ]
 
+const IS_MAC =
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad/i.test(
+    (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform ??
+      navigator.platform ??
+      "",
+  )
+
+/** Platform glyph for a modifier/key token (⌘ on macOS, Ctrl/Shift/… elsewhere). */
+export function glyph(key: string, mac: boolean = IS_MAC): string {
+  if (mac) return key
+  switch (key) {
+    case "⌘": return "Ctrl"
+    case "⇧": return "Shift"
+    case "↩": return "Enter"
+    case "⌫": return "Backspace"
+    default: return key
+  }
+}
+
 export function ShortcutsModal() {
   const [open, setOpen] = useState(false)
   const cardRef = useRef<HTMLDivElement>(null)
+  const titleId = useId()
   useFocusTrap(cardRef, open, () => setOpen(false))
 
   useEffect(() => {
@@ -69,20 +90,20 @@ export function ShortcutsModal() {
   return (
     <div
       className="fixed inset-0 z-50 flex items-start justify-center pt-[14vh] bg-black/45 backdrop-blur-[2px]"
-      onClick={() => setOpen(false)}
+      onMouseDown={(e) => { if (e.target === e.currentTarget) setOpen(false) }}
     >
       <div
         ref={cardRef}
         role="dialog"
         aria-modal="true"
-        aria-label="Keyboard shortcuts"
+        aria-labelledby={titleId}
         className="w-[560px] max-w-[92vw] max-h-[76vh] flex flex-col rounded-xl bg-elevated border border-border-strong overflow-hidden"
-        onClick={(e) => e.stopPropagation()}
         style={{ boxShadow: "0 24px 48px -12px oklch(0 0 0 / 0.6), 0 4px 8px oklch(0 0 0 / 0.3)" }}
       >
         <header className="flex items-center justify-between px-5 py-3 border-b border-border">
-          <h2 className="text-[14px] font-semibold text-text">Keyboard shortcuts</h2>
+          <h2 id={titleId} className="text-[14px] font-semibold text-text">Keyboard shortcuts</h2>
           <button
+            type="button"
             onClick={() => setOpen(false)}
             className="p-1 rounded text-text-subtle hover:text-text hover:bg-surface transition-colors"
             aria-label="Close"
@@ -105,9 +126,9 @@ export function ShortcutsModal() {
                       {s.keys.map((k, i) => (
                         <kbd
                           key={i}
-                          className="bg-elevated border border-border rounded px-1.5 py-0.5 text-[11px] font-mono text-text-subtle"
+                          className="bg-elevated border border-border rounded px-1.5 py-0.5 text-[11px] font-mono text-text-muted"
                         >
-                          {k}
+                          {glyph(k)}
                         </kbd>
                       ))}
                     </span>
@@ -119,7 +140,7 @@ export function ShortcutsModal() {
         </div>
 
         <footer className="px-5 py-2 border-t border-border text-[11px] text-text-subtle">
-          <kbd className="font-mono px-1.5 py-0.5 rounded border border-border bg-surface">⌘/</kbd> to toggle · <kbd className="font-mono px-1.5 py-0.5 rounded border border-border bg-surface">esc</kbd> to close
+          <kbd className="font-mono px-1.5 py-0.5 rounded border border-border bg-surface">{glyph("⌘")}{IS_MAC ? "" : "+"}/</kbd> to toggle · <kbd className="font-mono px-1.5 py-0.5 rounded border border-border bg-surface">esc</kbd> to close
         </footer>
       </div>
     </div>

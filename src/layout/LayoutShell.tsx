@@ -48,7 +48,16 @@ export function LayoutShell({
   children,
 }: LayoutShellProps) {
   const { mode, width, ref } = useLayoutMode()
-  const { leftState, rightState, setPanelState, togglePanel } = usePanelStates(mode)
+  // Explicitly opening a panel ends focus mode (without restoring the stale
+  // pre-focus snapshot, which would immediately override the user's choice).
+  const focusReturnRef = useRef<{ left: PanelState; right: PanelState } | null>(null)
+  const { leftState, rightState, setPanelState, togglePanel } = usePanelStates(mode, () => {
+    const s = useStore.getState()
+    if (s.focusMode) {
+      focusReturnRef.current = null
+      s.setFocusMode(false)
+    }
+  })
   const { leftWidth, rightWidth, setLeftWidth, setRightWidth } = usePanelWidths()
   const reducedMotion = useReducedMotion()
   const [isResizing, setIsResizing] = useState(false)
@@ -77,7 +86,6 @@ export function LayoutShell({
   // hides both sides (rails included — the rail slots are suppressed below);
   // leaving restores exactly what the user had.
   const focusMode = useStore((s) => s.focusMode)
-  const focusReturnRef = useRef<{ left: PanelState; right: PanelState } | null>(null)
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key === "Enter") {

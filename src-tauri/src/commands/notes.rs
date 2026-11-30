@@ -1,9 +1,11 @@
 use crate::commands::fs::TreeOptions;
-use crate::errors::Result;
-use crate::state::AppState;
-use ignore::WalkBuilder;
+use crate::commands::search::is_skipped_dir;
+use crate::errors::{AppError, Result};
+use crate::state::{AppState, WindowState};
+use ignore::{WalkBuilder, WalkState};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use tauri::State;
 
 #[derive(Serialize, Debug)]
@@ -15,32 +17,32 @@ pub struct VaultNoteRecord {
     pub mtime: Option<i64>,
 }
 
+/// Async so the walk runs on the blocking pool, not the main thread. The
+/// window's state is resolved before leaving the IPC task.
 #[tauri::command]
-pub fn list_markdown_notes<R: tauri::Runtime>(
+pub async fn list_markdown_notes<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
     state: State<'_, AppState>,
     root: PathBuf,
     options: Option<TreeOptions>,
 ) -> Result<Vec<VaultNoteRecord>> {
-    list_markdown_notes_scoped(
-        state.inner(),
-        window.label(),
-        root,
-        options.unwrap_or_default(),
-    )
+    let window_state = state.get_or_create(window.label());
+    let options = options.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        list_markdown_notes_scoped(&window_state, root, options)
+    })
+    .await
+    .map_err(|e| AppError::Io(format!("note listing task failed: {e}")))?
 }
 
 fn list_markdown_notes_scoped(
-    state: &AppState,
-    label: &str,
+    window: &WindowState,
     root: PathBuf,
     options: TreeOptions,
 ) -> Result<Vec<VaultNoteRecord>> {
     // Validated against the *calling window's* vault, so window B can't list
     // window A's vault by passing A's root.
-    let canonical = state
-        .get_or_create(label)
-        .ensure_within_active_vault(&root)?;
+    let canonical = window.ensure_within_active_vault(&root)?;
     list_markdown_notes_impl(canonical, options)
 }
 
@@ -56,35 +58,52 @@ fn list_markdown_notes_impl(
         .git_global(options.hide_gitignored)
         .git_exclude(options.hide_gitignored)
         .parents(options.hide_gitignored)
-        .require_git(false);
+        .require_git(false)
+        .filter_entry(|entry| !is_skipped_dir(entry));
 
-    let mut notes = Vec::new();
-    for entry in walker.build().filter_map(std::result::Result::ok) {
-        if !entry.file_type().map(|kind| kind.is_file()).unwrap_or(false)
-            || !is_markdown(entry.path())
-        {
-            continue;
-        }
+    let notes = Mutex::new(Vec::new());
+    walker.build_parallel().run(|| {
+        let root = &root;
+        let notes = &notes;
+        Box::new(move |entry| {
+            let Ok(entry) = entry else {
+                return WalkState::Continue;
+            };
+            if !entry
+                .file_type()
+                .map(|kind| kind.is_file())
+                .unwrap_or(false)
+                || !is_markdown(entry.path())
+            {
+                return WalkState::Continue;
+            }
+            let path = entry.path().to_path_buf();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let name = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_string();
+            // The walker's own metadata: no second path lookup per file.
+            // Symlinks are never reached here (not followed, not `is_file`),
+            // so this is the same answer `fs::metadata` gave.
+            let mtime = entry.metadata().ok().and_then(|meta| mtime_secs(&meta));
+            notes.lock().unwrap().push(VaultNoteRecord {
+                name,
+                mtime,
+                path,
+                rel,
+            });
+            WalkState::Continue
+        })
+    });
 
-        let path = entry.path().to_path_buf();
-        let rel = path
-            .strip_prefix(&root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let name = path
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default()
-            .to_string();
-        notes.push(VaultNoteRecord {
-            name,
-            mtime: file_mtime_secs(&path),
-            path,
-            rel,
-        });
-    }
-
+    // Parallel discovery order is arbitrary; the sort restores determinism.
+    let mut notes = notes.into_inner().unwrap();
     notes.sort_by(|left, right| left.rel.cmp(&right.rel));
     Ok(notes)
 }
@@ -99,8 +118,8 @@ fn is_markdown(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn file_mtime_secs(path: &Path) -> Option<i64> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+fn mtime_secs(meta: &std::fs::Metadata) -> Option<i64> {
+    let modified = meta.modified().ok()?;
     let duration = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
     i64::try_from(duration.as_secs()).ok()
 }
@@ -109,7 +128,6 @@ fn file_mtime_secs(path: &Path) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::commands::fs::TreeOptions;
-    use crate::errors::AppError;
     use std::fs;
     use tempfile::tempdir;
 
@@ -170,8 +188,7 @@ mod tests {
             .set_active_vault(Some(vault.path().canonicalize().unwrap()));
 
         let result = list_markdown_notes_scoped(
-            &state,
-            "main",
+            &state.get_or_create("main"),
             outside.path().to_path_buf(),
             TreeOptions::default(),
         );
@@ -194,15 +211,13 @@ mod tests {
             .set_active_vault(Some(vault_b.path().canonicalize().unwrap()));
 
         let own = list_markdown_notes_scoped(
-            &state,
-            "a",
+            &state.get_or_create("a"),
             vault_a.path().to_path_buf(),
             TreeOptions::default(),
         )
         .unwrap();
         let cross = list_markdown_notes_scoped(
-            &state,
-            "b",
+            &state.get_or_create("b"),
             vault_a.path().to_path_buf(),
             TreeOptions::default(),
         );
@@ -210,5 +225,76 @@ mod tests {
         assert_eq!(own.len(), 1);
         assert_eq!(own[0].rel, "a.md");
         assert!(matches!(cross, Err(AppError::InvalidPath(_))));
+    }
+
+    #[test]
+    fn skips_node_modules_and_target_dirs() {
+        let dir = tempdir().unwrap();
+        for skipped in ["node_modules", "target", "nested/node_modules"] {
+            fs::create_dir_all(dir.path().join(skipped)).unwrap();
+            fs::write(dir.path().join(skipped).join("README.md"), "x").unwrap();
+        }
+        fs::write(dir.path().join("target.md"), "x").unwrap();
+
+        let notes =
+            list_markdown_notes_impl(dir.path().to_path_buf(), TreeOptions::default()).unwrap();
+
+        assert_eq!(
+            notes
+                .iter()
+                .map(|note| note.rel.as_str())
+                .collect::<Vec<_>>(),
+            vec!["target.md"]
+        );
+    }
+
+    #[test]
+    fn parallel_listing_is_complete_and_ordered() {
+        let dir = tempdir().unwrap();
+        let mut expected = Vec::new();
+        for d in 0..8 {
+            fs::create_dir(dir.path().join(format!("d{d}"))).unwrap();
+            for f in 0..25 {
+                let rel = format!("d{d}/n{f:02}.md");
+                fs::write(dir.path().join(&rel), "x").unwrap();
+                expected.push(rel);
+            }
+        }
+        expected.sort();
+
+        for _ in 0..3 {
+            let notes =
+                list_markdown_notes_impl(dir.path().to_path_buf(), TreeOptions::default()).unwrap();
+            assert_eq!(
+                notes
+                    .iter()
+                    .map(|note| note.rel.clone())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert!(notes.iter().all(|note| note.mtime.is_some()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_listing_rejects_a_symlink_out_of_the_vault() {
+        let vault = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        fs::write(outside.path().join("secret.md"), "secret").unwrap();
+        std::os::unix::fs::symlink(outside.path(), vault.path().join("link")).unwrap();
+        let state = AppState::default();
+        let window = state.get_or_create("main");
+        window.set_active_vault(Some(vault.path().canonicalize().unwrap()));
+
+        assert!(matches!(
+            list_markdown_notes_scoped(&window, vault.path().join("link"), TreeOptions::default()),
+            Err(AppError::InvalidPath(_))
+        ));
+        // And the walk of the vault itself doesn't follow the link out.
+        let own =
+            list_markdown_notes_scoped(&window, vault.path().to_path_buf(), TreeOptions::default())
+                .unwrap();
+        assert!(own.is_empty());
     }
 }

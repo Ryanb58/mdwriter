@@ -19,7 +19,17 @@ import {
  * - Tokens carry both theme colours as CSS variables (`--shiki-dark`,
  *   `--shiki-light`); App.css picks one per app theme.
  * - Output is React elements, never innerHTML.
+ * - Tokenizing is whole-block, so it must not run per streamed chunk (that's
+ *   quadratic in the block size). Blocks over `MAX_HIGHLIGHT_LINES` /
+ *   `MAX_HIGHLIGHT_CHARS` stay plain; smaller blocks re-tokenize only once
+ *   the code has stopped changing for `SETTLE_MS` (e.g. the fence closed or
+ *   the turn ended). Meanwhile the previous tokens render and the newly
+ *   streamed tail is appended as plain text.
  */
+export const MAX_HIGHLIGHT_LINES = 400
+export const MAX_HIGHLIGHT_CHARS = 30_000
+export const SETTLE_MS = 250
+
 export function ShikiCode({
   code,
   language,
@@ -30,6 +40,16 @@ export function ShikiCode({
   fallback: ReactNode
 }) {
   const langId = resolveShikiLanguage(language)
+  const tooLarge = exceedsHighlightCap(code)
+  // The code last tokenized. Starts at the mount-time code so finished
+  // messages highlight as soon as the grammar is ready.
+  const [settled, setSettled] = useState(code)
+  useEffect(() => {
+    if (code === settled || tooLarge) return
+    const t = setTimeout(() => setSettled(code), SETTLE_MS)
+    return () => clearTimeout(t)
+  }, [code, settled, tooLarge])
+
   const [ready, setReady] = useState<{ hl: AppHighlighter; lang: string } | null>(null)
 
   useEffect(() => {
@@ -48,20 +68,28 @@ export function ShikiCode({
     }
   }, [langId])
 
-  const tokens = useMemo(() => {
-    if (!ready || ready.lang !== langId) return null
+  const highlighted = useMemo(() => {
+    if (!ready || ready.lang !== langId || exceedsHighlightCap(settled)) return null
     try {
-      return ready.hl.codeToTokens(code, {
+      const tokens = ready.hl.codeToTokens(settled, {
         lang: ready.lang,
         themes: { dark: SHIKI_DARK_THEME, light: SHIKI_LIGHT_THEME },
         defaultColor: false,
       }).tokens
+      return { tokens, text: tokensText(tokens) }
     } catch {
       return null
     }
-  }, [ready, langId, code])
+  }, [ready, langId, settled])
 
-  if (!tokens) return <>{fallback}</>
+  // Streaming normally appends; show the highlighted prefix plus the plain
+  // tail. Anything else (an edit mid-block, a CRLF-normalized token stream)
+  // falls back to plain text until the next settle.
+  const tail = highlighted && !tooLarge && highlighted.text === settled && code.startsWith(settled)
+    ? code.slice(settled.length)
+    : null
+  if (!highlighted || tail === null) return <>{fallback}</>
+  const { tokens } = highlighted
   return (
     <code className={`language-${language} shiki-code`}>
       {tokens.map((line, i) => (
@@ -74,8 +102,22 @@ export function ShikiCode({
           {i < tokens.length - 1 ? "\n" : null}
         </Fragment>
       ))}
+      {tail}
     </code>
   )
+}
+
+function exceedsHighlightCap(code: string): boolean {
+  if (code.length > MAX_HIGHLIGHT_CHARS) return true
+  let lines = 1
+  for (let i = code.indexOf("\n"); i !== -1; i = code.indexOf("\n", i + 1)) {
+    if (++lines > MAX_HIGHLIGHT_LINES) return true
+  }
+  return false
+}
+
+function tokensText(tokens: ThemedToken[][]): string {
+  return tokens.map((line) => line.map((t) => t.content).join("")).join("\n")
 }
 
 function tokenStyle(t: ThemedToken): CSSProperties | undefined {

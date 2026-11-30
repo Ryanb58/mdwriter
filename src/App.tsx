@@ -45,9 +45,13 @@ function UpdatesHost() {
 }
 
 export default function App() {
+  // Toasts sits beside UpdatesHost for the same reason: its aria-live
+  // region must survive opening/closing a vault, or a toast fired during the
+  // switch lands in a freshly created region that screen readers ignore.
   return (
     <>
       <AppBody />
+      <Toasts />
       <UpdatesHost />
     </>
   )
@@ -83,7 +87,6 @@ function AppBody() {
         <SettingsPanel />
         <ShortcutsModal />
         <DndModals />
-        <Toasts />
       </>
     )
   }
@@ -107,7 +110,6 @@ function AppBody() {
       <ShortcutsModal />
       <DndModals />
       <SaveConflictDialog />
-      <Toasts />
     </>
   )
 }

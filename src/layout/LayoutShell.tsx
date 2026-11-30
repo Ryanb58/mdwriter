@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react"
+import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react"
 import {
   PANEL_DIMS,
   isDockedMode,
@@ -48,16 +48,16 @@ export function LayoutShell({
   children,
 }: LayoutShellProps) {
   const { mode, width, ref } = useLayoutMode()
-  // Explicitly opening a panel ends focus mode (without restoring the stale
-  // pre-focus snapshot, which would immediately override the user's choice).
-  const focusReturnRef = useRef<{ left: PanelState; right: PanelState } | null>(null)
-  const { leftState, rightState, setPanelState, togglePanel } = usePanelStates(mode, () => {
-    const s = useStore.getState()
-    if (s.focusMode) {
-      focusReturnRef.current = null
-      s.setFocusMode(false)
-    }
-  })
+  // Explicitly opening a panel ends focus mode; usePanelStates drops the
+  // stale pre-focus snapshot for the current family so it can't override the
+  // user's choice.
+  const { leftState, rightState, setPanelState, togglePanel, enterFocus, exitFocus } = usePanelStates(
+    mode,
+    () => {
+      const s = useStore.getState()
+      if (s.focusMode) s.setFocusMode(false)
+    },
+  )
   const { leftWidth, rightWidth, setLeftWidth, setRightWidth } = usePanelWidths()
   const reducedMotion = useReducedMotion()
   const [isResizing, setIsResizing] = useState(false)
@@ -82,9 +82,10 @@ export function LayoutShell({
     return () => setLayoutController(null)
   }, [setPanelState])
 
-  // Focus mode: ⌘⇧↩ toggles. Entering stashes the current panel states and
-  // hides both sides (rails included — the rail slots are suppressed below);
-  // leaving restores exactly what the user had.
+  // Focus mode: ⌘⇧↩ toggles. Entering stashes the panel states of both
+  // layout families and hides both sides (rails included — the rail slots are
+  // suppressed below); leaving restores exactly what the user had in each
+  // family, even if the window crossed a breakpoint meanwhile.
   const focusMode = useStore((s) => s.focusMode)
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
@@ -98,23 +99,9 @@ export function LayoutShell({
     return () => document.removeEventListener("keydown", onKey)
   }, [])
   useEffect(() => {
-    if (focusMode) {
-      focusReturnRef.current = { left: leftState, right: rightState }
-      const hidden: PanelState = overlay ? "closed" : "rail"
-      setPanelState("left", hidden)
-      setPanelState("right", hidden)
-    } else {
-      const prev = focusReturnRef.current
-      focusReturnRef.current = null
-      if (prev) {
-        setPanelState("left", prev.left)
-        setPanelState("right", prev.right)
-      }
-    }
-    // Stash exactly once per toggle — leftState/rightState here would
-    // re-stash on every panel change while focused.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focusMode])
+    if (focusMode) enterFocus()
+    else exitFocus()
+  }, [focusMode, enterFocus, exitFocus])
 
   const closeDrawers = () => {
     if (leftState === "open") setPanelState("left", "closed")

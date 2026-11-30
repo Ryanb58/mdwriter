@@ -5,6 +5,9 @@ import { useEffect } from "react"
 // Remove once image paste reliability is established.
 export function usePasteDiagnostic(): void {
   useEffect(() => {
+    // Dev builds only: production must not log clipboard contents or pay for a
+    // capture-phase paste listener.
+    if (!import.meta.env.DEV) return
     function onPaste(e: ClipboardEvent) {
       const cd = e.clipboardData
       const items = Array.from(cd?.items ?? []).map((it) => ({

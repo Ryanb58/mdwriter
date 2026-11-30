@@ -5,6 +5,7 @@ import { useStore } from "../../lib/store"
 import { ipc } from "../../lib/ipc"
 import { openFolder } from "../folder/useFolderPicker"
 import { basename, joinPath } from "../../lib/paths"
+import { errorText, showToast } from "../../lib/toast"
 
 const MAX_RECENTS = 5
 
@@ -18,6 +19,10 @@ export function VaultPicker() {
   const [open_, setOpen] = useState(false)
   const [creating, setCreating] = useState(false)
   const [draftName, setDraftName] = useState("")
+  // True from "Choose location…" until the create attempt settles, so a double
+  // click / Enter-then-click can't open two dialogs or create the dir twice.
+  const [submitting, setSubmitting] = useState(false)
+  const submittingRef = useRef(false)
   const wrapRef = useRef<HTMLDivElement>(null)
 
   const otherRecents = recents.filter((p) => p !== rootPath).slice(0, MAX_RECENTS)
@@ -44,32 +49,53 @@ export function VaultPicker() {
     setOpen(false)
     try {
       await openFolder(path, { setRoot, setTree, setRecent })
-    } catch (e) { console.error("failed to open", path, e) }
+    } catch (e) {
+      console.error("failed to open", path, e)
+      showToast(`Couldn't open "${basename(path)}": ${errorText(e)}`, { kind: "error" })
+    }
   }
 
   async function openLocalFolder() {
     setOpen(false)
-    const selected = await open({ directory: true, multiple: false })
-    if (!selected || typeof selected !== "string") return
-    await openFolder(selected, { setRoot, setTree, setRecent })
+    try {
+      const selected = await open({ directory: true, multiple: false })
+      if (!selected || typeof selected !== "string") return
+      await openFolder(selected, { setRoot, setTree, setRecent })
+    } catch (e) {
+      console.error("failed to open folder", e)
+      showToast(`Couldn't open folder: ${errorText(e)}`, { kind: "error" })
+    }
   }
 
   async function commitCreate() {
+    if (submittingRef.current) return
     const name = draftName.trim()
     if (!name) { setCreating(false); setDraftName(""); return }
-    const parent = await open({ directory: true, multiple: false, title: `Pick a location for "${name}"` })
-    if (!parent || typeof parent !== "string") {
-      setCreating(false); setDraftName("")
-      return
-    }
-    const path = joinPath(parent, name)
+    submittingRef.current = true
+    setSubmitting(true)
+    let parent: string | null = null
     try {
+      const picked = await open({ directory: true, multiple: false, title: `Pick a location for "${name}"` })
+      if (!picked || typeof picked !== "string") {
+        setCreating(false); setDraftName("")
+        return
+      }
+      parent = picked
+      const path = joinPath(parent, name)
       await ipc.createDir(path)
       setOpen(false); setCreating(false); setDraftName("")
       await openFolder(path, { setRoot, setTree, setRecent })
     } catch (e) {
       console.error("failed to create vault", e)
-      alert(`Couldn't create "${name}" at ${parent}: ${String(e)}`)
+      showToast(
+        parent
+          ? `Couldn't create "${name}" at ${parent}: ${errorText(e)}`
+          : `Couldn't create "${name}": ${errorText(e)}`,
+        { kind: "error" },
+      )
+    } finally {
+      submittingRef.current = false
+      setSubmitting(false)
     }
   }
 
@@ -78,6 +104,7 @@ export function VaultPicker() {
   return (
     <div ref={wrapRef} className="relative">
       <button
+        type="button"
         onClick={() => setOpen((o) => !o)}
         className={[
           "flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] transition-colors",
@@ -92,7 +119,7 @@ export function VaultPicker() {
 
       {open_ && (
         <div
-          className="absolute left-0 bottom-[calc(100%+6px)] z-[100] w-[300px] rounded-lg bg-elevated border border-border-strong overflow-hidden text-[13px]"
+          className="absolute left-0 bottom-[calc(100%+6px)] z-[100] w-[300px] max-w-[calc(100vw-1rem)] rounded-lg bg-elevated border border-border-strong overflow-hidden text-[13px]"
           style={{ boxShadow: "0 12px 32px -8px oklch(0 0 0 / 0.55), 0 2px 4px oklch(0 0 0 / 0.3)" }}
         >
           {!creating && (
@@ -117,6 +144,7 @@ export function VaultPicker() {
                     {otherRecents.map((p) => (
                       <li key={p}>
                         <button
+                          type="button"
                           onClick={() => switchTo(p)}
                           className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-left text-text-muted hover:bg-surface hover:text-text"
                         >
@@ -136,6 +164,7 @@ export function VaultPicker() {
 
               <div className="p-1.5">
                 <button
+                  type="button"
                   onClick={() => setCreating(true)}
                   className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-text-muted hover:bg-surface hover:text-text"
                 >
@@ -143,6 +172,7 @@ export function VaultPicker() {
                   Create Empty Vault
                 </button>
                 <button
+                  type="button"
                   onClick={openLocalFolder}
                   className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-text-muted hover:bg-surface hover:text-text"
                 >
@@ -161,22 +191,29 @@ export function VaultPicker() {
                 value={draftName}
                 onChange={(e) => setDraftName(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") commitCreate()
-                  if (e.key === "Escape") { setCreating(false); setDraftName("") }
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) commitCreate()
+                  if (e.key === "Escape") {
+                    // Back out of "New Vault" only — don't also close the menu.
+                    e.stopPropagation()
+                    setCreating(false); setDraftName("")
+                  }
                 }}
                 placeholder="Vault name"
                 className="w-full bg-surface border border-border rounded-md px-2 py-1.5 text-[13px] placeholder:text-text-subtle focus:outline-none focus:border-accent"
               />
               <div className="flex gap-2 mt-2">
                 <button
+                  type="button"
                   onClick={commitCreate}
-                  disabled={!draftName.trim()}
+                  disabled={!draftName.trim() || submitting}
                   className="flex-1 px-2 py-1.5 rounded-md bg-accent text-accent-fg text-[12px] font-medium disabled:opacity-50 disabled:cursor-not-allowed hover:opacity-90"
                 >
                   Choose location…
                 </button>
                 <button
+                  type="button"
                   onClick={() => { setCreating(false); setDraftName("") }}
+                  disabled={submitting}
                   className="px-2 py-1.5 rounded-md text-[12px] text-text-muted hover:text-text"
                 >
                   Cancel

@@ -74,8 +74,15 @@ describe("layout chrome is scoped to the window that owns it", () => {
     const { result } = renderHook(() => usePanelWidths())
 
     expect(result.current.leftWidth).toBe(360)
+    // Mounting no longer writes (1F-resize): the window's own entry appears on
+    // its first real change, and the legacy one keeps serving other windows
+    // until then.
+    expect(localStorage.getItem(layoutStorageKey(LAYOUT_WIDTHS_KEY))).toBeNull()
+
+    act(() => result.current.setLeftWidth(380))
+
     expect(JSON.parse(localStorage.getItem(layoutStorageKey(LAYOUT_WIDTHS_KEY)) as string)).toEqual({
-      left: 360,
+      left: 380,
       right: 300,
     })
   })

@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from "react"
+import { useState, useCallback, useEffect, useRef } from "react"
 import { PANEL_DIMS } from "./constants"
 import { LAYOUT_WIDTHS_KEY, loadLayoutEntry, saveLayoutEntry } from "./panelStorage"
 
@@ -38,16 +38,28 @@ function save(state: Persisted) {
 export function usePanelWidths() {
   const [state, setState] = useState<Persisted>(load)
 
+  // Persist only when the state actually changed since the last write (or the
+  // initial load) — mounting must not write, and neither must StrictMode's
+  // double-invoked effect.
+  const lastSaved = useRef(state)
   useEffect(() => {
+    if (lastSaved.current === state) return
+    lastSaved.current = state
     save(state)
   }, [state])
 
   const setLeftWidth = useCallback((w: number) => {
-    setState((s) => ({ ...s, left: clamp(w, PANEL_DIMS.LEFT_MIN, PANEL_DIMS.LEFT_MAX) }))
+    setState((s) => {
+      const left = clamp(w, PANEL_DIMS.LEFT_MIN, PANEL_DIMS.LEFT_MAX)
+      return left === s.left ? s : { ...s, left }
+    })
   }, [])
 
   const setRightWidth = useCallback((w: number) => {
-    setState((s) => ({ ...s, right: clamp(w, PANEL_DIMS.RIGHT_MIN, PANEL_DIMS.RIGHT_MAX) }))
+    setState((s) => {
+      const right = clamp(w, PANEL_DIMS.RIGHT_MIN, PANEL_DIMS.RIGHT_MAX)
+      return right === s.right ? s : { ...s, right }
+    })
   }, [])
 
   return {

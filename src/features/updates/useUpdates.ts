@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react"
 import { check, type Update } from "@tauri-apps/plugin-updater"
 import { relaunch } from "@tauri-apps/plugin-process"
 import { listenForThisWindow } from "../../lib/windowEvents"
-import { getVersion } from "@tauri-apps/api/app"
 
 export type UpdateStatus =
   | { kind: "idle" }
@@ -14,6 +13,27 @@ export type UpdateStatus =
   | { kind: "error"; message: string }
 
 const SILENT_INITIAL_DELAY_MS = 10_000
+/** Download progress re-renders the banner at most this often (or per 1%)… */
+export const PROGRESS_MIN_INTERVAL_MS = 150
+
+/**
+ * Decide whether a Progress tick is worth a state update. Chunks arrive far
+ * faster than a human can read the banner, so emit on ≥150ms elapsed or a ≥1%
+ * change (the percentage is the only thing that visibly moves).
+ */
+export function shouldEmitProgress(
+  now: number,
+  lastEmitAt: number,
+  bytes: number,
+  lastBytes: number,
+  total: number | null,
+): boolean {
+  if (now - lastEmitAt >= PROGRESS_MIN_INTERVAL_MS) return true
+  if (total && total > 0) {
+    return Math.floor((bytes / total) * 100) > Math.floor((lastBytes / total) * 100)
+  }
+  return false
+}
 
 /**
  * Turn an updater error into a short, human-readable message. The raw error
@@ -50,14 +70,9 @@ export function describeUpdateError(e: unknown): string {
 
 export function useUpdates() {
   const [status, setStatus] = useState<UpdateStatus>({ kind: "idle" })
-  const [appVersion, setAppVersion] = useState<string>("")
   // Guards against overlapping check/install runs (e.g. the 10s silent timer
   // racing a manual "Check for Updates" click, or a double-click on Install).
   const busyRef = useRef(false)
-
-  useEffect(() => {
-    getVersion().then(setAppVersion).catch(() => {})
-  }, [])
 
   async function runCheck(silent = false) {
     if (busyRef.current) return
@@ -90,6 +105,8 @@ export function useUpdates() {
     const update = status.update
     let bytes = 0
     let total: number | null = null
+    let lastEmitAt = Date.now()
+    let lastEmitBytes = 0
     setStatus({ kind: "downloading", bytes: 0, total: null })
     try {
       await update.downloadAndInstall((event) => {
@@ -98,7 +115,12 @@ export function useUpdates() {
         }
         if (event.event === "Progress") {
           bytes += event.data.chunkLength
-          setStatus({ kind: "downloading", bytes, total })
+          const now = Date.now()
+          if (shouldEmitProgress(now, lastEmitAt, bytes, lastEmitBytes, total)) {
+            lastEmitAt = now
+            lastEmitBytes = bytes
+            setStatus({ kind: "downloading", bytes, total })
+          }
         }
         if (event.event === "Finished") {
           setStatus({ kind: "ready" })
@@ -129,5 +151,5 @@ export function useUpdates() {
     return () => { u.then((fn) => fn()) }
   }, [])
 
-  return { status, appVersion, runCheck, install, dismiss }
+  return { status, runCheck, install, dismiss }
 }

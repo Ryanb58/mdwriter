@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react"
+import { useState, useEffect, useCallback, useRef } from "react"
 import {
   familyForMode,
   isOverlayMode,
@@ -80,7 +80,11 @@ export function usePanelStates(mode: LayoutMode) {
   const [persisted, setPersisted] = useState<PersistedState>(loadState)
   const [lastExpanded, setLastExpanded] = useState<PanelSide | null>(null)
 
+  // Skip the mount-time write (and StrictMode's replay): only persist changes.
+  const lastSaved = useRef(persisted)
   useEffect(() => {
+    if (lastSaved.current === persisted) return
+    lastSaved.current = persisted
     saveState(persisted)
   }, [persisted])
 

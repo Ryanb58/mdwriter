@@ -1,6 +1,5 @@
+use crate::commands::watch::VaultDebouncer;
 use crate::errors::{AppError, Result};
-use notify::RecommendedWatcher;
-use notify_debouncer_full::{Debouncer, FileIdMap};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
@@ -16,7 +15,7 @@ use std::sync::{Arc, Mutex, RwLock};
 #[derive(Default)]
 pub struct WindowState {
     pub active_vault: Mutex<Option<PathBuf>>,
-    pub watcher: Mutex<Option<Debouncer<RecommendedWatcher, FileIdMap>>>,
+    pub watcher: Mutex<Option<VaultDebouncer>>,
     /// Bumped by every `search_vault` call from this window. An in-flight
     /// search polls it and gives up as soon as a newer one has started, so
     /// typing quickly never leaves stale vault walks running.
@@ -254,16 +253,15 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::watch::new_vault_debouncer;
     use notify::{RecursiveMode, Watcher};
-    use notify_debouncer_full::new_debouncer;
     use std::sync::Weak;
-    use std::time::Duration;
     use tempfile::{tempdir, TempDir};
 
     /// A real watcher of the exact production type, so drop behavior under test
     /// is the drop behavior that ships.
-    fn watch(dir: &TempDir) -> Debouncer<RecommendedWatcher, FileIdMap> {
-        let mut debouncer = new_debouncer(Duration::from_millis(150), None, |_result| {}).unwrap();
+    fn watch(dir: &TempDir) -> VaultDebouncer {
+        let mut debouncer = new_vault_debouncer(|_result| {}).unwrap();
         debouncer
             .watcher()
             .watch(dir.path(), RecursiveMode::Recursive)

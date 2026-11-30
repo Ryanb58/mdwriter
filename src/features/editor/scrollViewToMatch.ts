@@ -1,5 +1,6 @@
 import { EditorView } from "@codemirror/view"
 import { scrollViewToLine } from "./scrollViewToLine"
+import { findRanges } from "./findInText"
 
 /**
  * Walk the CM doc for the `occurrence`-th case-insensitive match of `needle`,
@@ -21,23 +22,16 @@ export function scrollViewToMatch(
     return null
   }
   const target = Math.max(0, Math.floor(occurrence))
-  const text = view.state.doc.toString()
-  const lower = text.toLowerCase()
-  const n = needle.toLowerCase()
-
-  let count = 0
-  let lastPos: { from: number; to: number } | null = null
-  let i = 0
-  while ((i = lower.indexOf(n, i)) >= 0) {
-    const pos = { from: i, to: i + needle.length }
-    if (count === target) {
-      jumpTo(view, pos.from)
-      return pos
-    }
-    lastPos = pos
-    count++
-    i += needle.length
+  // Same matcher as in-note Find (4.C4): ranges are in original-document
+  // UTF-16 offsets even when lower-casing changes a character's length
+  // (e.g. "İ" → "i̇"), so the caret/flash never lands shifted.
+  const ranges = findRanges(view.state.doc.toString(), needle)
+  const hit = ranges[target]
+  if (hit) {
+    jumpTo(view, hit.from)
+    return hit
   }
+  const lastPos = ranges.length > 0 ? ranges[ranges.length - 1] : null
 
   if (lastPos) {
     // Fewer matches than expected — settle on the last one rather than

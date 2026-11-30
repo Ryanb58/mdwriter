@@ -51,7 +51,23 @@ function keyedSlashItem(item: DefaultReactSuggestionItem): KeyedSlashItem {
   return item as KeyedSlashItem
 }
 
+// The item list depends only on the editor (its schema + dictionary), but the
+// slash menu asks for it on every keystroke of the query (1B9). Build it once
+// per editor; filtering returns new arrays, so the cached one is never
+// mutated by callers that go through `filterMarkdownSlashMenuItems`.
+const itemsByEditor = new WeakMap<BlockNoteEditor<any, any, any>, KeyedSlashItem[]>()
+
 export function getMarkdownSlashMenuItems(
+  editor: BlockNoteEditor<any, any, any>,
+): KeyedSlashItem[] {
+  const cached = itemsByEditor.get(editor)
+  if (cached) return cached
+  const items = buildMarkdownSlashMenuItems(editor)
+  itemsByEditor.set(editor, items)
+  return items
+}
+
+function buildMarkdownSlashMenuItems(
   editor: BlockNoteEditor<any, any, any>,
 ): KeyedSlashItem[] {
   const defaults = new Map(

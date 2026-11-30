@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest"
-import { extractFirstH1, extractCommittedH1, slugify } from "../useAutoRename"
+import { extractFirstH1, extractCommittedH1, headingCommitRelevant, slugify } from "../useAutoRename"
 
 describe("extractFirstH1", () => {
   it("returns the first heading text", () => {
@@ -63,5 +63,25 @@ describe("slugify", () => {
 
   it("strips accents", () => {
     expect(slugify("Café déjà vu")).toBe("cafe-deja-vu")
+  })
+})
+
+describe("headingCommitRelevant (1B9 short-circuit)", () => {
+  it("is false when auto-rename is off, even for an untitled note", () => {
+    expect(headingCommitRelevant("/v/untitled.md", false)).toBe(false)
+  })
+
+  it("is false for a note that is not untitled*", () => {
+    expect(headingCommitRelevant("/v/Plans.md", true)).toBe(false)
+    expect(headingCommitRelevant("/v/untitled-notes.md", true)).toBe(false)
+  })
+
+  it("is false without a path", () => {
+    expect(headingCommitRelevant(null, true)).toBe(false)
+  })
+
+  it("is true for untitled notes while auto-rename is on", () => {
+    expect(headingCommitRelevant("/v/untitled.md", true)).toBe(true)
+    expect(headingCommitRelevant("/v/sub/Untitled 3.markdown", true)).toBe(true)
   })
 })

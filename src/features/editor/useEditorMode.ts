@@ -23,15 +23,39 @@ export function useEditorMode() {
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      const meta = e.metaKey || e.ctrlKey
-      if (meta && e.key.toLowerCase() === "e") {
-        e.preventDefault()
-        toggle()
-      }
+      if (!isModeToggleShortcut(e, isMacPlatform())) return
+      e.preventDefault()
+      toggle()
     }
     document.addEventListener("keydown", onKey)
     return () => document.removeEventListener("keydown", onKey)
   }, [toggle])
 
   return { mode, requestMode, toggle }
+}
+
+/** macOS (and iPadOS) use ⌘ as the primary modifier; everyone else Ctrl. */
+export function isMacPlatform(): boolean {
+  if (typeof navigator === "undefined") return false
+  return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "")
+}
+
+/**
+ * ⌘E on macOS / Ctrl+E elsewhere, with no other modifier (4.S1). On macOS
+ * Ctrl+E is the Emacs "end of line" binding every text field honours, so
+ * it must pass through. Ignored when another handler already claimed the
+ * event, and while a modal dialog is open (the toggle would swap the
+ * editor behind it).
+ */
+export function isModeToggleShortcut(
+  e: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "shiftKey" | "altKey" | "defaultPrevented">,
+  mac: boolean,
+): boolean {
+  if (e.defaultPrevented) return false
+  if (e.key.toLowerCase() !== "e") return false
+  if (e.shiftKey || e.altKey) return false
+  const primary = mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey
+  if (!primary) return false
+  if (typeof document !== "undefined" && document.querySelector("[aria-modal='true']")) return false
+  return true
 }

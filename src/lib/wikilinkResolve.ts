@@ -59,6 +59,12 @@ function normalizeRelTarget(s: string): string {
  *
  * All comparisons are case-insensitive. Returns the first match in tree
  * order, or `null` if no match.
+ *
+ * Lookups go through a per-array index (built once, cached in a WeakMap
+ * keyed by the `notes` array), so resolving every link in a document is
+ * O(links) instead of O(links × notes). Note lists are treated as
+ * immutable — every producer (`flattenNotes`, `fetchVaultNotes`) builds a
+ * fresh array — so an array's index never goes stale.
  */
 export function resolveLinkTarget(
   rawTarget: string,
@@ -67,25 +73,54 @@ export function resolveLinkTarget(
   const target = stripMdExt(normalizeRelTarget(decodeTarget(rawTarget)))
   if (!target) return null
   const lc = target.toLowerCase()
-  const lcSlash = lc
+  const index = linkIndexFor(notes)
 
   // Pass 1: exact rel match.
-  for (const n of notes) {
-    const rel = stripMdExt(n.rel).toLowerCase()
-    if (rel === lcSlash) return n
-  }
+  const exact = index.byRel.get(lc)
+  if (exact) return exact
   // Pass 2: path-suffix (e.g. "subdir/note" matches "a/b/subdir/note.md").
-  if (lcSlash.includes("/")) {
-    for (const n of notes) {
-      const rel = stripMdExt(n.rel).toLowerCase()
-      if (rel === lcSlash || rel.endsWith("/" + lcSlash)) return n
-    }
+  if (lc.includes("/")) {
+    const suffix = index.bySuffix.get(lc)
+    if (suffix) return suffix
   }
   // Pass 3: filename stem match.
+  return index.byName.get(lc) ?? null
+}
+
+type LinkIndex = {
+  /** Lower-cased, extension-stripped `rel` → first note in tree order. */
+  byRel: Map<string, VaultNote>
+  /**
+   * Every proper `/`-boundary suffix of the lower-cased, extension-stripped
+   * `rel` (`a/b/c` → `b/c`, `c`) → first note in tree order. Equivalent to
+   * the old linear `rel.endsWith("/" + target)` scan.
+   */
+  bySuffix: Map<string, VaultNote>
+  /** Lower-cased `name` → first note in tree order. */
+  byName: Map<string, VaultNote>
+}
+
+const linkIndexes = new WeakMap<readonly VaultNote[], LinkIndex>()
+
+function linkIndexFor(notes: readonly VaultNote[]): LinkIndex {
+  const cached = linkIndexes.get(notes)
+  if (cached) return cached
+  const byRel = new Map<string, VaultNote>()
+  const bySuffix = new Map<string, VaultNote>()
+  const byName = new Map<string, VaultNote>()
   for (const n of notes) {
-    if (n.name.toLowerCase() === lc) return n
+    const rel = stripMdExt(n.rel).toLowerCase()
+    if (!byRel.has(rel)) byRel.set(rel, n)
+    for (let i = rel.indexOf("/"); i >= 0; i = rel.indexOf("/", i + 1)) {
+      const suffix = rel.slice(i + 1)
+      if (!bySuffix.has(suffix)) bySuffix.set(suffix, n)
+    }
+    const name = n.name.toLowerCase()
+    if (!byName.has(name)) byName.set(name, n)
   }
-  return null
+  const index = { byRel, bySuffix, byName }
+  linkIndexes.set(notes, index)
+  return index
 }
 
 /**

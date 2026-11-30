@@ -38,7 +38,7 @@ async function insertImageBytes(
   bytes: Uint8Array,
   mime: string,
 ): Promise<void> {
-  const { rootPath, openDoc, settings } = useStore.getState()
+  const { rootPath, openDoc, settings, docRev } = useStore.getState()
   if (!rootPath || !openDoc) return
   const result = await saveImage({
     bytes,
@@ -52,6 +52,15 @@ async function insertImageBytes(
     relativePath: result.relativePath,
     absolutePath: result.absolutePath,
   })
+  // The raw view survives buffer swaps (it gets a fresh state on docRev
+  // change), so a save that finishes after the user switched notes or the
+  // note was reloaded must not land in the new buffer. The image stays on
+  // disk; only the link insertion is dropped. Renames keep `docRev` (same
+  // buffer, same folder), so an auto-rename mid-save still inserts.
+  if (!view.dom.isConnected || useStore.getState().docRev !== docRev) {
+    console.debug("[paste] buffer changed during save; skipping insertion")
+    return
+  }
   const insert = `![](${encodeMarkdownUrl(result.relativePath)})`
   const { from, to } = view.state.selection.main
   view.dispatch({

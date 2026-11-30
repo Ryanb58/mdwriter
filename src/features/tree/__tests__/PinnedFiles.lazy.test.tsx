@@ -40,24 +40,31 @@ describe("PinnedFiles with a partial sidebar tree", () => {
     expect(harness.revealPath).toHaveBeenCalledWith("/vault/deep/note.md")
   })
 
-  it("does not select a pin outside the active vault", () => {
-    useStore.setState({ pinnedPaths: ["/other/note.md"] })
+  it("hides pins outside the active vault", () => {
+    useStore.setState({ pinnedPaths: ["/other/note.md", "/vault/deep/note.md"] })
     render(<PinnedFiles />)
 
-    const pin = screen.getByText("note").closest("div[title]")
-    fireEvent.click(pin!)
+    expect(screen.getAllByText("note")).toHaveLength(1)
+    expect(screen.getByText("note").closest("div[title]")).toHaveAttribute("title", "deep/note.md")
+  })
 
+  it("renders nothing when no vault is open", () => {
+    useStore.setState({ rootPath: null })
+    const { container } = render(<PinnedFiles />)
+
+    expect(container).toBeEmptyDOMElement()
     expect(useStore.getState().selectedPath).toBeNull()
     expect(harness.revealPath).not.toHaveBeenCalled()
   })
 
-  it("does not select a pin when no vault is open", () => {
-    useStore.setState({ rootPath: null })
+  it("is keyboard operable: the name is a focusable button whose activation opens the pin", () => {
     render(<PinnedFiles />)
 
-    fireEvent.click(screen.getByText("note").closest("div[title]")!)
+    const open = screen.getByRole("button", { name: "note" })
+    expect(open).toHaveAttribute("type", "button")
+    fireEvent.click(open) // Enter/Space on a native button dispatch click
 
-    expect(useStore.getState().selectedPath).toBeNull()
-    expect(harness.revealPath).not.toHaveBeenCalled()
+    expect(useStore.getState().selectedPath).toBe("/vault/deep/note.md")
+    expect(harness.revealPath).toHaveBeenCalledWith("/vault/deep/note.md")
   })
 })

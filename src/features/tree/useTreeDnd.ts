@@ -3,6 +3,8 @@ import type { TreeNode as TN } from "../../lib/ipc"
 import { useStore } from "../../lib/store"
 import { parent } from "../../lib/paths"
 import { useDndStore, INTERNAL_DRAG_MIME } from "./dndStore"
+import { findNode } from "./findNode"
+import { loadDirectory } from "./treeLoader"
 import { moveItems } from "./moveExecutor"
 import { importDroppedFiles } from "./importExecutor"
 import { requestConfirm } from "./dndPrompts"
@@ -119,8 +121,13 @@ function basenameOf(p: string): string {
  */
 export function useRowDnd(node: TN) {
   const expandFolder = useStore((s) => s.toggleFolderExpanded)
-  const dndSource = useDndStore((s) => s.source)
-  const dropTargetPath = useDndStore((s) => s.dropTarget)
+  // Per-row booleans: a drag over one row must not re-render every row.
+  const isDragging = useDndStore(
+    (s) => s.source?.kind === "internal" && s.source.paths.includes(node.path),
+  )
+  const isDropTargetPath = useDndStore(
+    (s) => node.kind === "dir" && s.dropTarget === node.path,
+  )
   const beginInternalDrag = useDndStore((s) => s.beginInternalDrag)
   const beginExternalDrag = useDndStore((s) => s.beginExternalDrag)
   const setDropTarget = useDndStore((s) => s.setDropTarget)
@@ -130,15 +137,18 @@ export function useRowDnd(node: TN) {
   const autoExpandTimer = useRef<number | null>(null)
   const [overCount, setOverCount] = useState(0)
 
-  // Cleanup on unmount: cancel pending timer.
+  // Cleanup on unmount: cancel pending timer and drop the drag-preview canvas
+  // (a row can unmount mid-drag when the tree refreshes, so dragend never runs).
   useEffect(() => () => {
     if (autoExpandTimer.current != null) window.clearTimeout(autoExpandTimer.current)
+    if (previewCanvas.current) {
+      previewCanvas.current.remove()
+      previewCanvas.current = null
+    }
   }, [])
 
   const isDir = node.kind === "dir"
-  const sourcePaths = dndSource && dndSource.kind === "internal" ? dndSource.paths : []
-  const isDragging = sourcePaths.includes(node.path)
-  const isDropTarget = isDir && dropTargetPath === node.path && overCount > 0
+  const isDropTarget = isDir && isDropTargetPath && overCount > 0
 
   function onDragStart(e: React.DragEvent) {
     const s = useStore.getState()
@@ -209,19 +219,26 @@ export function useRowDnd(node: TN) {
         autoExpandTimer.current = window.setTimeout(() => {
           expandFolder(node.path, true)
           autoExpandTimer.current = null
+          // Hovering an unloaded folder must reveal its contents, not an empty
+          // expanded row.
+          const current = findNode(useStore.getState().tree, node.path)
+          if (current?.kind === "dir" && !current.loaded) void loadDirectory(node.path)
         }, AUTO_EXPAND_MS)
       }
     }
   }
 
-  function onDragLeave(_e: React.DragEvent) {
+  function onDragLeave(e: React.DragEvent) {
     if (!isDir) return
+    // dragleave also fires when moving onto a child element of this row.
+    const next = e.relatedTarget
+    if (next instanceof Node && e.currentTarget.contains(next)) return
     setOverCount(0)
     if (autoExpandTimer.current != null) {
       window.clearTimeout(autoExpandTimer.current)
       autoExpandTimer.current = null
     }
-    if (dropTargetPath === node.path) setDropTarget(null)
+    if (useDndStore.getState().dropTarget === node.path) setDropTarget(null)
   }
 
   function onDrop(e: React.DragEvent) {
@@ -295,13 +312,13 @@ async function handleInternalDrop(sources: string[], targetDir: string): Promise
  */
 export function useRootDnd() {
   const rootPath = useStore((s) => s.rootPath)
-  const dropTargetPath = useDndStore((s) => s.dropTarget)
+  const isRootTarget = useDndStore((s) => s.dropTarget !== null && s.dropTarget === rootPath)
   const beginExternalDrag = useDndStore((s) => s.beginExternalDrag)
   const setDropTarget = useDndStore((s) => s.setDropTarget)
   const endDnd = useDndStore((s) => s.end)
   const [overCount, setOverCount] = useState(0)
 
-  const isDropTarget = rootPath !== null && dropTargetPath === rootPath && overCount > 0
+  const isDropTarget = rootPath !== null && isRootTarget && overCount > 0
 
   function onDragOver(e: React.DragEvent) {
     if (!rootPath) return
@@ -327,9 +344,11 @@ export function useRootDnd() {
     if (overCount === 0) setOverCount(1)
   }
 
-  function onDragLeave(_e: React.DragEvent) {
+  function onDragLeave(e: React.DragEvent) {
+    const next = e.relatedTarget
+    if (next instanceof Node && e.currentTarget.contains(next)) return
     setOverCount(0)
-    if (dropTargetPath === rootPath) setDropTarget(null)
+    if (useDndStore.getState().dropTarget === rootPath) setDropTarget(null)
   }
 
   function onDrop(e: React.DragEvent) {

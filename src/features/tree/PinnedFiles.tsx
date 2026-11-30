@@ -14,7 +14,11 @@ export function PinnedFiles() {
   const selectedPath = useStore((s) => s.selectedPath)
   const setSelected = useStore((s) => s.setSelected)
   const unpinPath = useStore((s) => s.unpinPath)
-  const pins = pinnedPaths.filter(isMarkdown)
+  // Pins are shared across vaults; only show (and make operable) those in the
+  // vault this window has open.
+  const pins = pinnedPaths.filter(
+    (p) => isMarkdown(p) && rootPath !== null && pathIsWithin(p, rootPath),
+  )
 
   if (pins.length === 0) return null
 
@@ -25,40 +29,37 @@ export function PinnedFiles() {
       </div>
       <div className="space-y-0.5">
         {pins.map((path) => {
-          const inCurrentVault = Boolean(
-            rootPath && pathIsWithin(path, rootPath),
-          )
-          const active = inCurrentVault && selectedPath === path
-          const rel = inCurrentVault && rootPath
-            ? relativeTo(rootPath, path)
-            : path
+          const active = selectedPath === path
+          const rel = relativeTo(rootPath!, path)
+          const open = () => {
+            setSelected(path)
+            void revealPath(path)
+          }
           return (
             <div
               key={path}
               className={[
                 "group flex items-center gap-1.5 rounded-md px-2 py-[3px] text-[13px] transition-colors",
-                inCurrentVault ? "cursor-pointer" : "cursor-default opacity-60",
+                "cursor-pointer",
                 active
                   ? "bg-accent-soft text-text"
-                  : inCurrentVault
-                    ? "text-text-muted hover:bg-elevated hover:text-text"
-                    : "text-text-muted",
+                  : "text-text-muted hover:bg-elevated hover:text-text",
               ].join(" ")}
               title={rel}
-              aria-disabled={!inCurrentVault}
-              onClick={() => {
-                if (!inCurrentVault) return
-                setSelected(path)
-                void revealPath(path)
-              }}
+              onClick={open}
             >
               <FileText size={13} weight="regular" className="flex-none text-text-subtle" />
-              <span className={`min-w-0 flex-1 truncate ${active ? "font-medium" : ""}`}>
-                {displayName(path)}
-              </span>
+              {/* Real button: Tab/Enter/Space work, and its click bubbles to the row. */}
               <button
                 type="button"
-                className="flex-none rounded p-0.5 text-text-subtle opacity-70 transition-colors hover:bg-elevated hover:text-text group-hover:opacity-100"
+                className={`min-w-0 flex-1 truncate text-left outline-none focus-visible:ring-1 focus-visible:ring-accent rounded ${active ? "font-medium" : ""}`}
+                aria-current={active ? "true" : undefined}
+              >
+                {displayName(path)}
+              </button>
+              <button
+                type="button"
+                className="flex-none rounded p-0.5 text-text-subtle opacity-70 transition-colors hover:bg-elevated hover:text-text group-hover:opacity-100 focus-visible:opacity-100"
                 title="Unpin"
                 aria-label={`Unpin ${displayName(path)}`}
                 onClick={(e) => {

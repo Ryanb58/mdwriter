@@ -12,8 +12,23 @@ type VaultEvent = { paths: string[] }
 const RECENT_WRITE_WINDOW_MS = 1000
 const recentSelfWrites = new Map<string, number>()
 
+function pruneSelfWrites(now: number) {
+  for (const [path, at] of recentSelfWrites) {
+    if (now - at > RECENT_WRITE_WINDOW_MS) recentSelfWrites.delete(path)
+  }
+}
+
 export function noteSelfWrite(path: string) {
-  recentSelfWrites.set(path, Date.now())
+  const now = Date.now()
+  // Entries past the window can never suppress anything; drop them so the map
+  // stays bounded by writes-per-second instead of growing for the session.
+  pruneSelfWrites(now)
+  recentSelfWrites.set(path, now)
+}
+
+/** Test hook: number of tracked self-writes. */
+export function selfWriteCount(): number {
+  return recentSelfWrites.size
 }
 
 /**
@@ -102,13 +117,58 @@ export async function handleVaultChange(paths: string[]): Promise<void> {
   })
 }
 
+let running: Promise<void> | null = null
+let queued: Set<string> | null = null
+
+/**
+ * Serialise watcher batches. While one batch is being processed, later
+ * batches are merged into a single queued one instead of each queueing its
+ * own full refresh + file read behind the exclusive runner.
+ */
+export function enqueueVaultChange(paths: string[]): Promise<void> {
+  if (running) {
+    if (!queued) queued = new Set()
+    for (const p of paths) queued.add(p)
+    return running
+  }
+  const run = (async () => {
+    try {
+      await handleVaultChange(paths)
+      while (queued) {
+        const next = [...queued]
+        queued = null
+        await handleVaultChange(next)
+      }
+    } catch (err) {
+      console.error(err)
+    } finally {
+      running = null
+    }
+  })()
+  running = run
+  return run
+}
+
 export function useExternalChanges() {
   useEffect(() => {
+    let cancelled = false
+    let unlisten: (() => void) | null = null
     // Labelled subscription: this window only hears about changes under the
     // vault *it* asked the Rust watcher to watch (reference behavior S1.3).
-    const unlistenP = listenForThisWindow<VaultEvent>("vault-changed", (e) => {
-      void handleVaultChange(e.payload.paths)
+    listenForThisWindow<VaultEvent>("vault-changed", (e) => {
+      void enqueueVaultChange(e.payload.paths)
     })
-    return () => { unlistenP.then((u) => u()) }
+      .then((u) => {
+        // The effect may have been cleaned up before listen() resolved (strict
+        // mode / fast unmount); drop the listener instead of leaking it.
+        if (cancelled) u()
+        else unlisten = u
+      })
+      .catch((err) => console.error("vault-changed listen failed", err))
+    return () => {
+      cancelled = true
+      unlisten?.()
+      unlisten = null
+    }
   }, [])
 }

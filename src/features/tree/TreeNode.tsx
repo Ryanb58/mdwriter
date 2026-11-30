@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { memo, useCallback, useEffect, useRef, useState } from "react"
 import {
   CaretRight, CaretDown, FileText, Folder, FolderOpen,
   FilePlus, FolderPlus, PencilSimple, TrashSimple, Copy,
@@ -6,33 +6,54 @@ import {
 } from "@phosphor-icons/react"
 import type { TreeNode as TN } from "../../lib/ipc"
 import { useStore } from "../../lib/store"
+import { errorText, showToast } from "../../lib/toast"
 import { useTreeActions } from "./useTreeActions"
 import { TreeContextMenu, type ContextActionGroup } from "./TreeContextMenu"
 import { isMarkdown, parent, relativeTo } from "../../lib/paths"
 import { handleRowClick } from "./selection"
 import { useRowDnd } from "./useTreeDnd"
 import { loadDirectory } from "./treeLoader"
+import { confirmAndTrash } from "./confirmTrash"
 
-export function TreeNodeView({ node, depth = 0 }: { node: TN; depth?: number }) {
+function reportError(what: string) {
+  return (error: unknown) =>
+    showToast(`Couldn't ${what}: ${errorText(error)}`, { kind: "error" })
+}
+
+/** Returns an error message when `name` can't be a single path segment. */
+function validateName(name: string): string | null {
+  if (name === "." || name === "..") return `"${name}" is not a valid name`
+  if (/[/\\]/.test(name)) return "Names can't contain / or \\"
+  return null
+}
+
+function focusTreeItem(from: HTMLElement, pick: (items: HTMLElement[], i: number) => HTMLElement | undefined) {
+  const tree = from.closest('[role="tree"]')
+  if (!tree) return
+  const items = Array.from(tree.querySelectorAll<HTMLElement>('[role="treeitem"]'))
+  pick(items, items.indexOf(from))?.focus()
+}
+
+function TreeNodeViewImpl({
+  node, depth = 0, tabFallback = false,
+}: { node: TN; depth?: number; tabFallback?: boolean }) {
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null)
   const [renaming, setRenaming] = useState(false)
   const [draftName, setDraftName] = useState(node.name)
-  const rootPath = useStore((s) => s.rootPath)
-  const selectedPath = useStore((s) => s.selectedPath)
-  const selectedPaths = useStore((s) => s.selectedPaths)
-  const expandedFolders = useStore((s) => s.expandedFolders)
+  // Guards the commit/blur/escape triple-fire: exactly one outcome per rename.
+  const renameSettled = useRef(true)
+  // Per-row boolean selectors: a selection/expansion change elsewhere must not
+  // re-render this row (see the render-count test).
+  const isAnchor = useStore((s) => s.selectedPath === node.path)
+  const inSelection = useStore((s) => s.selectedPaths.has(node.path))
+  const expanded = useStore((s) => s.expandedFolders.has(node.path))
+  const renameRequested = useStore((s) => s.renamingPath === node.path)
   const loading = useStore((s) => s.loadingFolders.has(node.path))
   const loadError = useStore((s) => s.folderLoadErrors[node.path] ?? null)
-  const toggleFolderExpanded = useStore((s) => s.toggleFolderExpanded)
-  const renamingPath = useStore((s) => s.renamingPath)
-  const pinnedPaths = useStore((s) => s.pinnedPaths)
-  const togglePinnedPath = useStore((s) => s.togglePinnedPath)
-  const actions = useTreeActions()
   const isDir = node.kind === "dir"
   const canPin = !isDir && isMarkdown(node.path)
-  const pinned = canPin && pinnedPaths.includes(node.path)
-  const expanded = isDir && expandedFolders.has(node.path)
-  const inSelection = selectedPaths.has(node.path)
+  const pinned = useStore((s) => canPin && s.pinnedPaths.includes(node.path))
+  const actions = useTreeActions()
   const dnd = useRowDnd(node)
 
   // Strip .md/.markdown from display and rename-input; extension is re-appended in useTreeActions.rename
@@ -40,102 +61,197 @@ export function TreeNodeView({ node, depth = 0 }: { node: TN; depth?: number }) 
     ? node.name.replace(/\.(md|markdown)$/i, "")
     : node.name
 
+  const startRename = useCallback(() => {
+    renameSettled.current = false
+    setDraftName(displayName)
+    setRenaming(true)
+  }, [displayName])
+
   // Global F2 — when this row is the selected file, the keyboard handler in
   // useTreeShortcuts sets `renamingPath` to its path; we react to that here.
   useEffect(() => {
-    if (renamingPath === node.path && !renaming) {
-      setDraftName(displayName)
-      setRenaming(true)
+    if (renameRequested && !renaming) {
+      startRename()
       useStore.getState().setRenamingPath(null)
     }
-  }, [renamingPath, node.path, renaming, displayName])
+  }, [renameRequested, renaming, startRename])
 
   function commitRename() {
-    if (draftName && draftName !== displayName) actions.rename(node.path, draftName).catch(console.error)
+    if (renameSettled.current) return
+    renameSettled.current = true
+    setRenaming(false)
+    const name = draftName.trim()
+    if (!name || name === displayName) return
+    const invalid = validateName(name)
+    if (invalid) {
+      showToast(`Couldn't rename: ${invalid}`, { kind: "error" })
+      return
+    }
+    actions.rename(node.path, name).catch((error) =>
+      showToast(`Couldn't rename "${displayName}": ${errorText(error)}`, { kind: "error" }))
+  }
+
+  function cancelRename() {
+    renameSettled.current = true
     setRenaming(false)
   }
 
   const parentDir = isDir ? node.path : parent(node.path)
+  const closeMenu = useCallback(() => setMenu(null), [])
 
-  const menuGroups: ContextActionGroup[] = [
-    ...(isDir
-      ? [[
-          {
-            label: "New file",
-            onClick: () => actions.newFile(parentDir),
-            icon: <FilePlus size={14} />,
-          },
-          {
-            label: "New folder",
-            onClick: () => actions.newFolder(parentDir),
-            icon: <FolderPlus size={14} />,
-          },
-        ]]
-      : []),
-    [
-      ...(canPin
-        ? [{
-            label: pinned ? "Unpin file" : "Pin file",
-            onClick: () => togglePinnedPath(node.path),
-            icon: pinned ? <PushPinSimpleSlash size={14} /> : <PushPinSimple size={14} />,
-          }]
+  // Only built while the menu is open — closed rows pay nothing for it.
+  function buildMenuGroups(): ContextActionGroup[] {
+    const { selectedPaths, rootPath } = useStore.getState()
+    const multi = selectedPaths.size > 1 && selectedPaths.has(node.path)
+    return [
+      ...(isDir
+        ? [[
+            {
+              label: "New file",
+              onClick: () => { actions.newFile(parentDir).catch(reportError("create file")) },
+              icon: <FilePlus size={14} />,
+            },
+            {
+              label: "New folder",
+              onClick: () => { actions.newFolder(parentDir).catch(reportError("create folder")) },
+              icon: <FolderPlus size={14} />,
+            },
+          ]]
         : []),
-      {
-        label: "Copy path",
-        onClick: () => {
-          navigator.clipboard.writeText(node.path).catch(console.error)
+      [
+        ...(canPin
+          ? [{
+              label: pinned ? "Unpin file" : "Pin file",
+              onClick: () => useStore.getState().togglePinnedPath(node.path),
+              icon: pinned ? <PushPinSimpleSlash size={14} /> : <PushPinSimple size={14} />,
+            }]
+          : []),
+        {
+          label: "Copy path",
+          onClick: () => {
+            navigator.clipboard.writeText(node.path).catch(console.error)
+          },
+          icon: <Copy size={14} />,
         },
-        icon: <Copy size={14} />,
-      },
-      {
-        label: "Copy relative path",
-        onClick: () => {
-          const rel = rootPath ? relativeTo(rootPath, node.path) : node.path
-          navigator.clipboard.writeText(rel).catch(console.error)
+        {
+          label: "Copy relative path",
+          onClick: () => {
+            const rel = rootPath ? relativeTo(rootPath, node.path) : node.path
+            navigator.clipboard.writeText(rel).catch(console.error)
+          },
+          icon: <Copy size={14} />,
         },
-        icon: <Copy size={14} />,
-      },
-    ],
-    [
-      {
-        label: "Rename",
-        onClick: () => { setDraftName(displayName); setRenaming(true) },
-        icon: <PencilSimple size={14} />,
-        shortcut: "F2",
-      },
-    ],
-    [
-      {
-        label: selectedPaths.size > 1 && inSelection
-          ? `Move ${selectedPaths.size} items to Trash`
-          : "Move to Trash",
-        onClick: () => {
-          if (selectedPaths.size > 1 && inSelection) {
-            const paths = Array.from(selectedPaths)
-            if (confirm(`Move ${paths.length} items to trash?`)) {
-              actions.trashMany(paths).catch(console.error)
+      ],
+      [
+        {
+          label: "Rename",
+          onClick: startRename,
+          icon: <PencilSimple size={14} />,
+          shortcut: "F2",
+        },
+      ],
+      [
+        {
+          label: multi ? `Move ${selectedPaths.size} items to Trash` : "Move to Trash",
+          onClick: () => { void confirmAndTrash(multi ? Array.from(selectedPaths) : [node.path]) },
+          icon: <TrashSimple size={14} />,
+          shortcut: "⌫",
+          danger: true,
+        },
+      ],
+    ]
+  }
+
+  function activate(mods: { meta: boolean; shift: boolean }) {
+    // Plain click on a folder both replaces the selection (matching the
+    // file-click contract) and toggles expansion. Modifier clicks defer
+    // to handleRowClick so cmd/shift behavior stays consistent.
+    handleRowClick(node.path, mods)
+    if (isDir && !mods.meta && !mods.shift) {
+      const opening = !expanded
+      useStore.getState().toggleFolderExpanded(node.path, opening)
+      if (opening && !node.loaded) void loadDirectory(node.path)
+    }
+  }
+
+  function onRowKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    if (e.target !== e.currentTarget) return // rename input / pin button own their keys
+    const el = e.currentTarget
+    switch (e.key) {
+      case "Enter":
+      case " ":
+        e.preventDefault()
+        activate({ meta: e.metaKey || e.ctrlKey, shift: e.shiftKey })
+        break
+      case "ArrowDown":
+        e.preventDefault()
+        focusTreeItem(el, (items, i) => items[i + 1])
+        break
+      case "ArrowUp":
+        e.preventDefault()
+        focusTreeItem(el, (items, i) => items[i - 1])
+        break
+      case "Home":
+        e.preventDefault()
+        focusTreeItem(el, (items) => items[0])
+        break
+      case "End":
+        e.preventDefault()
+        focusTreeItem(el, (items) => items[items.length - 1])
+        break
+      case "ArrowRight":
+        if (!isDir) break
+        e.preventDefault()
+        if (!expanded) {
+          useStore.getState().toggleFolderExpanded(node.path, true)
+          if (!node.loaded) void loadDirectory(node.path)
+        } else {
+          focusTreeItem(el, (items, i) => items[i + 1])
+        }
+        break
+      case "ArrowLeft":
+        e.preventDefault()
+        if (isDir && expanded) {
+          useStore.getState().toggleFolderExpanded(node.path, false)
+        } else {
+          // Parent row: nearest previous item at a shallower level.
+          focusTreeItem(el, (items, i) => {
+            const level = Number(el.getAttribute("aria-level"))
+            for (let j = i - 1; j >= 0; j--) {
+              if (Number(items[j].getAttribute("aria-level")) < level) return items[j]
             }
-          } else if (confirm(`Move "${node.name}" to trash?`)) {
-            actions.trash(node.path).catch(console.error)
-          }
-        },
-        icon: <TrashSimple size={14} />,
-        shortcut: "⌫",
-        danger: true,
-      },
-    ],
-  ]
+            return undefined
+          })
+        }
+        break
+      case "ContextMenu":
+      case "F10":
+        if (e.key === "F10" && !e.shiftKey) break
+        e.preventDefault()
+        {
+          const r = el.getBoundingClientRect()
+          setMenu({ x: r.left + 24, y: r.bottom })
+        }
+        break
+    }
+  }
 
   // Visual nesting via per-row guide lines + indent
   const indent = depth * 12
-  const isAnchor = selectedPath === node.path
   const fileSelected = !isDir && inSelection
   const dirSelected = isDir && inSelection
 
   return (
-    <div>
+    <div role="none">
       <div
+        role="treeitem"
+        aria-level={depth + 1}
+        aria-expanded={isDir ? expanded : undefined}
+        aria-selected={inSelection}
+        tabIndex={isAnchor || tabFallback ? 0 : -1}
+        onKeyDown={onRowKeyDown}
         className={[
+          "outline-none focus-visible:ring-1 focus-visible:ring-accent",
           "group relative flex items-center gap-1.5 px-2 py-[3px] rounded-md cursor-pointer select-none",
           "transition-[color,background-color,opacity] duration-150",
           fileSelected || dirSelected
@@ -152,25 +268,11 @@ export function TreeNodeView({ node, depth = 0 }: { node: TN; depth?: number }) 
         onDragLeave={dnd.onDragLeave}
         onDrop={dnd.onDrop}
         onContextMenu={(e) => { e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY }) }}
-        onClick={(e) => {
-          // Plain click on a folder both replaces the selection (matching the
-          // file-click contract) and toggles expansion. Modifier clicks defer
-          // to handleRowClick so cmd/shift behavior stays consistent.
-          handleRowClick(node.path, {
-            meta: e.metaKey || e.ctrlKey,
-            shift: e.shiftKey,
-          })
-          if (isDir && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
-            const opening = !expanded
-            toggleFolderExpanded(node.path, opening)
-            if (opening && !node.loaded) void loadDirectory(node.path)
-          }
-        }}
+        onClick={(e) => activate({ meta: e.metaKey || e.ctrlKey, shift: e.shiftKey })}
         onDoubleClick={(e) => {
           e.preventDefault()
           if (renaming) return
-          setDraftName(displayName)
-          setRenaming(true)
+          startRename()
         }}
       >
         {isDir ? (
@@ -191,7 +293,7 @@ export function TreeNodeView({ node, depth = 0 }: { node: TN; depth?: number }) 
             onBlur={commitRename}
             onKeyDown={(e) => {
               if (e.key === "Enter") commitRename()
-              if (e.key === "Escape") setRenaming(false)
+              else if (e.key === "Escape") { e.stopPropagation(); cancelRename() }
             }}
             className="flex-1 min-w-0 bg-elevated border border-border-strong rounded px-1 py-px text-[13px]"
             onClick={(e) => e.stopPropagation()}
@@ -206,13 +308,13 @@ export function TreeNodeView({ node, depth = 0 }: { node: TN; depth?: number }) 
               "ml-auto flex-none rounded p-0.5 transition-colors",
               pinned
                 ? "text-text-subtle opacity-100 hover:bg-elevated hover:text-text"
-                : "text-text-subtle opacity-0 hover:bg-elevated hover:text-text group-hover:opacity-100",
+                : "text-text-subtle opacity-0 hover:bg-elevated hover:text-text group-hover:opacity-100 focus-visible:opacity-100",
             ].join(" ")}
             title={pinned ? "Unpin file" : "Pin file"}
             aria-label={pinned ? `Unpin ${displayName}` : `Pin ${displayName}`}
             onClick={(e) => {
               e.stopPropagation()
-              togglePinnedPath(node.path)
+              useStore.getState().togglePinnedPath(node.path)
             }}
           >
             {pinned ? <PushPinSimpleSlash size={12} /> : <PushPinSimple size={12} />}
@@ -242,10 +344,16 @@ export function TreeNodeView({ node, depth = 0 }: { node: TN; depth?: number }) 
           </button>
         </div>
       )}
-      {isDir && expanded && (node as Extract<TN, { kind: "dir" }>).children.map((c) => (
-        <TreeNodeView key={c.path} node={c} depth={depth + 1} />
-      ))}
-      {menu && <TreeContextMenu x={menu.x} y={menu.y} groups={menuGroups} onClose={() => setMenu(null)} />}
+      {isDir && expanded && (
+        <div role="group">
+          {(node as Extract<TN, { kind: "dir" }>).children.map((c) => (
+            <TreeNodeView key={c.path} node={c} depth={depth + 1} />
+          ))}
+        </div>
+      )}
+      {menu && <TreeContextMenu x={menu.x} y={menu.y} groups={buildMenuGroups()} onClose={closeMenu} />}
     </div>
   )
 }
+
+export const TreeNodeView = memo(TreeNodeViewImpl)

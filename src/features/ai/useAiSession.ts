@@ -1,4 +1,4 @@
-import { useEffect } from "react"
+import { useEffect, useSyncExternalStore } from "react"
 import {
   agentBusyDetail,
   ipc,
@@ -41,53 +41,27 @@ export function useAiSession() {
 
   useEffect(() => {
     const unlisten = listenForThisWindow<AiStreamEvent>("ai-stream", (e) => {
-      const ev = e.payload
-      const store = useStore.getState()
-      switch (ev.kind) {
-        case "text":
-          store.patchLastAssistantMessage((m) => ({ ...m, text: m.text + ev.text }))
-          break
-        case "tool-start":
-          store.patchLastAssistantMessage((m) => ({
-            ...m,
-            tools: [...m.tools, {
-              id: ev.id,
-              name: ev.name,
-              input: ev.input,
-              output: null,
-              isError: false,
-              finished: false,
-            }],
-          }))
-          break
-        case "tool-result":
-          store.patchLastAssistantMessage((m) => ({
-            ...m,
-            tools: m.tools.map((t) =>
-              t.id === ev.id
-                ? { ...t, output: ev.output, isError: ev.isError, finished: true }
-                : t,
-            ),
-          }))
-          break
-        case "error":
-          store.patchLastAssistantMessage((m) => ({
-            ...m,
-            text: m.text + (m.text ? "\n\n" : "") + `**Error:** ${ev.message}`,
-          }))
-          break
-        case "done": {
-          const turn = parseUsage(ev.usage)
-          if (turn) store.addChatUsage(turn)
-          store.patchLastAssistantMessage((m) => ({ ...m, finished: true }))
-          store.setAiRunning(false)
-          store.clearPendingPermissions()
-          break
-        }
-      }
+      handleStreamEvent(e.payload)
     })
-    return () => { unlisten.then((u) => u()) }
+    return () => {
+      // Don't strand buffered tail text in a pending frame on unmount.
+      flushStreamText()
+      unlisten.then((u) => u())
+    }
   }, [])
+
+  // The chat a stream is pinned to can disappear mid-turn (deleted from the
+  // chat list, or the chats map replaced on vault switch). Its events have
+  // nowhere to go, so stop the agent instead of leaving the composer locked.
+  useEffect(
+    () =>
+      useStore.subscribe((s, prev) => {
+        if (s.chats === prev.chats) return
+        const id = streamChatId
+        if (id && s.aiRunning && prev.chats[id] && !s.chats[id]) abandonDeletedStream()
+      }),
+    [],
+  )
 
   useEffect(() => {
     const unlisten = listenForThisWindow<AiPermissionRequest>("ai-permission", (e) => {
@@ -95,6 +69,150 @@ export function useAiSession() {
     })
     return () => { unlisten.then((u) => u()) }
   }, [])
+}
+
+// ---------------------------------------------------------------------------
+// Stream routing + text coalescing
+// ---------------------------------------------------------------------------
+
+/**
+ * The chat the running (or most recent) session was started in. Stream events
+ * and usage are written here — never to whichever chat is active when they
+ * arrive — so switching chats mid-stream can't splice tokens into another
+ * thread. Set by `sendPrompt`; cleared when the pinned chat is deleted.
+ */
+let streamChatId: string | null = null
+const streamChatListeners = new Set<() => void>()
+
+function setStreamChatId(id: string | null) {
+  if (streamChatId === id) return
+  streamChatId = id
+  streamChatListeners.forEach((l) => l())
+}
+
+/** Id of the chat the agent stream is pinned to (null before any send). */
+export function getStreamingChatId(): string | null {
+  return streamChatId
+}
+
+export function useStreamingChatId(): string | null {
+  return useSyncExternalStore(
+    (cb) => {
+      streamChatListeners.add(cb)
+      return () => { streamChatListeners.delete(cb) }
+    },
+    () => streamChatId,
+  )
+}
+
+// Text deltas arrive many times per frame. Buffer them and apply one store
+// update per animation frame; anything order-sensitive (tool events, errors,
+// done, stop, unmount) flushes the buffer synchronously first.
+let pendingText = ""
+let frame: { id: number; raf: boolean } | null = null
+
+function scheduleFlush() {
+  if (frame) return
+  const cb = () => {
+    frame = null
+    flushStreamText()
+  }
+  frame = typeof requestAnimationFrame === "function"
+    ? { id: requestAnimationFrame(cb), raf: true }
+    : { id: setTimeout(cb, 16) as unknown as number, raf: false }
+}
+
+/** Apply any buffered text deltas to the pinned chat right now. */
+export function flushStreamText() {
+  if (frame) {
+    if (frame.raf) cancelAnimationFrame(frame.id)
+    else clearTimeout(frame.id)
+    frame = null
+  }
+  if (!pendingText) return
+  const text = pendingText
+  pendingText = ""
+  const id = streamChatId
+  if (!id) return
+  useStore.getState().patchLastAssistantMessage((m) => ({ ...m, text: m.text + text }), id)
+}
+
+function dropPendingText() {
+  if (frame) {
+    if (frame.raf) cancelAnimationFrame(frame.id)
+    else clearTimeout(frame.id)
+    frame = null
+  }
+  pendingText = ""
+}
+
+function abandonDeletedStream() {
+  dropPendingText()
+  setStreamChatId(null)
+  const store = useStore.getState()
+  store.setAiRunning(false)
+  store.clearPendingPermissions()
+  void ipc.stopAiSession().catch(console.error)
+}
+
+/** Route one `ai-stream` event into the chat that started the session. */
+export function handleStreamEvent(ev: AiStreamEvent) {
+  const store = useStore.getState()
+  const chatId = streamChatId
+  if (!chatId || !store.chats[chatId]) {
+    // Pinned chat is gone: drop content, but still settle the run state.
+    dropPendingText()
+    if (ev.kind === "done") {
+      store.setAiRunning(false)
+      store.clearPendingPermissions()
+    }
+    return
+  }
+  if (ev.kind === "text") {
+    pendingText += ev.text
+    scheduleFlush()
+    return
+  }
+  flushStreamText()
+  switch (ev.kind) {
+    case "tool-start":
+      store.patchLastAssistantMessage((m) => ({
+        ...m,
+        tools: [...m.tools, {
+          id: ev.id,
+          name: ev.name,
+          input: ev.input,
+          output: null,
+          isError: false,
+          finished: false,
+        }],
+      }), chatId)
+      break
+    case "tool-result":
+      store.patchLastAssistantMessage((m) => ({
+        ...m,
+        tools: m.tools.map((t) =>
+          t.id === ev.id
+            ? { ...t, output: ev.output, isError: ev.isError, finished: true }
+            : t,
+        ),
+      }), chatId)
+      break
+    case "error":
+      store.patchLastAssistantMessage((m) => ({
+        ...m,
+        text: m.text + (m.text ? "\n\n" : "") + `**Error:** ${ev.message}`,
+      }), chatId)
+      break
+    case "done": {
+      const turn = parseUsage(ev.usage)
+      if (turn) store.addChatUsage(turn, chatId)
+      store.patchLastAssistantMessage((m) => ({ ...m, finished: true }), chatId)
+      store.setAiRunning(false)
+      store.clearPendingPermissions()
+      break
+    }
+  }
 }
 
 export async function sendPrompt(text: string) {
@@ -107,6 +225,11 @@ export async function sendPrompt(text: string) {
 
   store.appendAiMessage({ role: "user", text: trimmed })
   store.appendAiMessage({ role: "assistant", text: "", tools: [], finished: false })
+  // Pin the stream to the chat this turn landed in (appendAiMessage may have
+  // just created it). Leftover text from a previous turn is discarded.
+  dropPendingText()
+  const chatId = useStore.getState().activeChatId
+  setStreamChatId(chatId)
   store.setAiRunning(true)
 
   // The user sees their raw prompt in history, but the agent gets a wrapped
@@ -150,7 +273,7 @@ export async function sendPrompt(text: string) {
       ...m,
       text: busy ? agentBusyMessage(busy) : `**Error:** ${String(e)}`,
       finished: true,
-    }))
+    }), chatId ?? undefined)
     store.setAiRunning(false)
   }
 }
@@ -168,21 +291,27 @@ export function vaultName(path: string): string {
 }
 
 export async function cancelSession() {
+  // Land any buffered text before finalizing the turn.
+  flushStreamText()
   await ipc.stopAiSession().catch(console.error)
+  flushStreamText()
   const store = useStore.getState()
   store.setAiRunning(false)
   store.clearPendingPermissions()
   // Finalize the half-streamed assistant turn (mirrors the `done` handler)
   // so it stops rendering as in-flight and Regenerate's message indexing
-  // stays sound.
-  const msgs = store.aiMessages
+  // stays sound. Targets the chat the stream was pinned to, not the active one.
+  const chatId = streamChatId ?? store.activeChatId
+  const msgs = chatId ? store.chats[chatId]?.messages : store.aiMessages
+  if (!msgs) return
   const idx = msgs.findLastIndex((m) => m.role === "assistant")
   if (idx < 0) return
   const last = msgs[idx] as AssistantMessage
   if (last.finished) return
+  const target = chatId ?? undefined
   if (!last.text && last.tools.length === 0) {
     // Nothing streamed before the stop — drop the empty placeholder turn.
-    store.setAiMessages([...msgs.slice(0, idx), ...msgs.slice(idx + 1)])
+    store.patchLastAssistantMessage(() => null, target)
     return
   }
   store.patchLastAssistantMessage((m) => ({
@@ -191,7 +320,7 @@ export async function cancelSession() {
     tools: m.tools.map((t) =>
       t.finished ? t : { ...t, finished: true, isError: t.output == null || t.isError },
     ),
-  }))
+  }), target)
 }
 
 /**

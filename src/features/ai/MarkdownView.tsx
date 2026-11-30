@@ -1,4 +1,4 @@
-import { useState, useMemo, useCallback, isValidElement, type ReactNode } from "react"
+import { memo, useState, useMemo, isValidElement, type ReactNode } from "react"
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown"
 import remarkGfm from "remark-gfm"
 import { Check, Copy, ArrowsClockwise, Plus, Eye, FilePlus } from "@phosphor-icons/react"
@@ -8,6 +8,44 @@ import { DiffModal } from "./DiffModal"
 import { ShikiCode } from "./ShikiCode"
 import { revealPath } from "../tree/treeLoader"
 
+// Module-level so react-markdown never sees new plugin/transform/component
+// identities between renders (inline arrays rebuild its unified processor).
+const REMARK_PLUGINS = [remarkGfm]
+
+function urlTransform(url: string): string {
+  return url.startsWith("mdwriter:") ? url : defaultUrlTransform(url)
+}
+
+const COMPONENTS: Components = {
+  a: ({ href, children, ...rest }) => {
+    const url = href ?? ""
+    if (url.startsWith("mdwriter:")) {
+      const target = decodeInternalTarget(url.slice("mdwriter:".length))
+      return (
+        <button
+          type="button"
+          onClick={() => openVaultFile(target)}
+          className="wikilink text-accent hover:bg-accent-soft px-0.5 rounded"
+          title={target}
+        >
+          {children}
+        </button>
+      )
+    }
+    return (
+      <a href={url} target="_blank" rel="noreferrer" {...rest}>
+        {children}
+      </a>
+    )
+  },
+  pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
+  code: ({ className, children, ...rest }) => (
+    <code className={className} {...rest}>
+      {children}
+    </code>
+  ),
+}
+
 /**
  * Render assistant text as markdown with GFM + syntax highlighting. Wikilinks
  * (`[[Name]]`) and bare vault-relative paths (`notes/foo.md`) become clickable
@@ -16,56 +54,25 @@ import { revealPath } from "../tree/treeLoader"
  * The renderer is intentionally permissive about the input being a partial
  * stream: react-markdown re-parses cheaply on each text change and degrades
  * gracefully on mid-token strings (an unclosed code fence renders as text).
+ *
+ * Memoized on `text`: finished messages never re-parse while a later one
+ * streams.
  */
-export function MarkdownView({ text }: { text: string }) {
+export const MarkdownView = memo(function MarkdownView({ text }: { text: string }) {
   const preprocessed = useMemo(() => preprocessLinks(text), [text])
-  const openFile = useOpenVaultFile()
-
-  const components = useMemo<Components>(
-    () => ({
-      a: ({ href, children, ...rest }) => {
-        const url = href ?? ""
-        if (url.startsWith("mdwriter:")) {
-          const target = decodeInternalTarget(url.slice("mdwriter:".length))
-          return (
-            <button
-              type="button"
-              onClick={() => openFile(target)}
-              className="wikilink text-accent hover:bg-accent-soft px-0.5 rounded"
-              title={target}
-            >
-              {children}
-            </button>
-          )
-        }
-        return (
-          <a href={url} target="_blank" rel="noreferrer" {...rest}>
-            {children}
-          </a>
-        )
-      },
-      pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
-      code: ({ className, children, ...rest }) => (
-        <code className={className} {...rest}>
-          {children}
-        </code>
-      ),
-    }),
-    [openFile],
-  )
 
   return (
     <div className="md-assistant text-text">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={components}
-        urlTransform={(url) => url.startsWith("mdwriter:") ? url : defaultUrlTransform(url)}
+        remarkPlugins={REMARK_PLUGINS}
+        components={COMPONENTS}
+        urlTransform={urlTransform}
       >
         {preprocessed}
       </ReactMarkdown>
     </div>
   )
-}
+})
 
 function decodeInternalTarget(encoded: string): string {
   try {
@@ -76,21 +83,19 @@ function decodeInternalTarget(encoded: string): string {
 }
 
 /**
- * Surface a callback that opens a vault file by either a wikilink "Name" or a
+ * Open a vault file by either a wikilink "Name" or a
  * vault-relative path. Mirrors the resolution rule used in `buildPrompt`:
  * wikilinks resolve to `<root>/<name>.md` from the vault root.
  */
-function useOpenVaultFile() {
-  return useCallback((target: string) => {
-    const state = useStore.getState()
-    const root = state.rootPath
-    if (!root) return
-    const rel = normalizeTarget(target)
-    if (!rel) return
-    const full = join(root, rel)
-    state.setSelected(full)
-    void revealPath(full)
-  }, [])
+function openVaultFile(target: string) {
+  const state = useStore.getState()
+  const root = state.rootPath
+  if (!root) return
+  const rel = normalizeTarget(target)
+  if (!rel) return
+  const full = join(root, rel)
+  state.setSelected(full)
+  void revealPath(full)
 }
 
 function normalizeTarget(s: string): string | null {
@@ -161,31 +166,35 @@ type Region = { end: number; code: boolean }
 
 /**
  * Walk the string emitting alternating non-code and code regions so callers
- * can leave code spans/fences untouched.
+ * can leave code spans/fences untouched. Fences (``` or ~~~, up to three
+ * spaces of indent) win over inline backtick runs; an unterminated fence —
+ * the normal state mid-stream — is code through the end of the string.
  */
-function splitOutCode(s: string): Region[] {
+export function splitOutCode(s: string): Region[] {
   const out: Region[] = []
   let i = 0
   while (i < s.length) {
-    // Fenced code block — ``` or ~~~ on its own line.
-    const fence = matchFence(s, i)
-    if (fence) {
+    const fence = findNextFence(s, i)
+    const tick = s.indexOf("`", i)
+    const tickUsable = tick !== -1 && (!fence || tick < fence.start)
+    if (fence && !tickUsable) {
       out.push({ end: fence.start, code: false })
       out.push({ end: fence.end, code: true })
       i = fence.end
       continue
     }
-    // Inline code — backtick run.
-    const tick = s.indexOf("`", i)
-    if (tick === -1) {
+    if (!tickUsable) {
       out.push({ end: s.length, code: false })
       break
     }
+    // Inline code — backtick run. It can't extend into a fence below it.
     const run = countRun(s, tick, "`")
     const closeIdx = findClosingRun(s, tick + run, "`", run)
-    if (closeIdx === -1) {
-      out.push({ end: s.length, code: false })
-      break
+    if (closeIdx === -1 || (fence && closeIdx >= fence.start)) {
+      // Unmatched run: literal backticks; keep scanning after them.
+      out.push({ end: tick + run, code: false })
+      i = tick + run
+      continue
     }
     out.push({ end: tick, code: false })
     out.push({ end: closeIdx + run, code: true })
@@ -194,44 +203,58 @@ function splitOutCode(s: string): Region[] {
   return out
 }
 
-function matchFence(s: string, i: number): { start: number; end: number } | null {
-  // Look for a `\n```` or `\n~~~` fence at column 0 from `i`.
-  const startLineStart = i === 0 || s[i - 1] === "\n" ? i : s.indexOf("\n", i - 1) + 1
-  let probe = startLineStart
-  while (probe < s.length) {
-    const ch = s[probe]
+/**
+ * Find the first fenced code block whose opening line starts at or after
+ * `from`. Returns its span (opening fence through the closing fence line, or
+ * end of string when unterminated).
+ */
+function findNextFence(s: string, from: number): { start: number; end: number } | null {
+  let lineStart: number
+  if (from === 0 || s[from - 1] === "\n") lineStart = from
+  else {
+    const nl = s.indexOf("\n", from)
+    if (nl === -1) return null
+    lineStart = nl + 1
+  }
+  while (lineStart < s.length) {
+    const nl = s.indexOf("\n", lineStart)
+    const lineEnd = nl === -1 ? s.length : nl
+    let p = lineStart
+    while (p < lineEnd && p - lineStart < 3 && s[p] === " ") p++
+    const ch = s[p]
     if (ch === "`" || ch === "~") {
-      const run = countRun(s, probe, ch)
-      if (run >= 3) {
-        const lineEnd = s.indexOf("\n", probe)
-        const afterFence = lineEnd === -1 ? s.length : lineEnd + 1
-        // Find closing fence (same char, same-or-longer run) at start of a line.
-        let scan = afterFence
-        while (scan < s.length) {
-          const lineStart = scan
-          const next = s.indexOf("\n", lineStart)
-          const lineEndIdx = next === -1 ? s.length : next
-          let p = lineStart
-          while (p < lineEndIdx && (s[p] === " " || s[p] === "\t")) p++
-          if (s[p] === ch) {
-            const closeRun = countRun(s, p, ch)
-            if (closeRun >= run) {
-              return { start: probe, end: lineEndIdx === s.length ? s.length : lineEndIdx + 1 }
-            }
-          }
-          if (next === -1) {
-            // Unterminated fence — treat the rest of the string as code.
-            return { start: probe, end: s.length }
-          }
-          scan = next + 1
-        }
-        return { start: probe, end: s.length }
+      const run = countRun(s, p, ch)
+      // Backtick fences can't carry backticks in their info string.
+      const info = s.slice(p + run, lineEnd)
+      if (run >= 3 && !(ch === "`" && info.includes("`"))) {
+        return { start: p, end: findFenceClose(s, nl === -1 ? s.length : nl + 1, ch, run) }
       }
     }
-    if (ch !== " " && ch !== "\t") break
-    probe++
+    if (nl === -1) break
+    lineStart = nl + 1
   }
   return null
+}
+
+/** End offset (after the closing line) of a fence opened with `run` × `ch`. */
+function findFenceClose(s: string, from: number, ch: string, run: number): number {
+  let lineStart = from
+  while (lineStart < s.length) {
+    const nl = s.indexOf("\n", lineStart)
+    const lineEnd = nl === -1 ? s.length : nl
+    let p = lineStart
+    while (p < lineEnd && p - lineStart < 3 && s[p] === " ") p++
+    if (s[p] === ch) {
+      const closeRun = countRun(s, p, ch)
+      if (closeRun >= run && s.slice(p + closeRun, lineEnd).trim() === "") {
+        return nl === -1 ? s.length : nl + 1
+      }
+    }
+    if (nl === -1) break
+    lineStart = nl + 1
+  }
+  // Unterminated (e.g. still streaming) — code through the end.
+  return s.length
 }
 
 function countRun(s: string, i: number, ch: string): number {
@@ -271,11 +294,15 @@ function CodeBlock({ children }: { children: ReactNode }) {
 
   return (
     <div className="relative my-2 group">
-      <pre className="bg-elevated border border-border rounded-md overflow-x-auto text-[12px] leading-relaxed p-3 pr-9 font-mono">
+      {/* With a language label, the top padding reserves a strip for the
+          badge so it never sits on top of the first code line. */}
+      <pre
+        className={`bg-elevated border border-border rounded-md overflow-x-auto text-[12px] leading-relaxed p-3 pr-9 font-mono${language ? " pt-7" : ""}`}
+      >
         <ShikiCode code={text} language={language} fallback={children} />
       </pre>
       {language && (
-        <span className="absolute top-1.5 left-2 text-[10px] uppercase tracking-[0.14em] text-text-subtle pointer-events-none select-none">
+        <span data-testid="code-language" className="absolute top-1.5 left-3 text-[10px] uppercase tracking-[0.14em] text-text-subtle pointer-events-none select-none">
           {language}
         </span>
       )}

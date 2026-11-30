@@ -20,6 +20,11 @@ const DEFAULTS: PersistedState = {
   overlay: { left: "closed", right: "closed" },
 }
 
+const FOCUS_HIDDEN: PersistedState = {
+  docked: { left: "rail", right: "rail" },
+  overlay: { left: "closed", right: "closed" },
+}
+
 function isValidDocked(s: unknown): s is "open" | "rail" {
   return s === "open" || s === "rail"
 }
@@ -88,6 +93,10 @@ export function usePanelStates(mode: LayoutMode, onExplicitOpen?: (side: PanelSi
   openCb.current = onExplicitOpen
   const [persisted, setPersisted] = useState<PersistedState>(loadState)
   const [lastExpanded, setLastExpanded] = useState<PanelSide | null>(null)
+  // Focus mode's pre-focus snapshot of BOTH families. Kept per family so a
+  // breakpoint change while focused can never restore one family's states
+  // into the other (overlay "open/closed" into the docked layout).
+  const focusSnapshot = useRef<PersistedState | null>(null)
 
   // Skip the mount-time write (and StrictMode's replay): only persist changes.
   const lastSaved = useRef(persisted)
@@ -105,6 +114,15 @@ export function usePanelStates(mode: LayoutMode, onExplicitOpen?: (side: PanelSi
       if (state === "open") {
         setLastExpanded(side)
         openCb.current?.(side)
+        // Explicitly opening a panel ends focus mode without restoring the
+        // current family (that would override the user's choice); the other
+        // family gets its pre-focus states back.
+        const snap = focusSnapshot.current
+        if (snap) {
+          focusSnapshot.current = null
+          const f = familyForMode(mode)
+          setPersisted((p) => ({ ...snap, [f]: p[f] }))
+        }
       }
       setPersisted((p) => {
         const f = familyForMode(mode)
@@ -133,10 +151,28 @@ export function usePanelStates(mode: LayoutMode, onExplicitOpen?: (side: PanelSi
     [derived.left, derived.right, mode, setPanelState],
   )
 
+  /** Focus mode on: stash both families and hide every panel in both, so a
+   * breakpoint change while focused stays hidden too. Idempotent. */
+  const enterFocus = useCallback(() => {
+    setPersisted((p) => {
+      if (!focusSnapshot.current) focusSnapshot.current = p
+      return FOCUS_HIDDEN
+    })
+  }, [])
+
+  /** Focus mode off: restore each family to exactly its pre-focus states. */
+  const exitFocus = useCallback(() => {
+    const snap = focusSnapshot.current
+    focusSnapshot.current = null
+    if (snap) setPersisted(snap)
+  }, [])
+
   return {
     leftState: derived.left,
     rightState: derived.right,
     setPanelState,
     togglePanel,
+    enterFocus,
+    exitFocus,
   }
 }

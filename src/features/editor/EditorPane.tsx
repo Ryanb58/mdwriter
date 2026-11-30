@@ -4,13 +4,14 @@ import { useOpenFile } from "./useOpenFile"
 import { useAutoSave } from "./useAutoSave"
 import { useEditorMode } from "./useEditorMode"
 import { useAutoRename } from "./useAutoRename"
+import { deriveH1SyncTarget } from "./headingSync"
 import { renameOpenDoc, RenameOpenDocError } from "./renameOpenDoc"
 import { revealPath, loadDirectory } from "../tree/treeLoader"
 import { findNode } from "../tree/findNode"
 import { errorText, showToast } from "../../lib/toast"
 import { buildBreadcrumbTrail, type BreadcrumbFolder } from "./breadcrumbTrail"
 import { countWords, findFrontmatterEnd, getBody, setBody } from "../../lib/doc"
-import { TextAa, Code, NotePencil, FolderOpen, MagnifyingGlass } from "@phosphor-icons/react"
+import { TextAa, Code, NotePencil, FolderOpen, MagnifyingGlass, ArrowsClockwise } from "@phosphor-icons/react"
 import { openPalette } from "../palette/openPalette"
 import { createNewFile } from "../tree/useTreeActions"
 import { targetParentDir } from "../tree/targetDir"
@@ -78,6 +79,7 @@ export function EditorPane() {
         <div className="flex items-baseline gap-2 min-w-0">
           <FolderBreadcrumb vaultName={vaultName} folders={folders} />
           <EditableFileName key={docPath} path={docPath} fileName={fileName} />
+          <SyncFileNameButton key={`sync:${docPath}`} path={docPath} fileName={fileName} />
         </div>
         <div className="flex items-center gap-3 flex-none">
           <WordCount />
@@ -311,6 +313,52 @@ export async function revealFolderInTree(path: string): Promise<void> {
  * path captured when editing began is also re-checked at commit, so a blur
  * that lands after the switch can never rename the newly opened note (4.S6).
  */
+/**
+ * Explicit "rename the file to match the H1" action. Only shown when the
+ * first `# H1` slugs to something other than the current filename; notes with
+ * no H1 never show it. Subscribes to the target string itself, so typing only
+ * re-renders this button when the target actually changes.
+ */
+export function SyncFileNameButton({ path, fileName }: { path: string; fileName: string }) {
+  const target = useStore((s) =>
+    s.openDoc?.path === path ? (deriveH1SyncTarget(s.openDoc.text, fileName)?.fileName ?? null) : null,
+  )
+  const [busy, setBusy] = useState(false)
+  if (!target) return null
+
+  async function sync() {
+    if (busy || !target) return
+    setBusy(true)
+    try {
+      await renameOpenDoc(target)
+    } catch (e) {
+      if (e instanceof RenameOpenDocError && e.reason === "unchanged") return
+      const exists = e instanceof RenameOpenDocError && /destination exists/i.test(e.message)
+      showToast(
+        exists
+          ? `Couldn't rename: "${target}" already exists`
+          : `Couldn't rename: ${e instanceof RenameOpenDocError ? e.message : errorText(e)}`,
+        { kind: "error" },
+      )
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => void sync()}
+      disabled={busy}
+      title={`Rename file to "${target}"`}
+      aria-label={`Rename file to ${target}`}
+      className="flex-none self-center text-text-subtle hover:text-text hover:bg-elevated rounded p-0.5 disabled:opacity-50"
+    >
+      <ArrowsClockwise size={13} />
+    </button>
+  )
+}
+
 export function EditableFileName({ fileName, path }: { fileName: string; path: string }) {
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState("")

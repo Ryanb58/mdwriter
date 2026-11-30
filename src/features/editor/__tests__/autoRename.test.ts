@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest"
-import { extractFirstH1, extractCommittedH1, headingCommitRelevant, slugify } from "../useAutoRename"
+import { extractFirstH1, headingCommitRelevant, slugify } from "../useAutoRename"
 
 describe("extractFirstH1", () => {
   it("returns the first heading text", () => {
@@ -16,35 +16,6 @@ describe("extractFirstH1", () => {
 
   it("returns null when there is no heading", () => {
     expect(extractFirstH1("just some text")).toBeNull()
-  })
-})
-
-describe("extractCommittedH1", () => {
-  it("does not commit while the heading is the only/last line", () => {
-    // This is the mid-typing case: "2026-06" on the way to "2026-06-06".
-    expect(extractCommittedH1("# 2026-06")).toBeNull()
-  })
-
-  it("does not commit for a heading with a single trailing newline", () => {
-    // BlockNote's export and one raw-mode Enter both produce a lone "\n";
-    // that's ambiguous, so we keep waiting.
-    expect(extractCommittedH1("# 2026-06\n")).toBeNull()
-  })
-
-  it("commits once an empty line follows (Enter pressed)", () => {
-    expect(extractCommittedH1("# 2026-06-06\n\n")).toBe("2026-06-06")
-  })
-
-  it("commits once body content follows", () => {
-    expect(extractCommittedH1("# 2026-06-06\n\nthe body")).toBe("2026-06-06")
-  })
-
-  it("commits when a second line directly follows", () => {
-    expect(extractCommittedH1("# Title\nmore")).toBe("Title")
-  })
-
-  it("ignores frontmatter when deciding commitment", () => {
-    expect(extractCommittedH1("---\ntags: x\n---\n# Title\n\nbody")).toBe("Title")
   })
 })
 

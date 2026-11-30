@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { memo, useId, useMemo, useState } from "react"
 import {
   CaretRight,
   CaretDown,
@@ -17,7 +17,11 @@ import { useStore } from "../../lib/store"
 import { getToolPath, numberField, stringField, truncate } from "./toolInput"
 import { revealPath } from "../tree/treeLoader"
 
-export function ToolActionCard({
+/**
+ * Memoized: finished tool calls in older turns keep the same `tool` object,
+ * so they skip re-rendering while the latest turn streams.
+ */
+export const ToolActionCard = memo(function ToolActionCard({
   tool,
   messageIdx: _messageIdx,
 }: {
@@ -25,27 +29,44 @@ export function ToolActionCard({
   messageIdx: number
 }) {
   const [expanded, setExpanded] = useState(false)
+  const bodyId = useId()
 
   const status = !tool.finished
-    ? <CircleNotch size={11} className="animate-spin text-text-subtle" />
+    ? <CircleNotch size={11} className="animate-spin text-text-subtle" aria-label="Running" />
     : tool.isError
-      ? <Warning size={11} weight="bold" className="text-danger" />
-      : <CheckCircle size={11} weight="bold" className="text-text-subtle" />
+      ? <Warning size={11} weight="bold" className="text-danger" aria-label="Failed" />
+      : <CheckCircle size={11} weight="bold" className="text-text-subtle" aria-label="Done" />
 
-  const summary = summarizeTool(tool)
+  const summary = useMemo(() => summarizeTool(tool), [tool])
   const Icon = summary.icon
+  const toggle = () => setExpanded((e) => !e)
 
+  // The citation link is its own <button>, so it sits beside the toggle
+  // button rather than inside it (nested interactive content is invalid and
+  // breaks keyboard/AT behaviour). Clicking empty row space still toggles
+  // for mouse users; keyboard users get the real toggle button.
   return (
     <div className="my-1.5 rounded-md border border-border bg-surface text-[12px]">
-      <button
-        onClick={() => setExpanded((e) => !e)}
-        className="w-full flex items-center gap-2 px-2 py-1.5 text-left"
+      <div
+        className="w-full flex items-center gap-2 px-2 py-1.5 text-left cursor-pointer"
+        onClick={(e) => {
+          if ((e.target as HTMLElement).closest("button")) return
+          toggle()
+        }}
       >
-        {expanded
-          ? <CaretDown size={10} weight="bold" className="text-text-subtle flex-none" />
-          : <CaretRight size={10} weight="bold" className="text-text-subtle flex-none" />}
-        <Icon size={11} className="text-text-subtle flex-none" />
-        <span className="font-mono text-text">{summary.verb}</span>
+        <button
+          type="button"
+          onClick={toggle}
+          aria-expanded={expanded}
+          aria-controls={expanded ? bodyId : undefined}
+          className="flex items-center gap-2 flex-none text-left"
+        >
+          {expanded
+            ? <CaretDown size={10} weight="bold" className="text-text-subtle flex-none" />
+            : <CaretRight size={10} weight="bold" className="text-text-subtle flex-none" />}
+          <Icon size={11} className="text-text-subtle flex-none" />
+          <span className="font-mono text-text">{summary.verb}</span>
+        </button>
         {summary.target && (
           summary.openPath ? (
             <CitationLink path={summary.openPath} label={summary.target} />
@@ -59,9 +80,9 @@ export function ToolActionCard({
         <span className="ml-auto flex items-center gap-1.5 text-text-subtle flex-none">
           {status}
         </span>
-      </button>
+      </div>
       {expanded && (
-        <div className="px-2 pb-2 border-t border-border space-y-1.5 pt-1.5">
+        <div id={bodyId} className="px-2 pb-2 border-t border-border space-y-1.5 pt-1.5">
           <Section label="Input">
             <pre className="font-mono text-[11px] whitespace-pre-wrap break-all text-text-muted">
               {formatJson(tool.input)}
@@ -78,7 +99,7 @@ export function ToolActionCard({
       )}
     </div>
   )
-}
+})
 
 function CitationLink({ path, label }: { path: string; label: string }) {
   const setSelected = useStore((s) => s.setSelected)
@@ -131,7 +152,7 @@ type ToolSummary = {
  * without expanding the card. Recognises Anthropic's standard tool names —
  * unknown tools fall back to the bare tool name and no target.
  */
-function summarizeTool(tool: ToolCall): ToolSummary {
+export function summarizeTool(tool: ToolCall): ToolSummary {
   const input = (tool.input ?? {}) as Record<string, unknown>
   const name = tool.name
   const filePath = getToolPath(input)

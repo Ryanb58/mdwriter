@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import { ArrowsSplit, Check, Copy, NotePencil, Repeat } from "@phosphor-icons/react"
 import { useStore, type AiMessage } from "../../lib/store"
 import { branchFrom, editAndResetFrom, regenerateFrom } from "./useAiSession"
@@ -15,9 +15,16 @@ type Props = {
  *   - assistant: Copy · Regenerate · Branch from here
  * Disabled while a session is streaming so the user can't fork mid-turn.
  */
-export function MessageActions({ messageIdx, message }: Props) {
+export const MessageActions = memo(function MessageActions({ messageIdx, message }: Props) {
   const running = useStore((s) => s.aiRunning)
   const [copied, setCopied] = useState(false)
+  const copiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  // Don't leave the "Copied" reset timer running after unmount (chat switch,
+  // regenerate, branch all unmount action rows).
+  useEffect(() => () => {
+    if (copiedTimer.current) clearTimeout(copiedTimer.current)
+  }, [])
 
   const text = messageText(message)
 
@@ -26,7 +33,11 @@ export function MessageActions({ messageIdx, message }: Props) {
     try {
       await navigator.clipboard.writeText(text)
       setCopied(true)
-      setTimeout(() => setCopied(false), 1200)
+      if (copiedTimer.current) clearTimeout(copiedTimer.current)
+      copiedTimer.current = setTimeout(() => {
+        copiedTimer.current = null
+        setCopied(false)
+      }, 1200)
     } catch {
       /* ignore */
     }
@@ -70,7 +81,7 @@ export function MessageActions({ messageIdx, message }: Props) {
       )}
     </div>
   )
-}
+})
 
 function ActionButton({
   icon, title, onClick, disabled,

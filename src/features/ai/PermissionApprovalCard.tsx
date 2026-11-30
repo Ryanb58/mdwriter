@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useId, useState } from "react"
 import { ShieldCheck, ShieldWarning, X } from "@phosphor-icons/react"
 import { agentBusyDetail, ipc } from "../../lib/ipc"
 import { useStore, type PendingPermission } from "../../lib/store"
@@ -23,6 +23,10 @@ export function PermissionApprovalCard({ pending }: { pending: PendingPermission
 
   const summary = summarizePending(pending)
   const allowForSessionScope = sessionScope(pending)
+  const titleId = useId()
+  const [showAll, setShowAll] = useState(false)
+  const command = summary.command
+  const isLongCommand = command != null && (command.length > COMMAND_PREVIEW_CHARS || command.split("\n").length > COMMAND_PREVIEW_LINES)
 
   async function decide(decision: "allow" | "deny", opts?: { sessionAllowlist?: boolean }) {
     if (busy) return
@@ -55,19 +59,48 @@ export function PermissionApprovalCard({ pending }: { pending: PendingPermission
   }
 
   return (
-    <div className="my-1.5 rounded-md border border-warning/40 bg-warning/5 text-[12px]">
+    <div
+      role="group"
+      aria-labelledby={titleId}
+      className="my-1.5 rounded-md border border-warning/40 bg-warning/5 text-[12px]"
+    >
       <div className="flex items-start gap-2 px-2.5 py-2">
-        <ShieldWarning size={14} weight="bold" className="text-warning flex-none mt-[1px]" />
-        <div className="flex-1 min-w-0">
-          <div className="text-text font-medium leading-snug">
+        <ShieldWarning size={14} weight="bold" className="text-warning flex-none mt-[1px]" aria-hidden />
+        {/* role=alert: the agent is blocked on the user — announce the
+            request (including the command) when the card appears. */}
+        <div className="flex-1 min-w-0" role="alert" aria-live="assertive">
+          <div id={titleId} className="text-text font-medium leading-snug">
             Approve {summary.verb}
             {summary.target && (
               <span className="font-mono text-text-muted ml-1.5">{summary.target}</span>
             )}
             ?
           </div>
+          {command != null && (
+            // The full command the user is approving — never truncated with
+            // an ellipsis. Long commands start clamped (scrollable) and can
+            // be expanded in place.
+            <>
+              <pre
+                data-testid="permission-command"
+                className={`mt-1 px-2 py-1.5 rounded bg-elevated border border-border font-mono text-[11px] text-text whitespace-pre-wrap break-all overflow-y-auto ${isLongCommand && !showAll ? "max-h-24" : ""}`}
+              >
+                {command}
+              </pre>
+              {isLongCommand && (
+                <button
+                  type="button"
+                  onClick={() => setShowAll((v) => !v)}
+                  aria-expanded={showAll}
+                  className="mt-0.5 text-[11px] text-text-subtle hover:text-text underline decoration-dotted"
+                >
+                  {showAll ? "Collapse command" : "Show full command"}
+                </button>
+              )}
+            </>
+          )}
           {summary.detail && (
-            <div className="text-text-subtle text-[11.5px] mt-0.5 leading-snug truncate">
+            <div className="text-text-subtle text-[11.5px] mt-0.5 leading-snug break-words">
               {summary.detail}
             </div>
           )}
@@ -117,10 +150,15 @@ export function PermissionApprovalCard({ pending }: { pending: PendingPermission
   )
 }
 
+const COMMAND_PREVIEW_CHARS = 300
+const COMMAND_PREVIEW_LINES = 5
+
 type ApprovalSummary = {
   verb: string
   target: string
   detail: string
+  /** Full shell command for Bash approvals, shown verbatim. */
+  command?: string
 }
 
 function summarizePending(p: PendingPermission): ApprovalSummary {
@@ -139,7 +177,8 @@ function summarizePending(p: PendingPermission): ApprovalSummary {
       return {
         verb: "running",
         target: "",
-        detail: truncate(stringField(input, "command") ?? "", 120),
+        detail: "",
+        command: stringField(input, "command") ?? "",
       }
     case "Read":
       return { verb: "reading", target: getToolPath(input) ?? "", detail: "" }

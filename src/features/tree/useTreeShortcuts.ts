@@ -1,5 +1,6 @@
 import { useEffect } from "react"
 import { useStore } from "../../lib/store"
+import { usePromptStore } from "./dndPrompts"
 import { createNewFile } from "./useTreeActions"
 import { confirmAndTrash } from "./confirmTrash"
 import { errorText, showToast } from "../../lib/toast"
@@ -12,9 +13,14 @@ import { targetParentDir } from "./targetDir"
  *   - Delete / Backspace: move the selected file to trash (with an in-app confirm modal)
  *   - Cmd/Ctrl+N: create a new note (in the selected folder, or at root)
  *
- * The non-Cmd shortcuts only fire when no input/textarea/contenteditable is
- * focused, so they don't fight with editor keystrokes. Cmd+N always fires —
- * users expect it to work even while typing.
+ * The non-Cmd shortcuts (F2, Delete/Backspace, Escape) only fire when focus
+ * is in the file tree itself or on <body> (nothing focused) — see
+ * `isTreeScopedTarget`. A keypress in any other widget (the chat list, a
+ * listbox, a modal) belongs to that widget: before this rule, Delete on a
+ * highlighted chat also queued "Move <open note> to Trash" (RTC-1), and Escape
+ * in a modal collapsed the tree's multi-selection instead of closing the
+ * modal (RTC-3). Cmd+N always fires — users expect it to work even while
+ * typing.
  */
 export function useTreeShortcuts() {
   useEffect(() => {
@@ -31,6 +37,20 @@ export function useTreeShortcuts() {
         el = el.parentElement
       }
       return false
+    }
+
+    /**
+     * Focus is somewhere the tree's plain-key shortcuts may act on: a row in
+     * the file tree (`role="tree"`, not its rename input), or nothing at all
+     * (<body>) while no modal layer is open.
+     */
+    function isTreeScopedTarget(t: EventTarget | null): boolean {
+      if (!(t instanceof Element)) return false
+      if (t === document.body || t === document.documentElement) {
+        return document.querySelector('[aria-modal="true"]') === null
+      }
+      if (isEditableTarget(t)) return false
+      return t.closest('[role="tree"]') !== null
     }
 
     function onKey(e: KeyboardEvent) {
@@ -50,7 +70,14 @@ export function useTreeShortcuts() {
         return
       }
 
-      if (isEditableTarget(e.target)) return
+      // Another widget (chat list, picker, modal, rename input) already
+      // handled this key, or it was pressed outside the tree.
+      if (e.defaultPrevented) return
+      if (!isTreeScopedTarget(e.target)) return
+      // A confirm / collision prompt is up: its keys are its own, and a second
+      // request would replace the one the user is looking at.
+      const prompts = usePromptStore.getState()
+      if (prompts.confirm || prompts.collision) return
 
       // Esc collapses multi-selection back to a single-row selection.
       // Handle before the early-return on no-selection so it always works.

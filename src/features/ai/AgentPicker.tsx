@@ -70,23 +70,28 @@ export function AgentPicker({ placement = "below", variant = "panel" }: Props = 
     switch (e.key) {
       case "ArrowDown":
         e.preventDefault()
+        e.stopPropagation()
         if (n) setHighlight((h) => step(h < 0 ? -1 : h, 1))
         return
       case "ArrowUp":
         e.preventDefault()
+        e.stopPropagation()
         if (n) setHighlight((h) => step(h < 0 ? 0 : h, -1))
         return
       case "Home":
         e.preventDefault()
+        e.stopPropagation()
         if (n) setHighlight(step(-1, 1))
         return
       case "End":
         e.preventDefault()
+        e.stopPropagation()
         if (n) setHighlight(step(0, -1))
         return
       case "Enter":
       case " ":
         e.preventDefault()
+        e.stopPropagation()
         if (highlight >= 0) choose(highlight)
         return
       case "Escape":
@@ -96,6 +101,13 @@ export function AgentPicker({ placement = "below", variant = "panel" }: Props = 
         return
       case "Tab":
         close(false)
+        return
+      case "Delete":
+      case "Backspace":
+        // No meaning in the picker; keep it from reaching the tree's
+        // document-level Delete/Backspace → trash shortcut (RTC-1).
+        e.preventDefault()
+        e.stopPropagation()
         return
     }
   }

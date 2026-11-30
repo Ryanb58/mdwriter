@@ -3,6 +3,8 @@ import { ipc } from "../../lib/ipc"
 import { useStore, EMPTY_USAGE, type Chat, type ChatUsage } from "../../lib/store"
 
 const WRITE_DEBOUNCE_MS = 400
+/** Max wait for a re-opened vault's in-flight chat ops before hydrating anyway. */
+export const SETTLE_WAIT_TIMEOUT_MS = 5_000
 
 /**
  * Per-(vault, chat id) operation chain. The Rust chat commands run
@@ -141,14 +143,14 @@ export function useChatPersistence() {
     }
 
     let cancelled = false
-    const install = (chats: Record<string, Chat>) => {
+    const install = (chats: Record<string, Chat>, hydrated = true) => {
       hydrating.current = true
       try {
         useStore.getState().setChats(chats)
       } finally {
         hydrating.current = false
       }
-      hydratedRoot.current = rootPath
+      if (hydrated) hydratedRoot.current = rootPath
     }
     ;(async () => {
       try {
@@ -156,7 +158,27 @@ export function useChatPersistence() {
         // (A -> B -> A): read only after they settle, so hydration sees the
         // final bytes rather than racing them.
         const inFlight = settledForRoot(rootPath)
-        if (inFlight) await inFlight
+        if (inFlight) {
+          // Don't keep showing (and letting the user edit) the previous
+          // vault's chats while we wait; `hydratedRoot` is still null, so
+          // nothing is persisted meanwhile either.
+          install({}, false)
+          // Bounded: a write that never settles (hung fs) must not block the
+          // vault from ever hydrating.
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const timedOut = await Promise.race([
+            inFlight.then(() => false),
+            new Promise<boolean>((resolve) => {
+              timer = setTimeout(() => resolve(true), SETTLE_WAIT_TIMEOUT_MS)
+            }),
+          ])
+          clearTimeout(timer)
+          if (timedOut && !cancelled) {
+            console.warn(
+              `[chats] in-flight chat ops for ${rootPath} didn't settle within ${SETTLE_WAIT_TIMEOUT_MS} ms; loading chats anyway`,
+            )
+          }
+        }
         if (cancelled) return
         const summaries = await ipc.listChats(rootPath)
         const chats: Record<string, Chat> = {}

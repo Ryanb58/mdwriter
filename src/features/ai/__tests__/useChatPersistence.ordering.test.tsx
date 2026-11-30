@@ -20,7 +20,7 @@ vi.mock("../../../lib/ipc", async (importOriginal) => {
 
 import { ipc } from "../../../lib/ipc"
 import { EMPTY_USAGE, useStore, type Chat } from "../../../lib/store"
-import { pendingChatOpCount, useChatPersistence } from "../useChatPersistence"
+import { pendingChatOpCount, SETTLE_WAIT_TIMEOUT_MS, useChatPersistence } from "../useChatPersistence"
 
 const listChats = vi.mocked(ipc.listChats)
 const readChat = vi.mocked(ipc.readChat)
@@ -251,5 +251,76 @@ describe("useChatPersistence op ordering (RT-A2)", () => {
     ops[0].resolve()
     await flush()
     expect(listChats).toHaveBeenCalledWith("/A")
+  })
+  // B4: a write that never settles (hung fs) must not block re-hydration
+  // forever, and the other vault's chats must not be shown meanwhile.
+  it("re-opening a vault whose write never settles hydrates after the timeout", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+    renderHook(() => useChatPersistence())
+    await openVault("/A")
+    await rename("b", "stuck in A")
+    expect(log).toEqual(["write-stuck in A:start"])
+    await act(async () => { useStore.setState({ rootPath: "/B" }) })
+    await vi.waitFor(() => expect(readChat).toHaveBeenCalledWith("/B", "b"))
+    await flush()
+    await rename("a", "B-only title")
+    expect(useStore.getState().chats.a.title).toBe("B-only title")
+    expect(writeChat).toHaveBeenLastCalledWith("/B", "a", expect.objectContaining({ title: "B-only title" }))
+    listChats.mockClear()
+
+    await act(async () => { useStore.setState({ rootPath: "/A" }) })
+    await flush()
+    expect(listChats).not.toHaveBeenCalled()
+    // B's chats are no longer presented as A's while we wait…
+    expect(useStore.getState().chats).toEqual({})
+    expect(useStore.getState().activeChatId).toBeNull()
+    // …and nothing is persisted meanwhile.
+    await act(async () => { vi.advanceTimersByTime(SETTLE_WAIT_TIMEOUT_MS - 1) })
+    await flush()
+    expect(listChats).not.toHaveBeenCalled()
+    expect(writeChat).toHaveBeenCalledTimes(2) // "stuck in A" + B's rename
+
+    await act(async () => { vi.advanceTimersByTime(1) })
+    await flush()
+    expect(listChats).toHaveBeenCalledWith("/A")
+    await vi.waitFor(() => expect(Object.keys(useStore.getState().chats)).toHaveLength(2))
+    expect(useStore.getState().chats.a.title).toBe("chat a")
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("didn't settle"))
+    // Hydration itself writes nothing.
+    await act(async () => { vi.advanceTimersByTime(1000) })
+    expect(writeChat).toHaveBeenCalledTimes(2)
+
+    // The hung write finally settles: store untouched, no extra ops.
+    const chatsBefore = useStore.getState().chats
+    ops[0].resolve()
+    await flush()
+    expect(useStore.getState().chats).toBe(chatsBefore)
+    expect(writeChat).toHaveBeenCalledTimes(2)
+    expect(deleteChat).not.toHaveBeenCalled()
+
+    // Edits after hydration persist to A again, queued behind nothing stale.
+    await rename("a", "edited in A")
+    expect(writeChat).toHaveBeenLastCalledWith("/A", "a", expect.objectContaining({ title: "edited in A" }))
+    warn.mockRestore()
+  })
+
+  it("a settle within the timeout hydrates immediately and does not warn", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+    renderHook(() => useChatPersistence())
+    await openVault("/A")
+    await rename("b", "in A")
+    await act(async () => { useStore.setState({ rootPath: "/B" }) })
+    await vi.waitFor(() => expect(readChat).toHaveBeenCalledWith("/B", "b"))
+    await flush()
+    listChats.mockClear()
+    await act(async () => { useStore.setState({ rootPath: "/A" }) })
+    await flush()
+    ops[0].resolve()
+    await flush()
+    expect(listChats).toHaveBeenCalledWith("/A")
+    await act(async () => { vi.advanceTimersByTime(SETTLE_WAIT_TIMEOUT_MS * 2) })
+    expect(listChats).toHaveBeenCalledTimes(1)
+    expect(warn).not.toHaveBeenCalled()
+    warn.mockRestore()
   })
 })

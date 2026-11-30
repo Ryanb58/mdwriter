@@ -165,4 +165,70 @@ describe("useChatPersistence", () => {
     expect(writeChat).toHaveBeenCalledTimes(1)
     expect(writeChat.mock.calls[0][1]).toBe(id)
   })
+
+  // F-AI-1: setRoot swaps rootPath immediately but the old vault's chats stay
+  // in memory until the new vault hydrates. An edit to an old-vault chat in
+  // that window (e.g. a still-streaming agent turn) must not be written into
+  // the new vault's .mdwriter/chats/.
+  it("an old-vault chat edited while the new vault hydrates is not written into the new vault", async () => {
+    renderHook(() => useChatPersistence())
+    await openVault("/A")
+    let release!: () => void
+    listChats.mockImplementationOnce(
+      () => new Promise((r) => { release = () => r([] as never) }),
+    )
+    await act(async () => {
+      useStore.setState({ rootPath: "/B" })
+    })
+    // A streaming token lands in vault A's chat "b" before B has hydrated.
+    act(() => {
+      useStore.getState().renameChat("b", "edited during hydration")
+    })
+    await act(async () => {
+      release()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    await vi.waitFor(() => expect(Object.keys(useStore.getState().chats)).toHaveLength(0))
+    await act(async () => {
+      vi.advanceTimersByTime(5_000)
+    })
+    expect(writeChat.mock.calls.filter((c) => c[0] === "/B")).toEqual([])
+    expect(deleteChat).not.toHaveBeenCalled()
+  })
+
+  it("a pending edit from the old vault is not flushed into the new vault", async () => {
+    renderHook(() => useChatPersistence())
+    await openVault("/A")
+    act(() => {
+      useStore.getState().renameChat("b", "edit in A")
+    })
+    await act(async () => {
+      useStore.setState({ rootPath: "/B" })
+    })
+    await act(async () => {
+      vi.advanceTimersByTime(5_000)
+    })
+    expect(writeChat.mock.calls.map((c) => c[0])).not.toContain("/B")
+  })
+
+  it("after the new vault hydrates, edits are persisted to it normally", async () => {
+    renderHook(() => useChatPersistence())
+    await openVault("/A")
+    await act(async () => {
+      useStore.setState({ rootPath: "/B" })
+    })
+    await vi.waitFor(() => expect(readChat).toHaveBeenCalledWith("/B", "c"))
+    await act(async () => {
+      await Promise.resolve()
+    })
+    act(() => {
+      useStore.getState().renameChat("c", "edit in B")
+    })
+    await act(async () => {
+      vi.advanceTimersByTime(400)
+    })
+    expect(writeChat).toHaveBeenCalledTimes(1)
+    expect(writeChat).toHaveBeenCalledWith("/B", "c", expect.objectContaining({ title: "edit in B" }))
+  })
 })

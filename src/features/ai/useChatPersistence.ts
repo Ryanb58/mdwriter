@@ -32,11 +32,18 @@ export function useChatPersistence() {
   // chats as deletions in the new vault.
   const hydrating = useRef(false)
   const pendingTimers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
+  // The vault whose chats are currently installed in the store. `setRoot`
+  // swaps `rootPath` immediately but the previous vault's chats stay in
+  // memory until hydration finishes; while this differs from `rootPath`,
+  // edits (e.g. a still-streaming turn in an old-vault chat) must not be
+  // persisted, or they'd land in the new vault's `.mdwriter/chats/`.
+  const hydratedRoot = useRef<string | null>(null)
 
   // Hydrate when vault changes.
   useEffect(() => {
     if (previousRoot.current === rootPath) return
     previousRoot.current = rootPath
+    hydratedRoot.current = null
     // Cancel any pending writes from the prior vault — they target a path
     // that's no longer relevant.
     for (const t of pendingTimers.current.values()) clearTimeout(t)
@@ -51,6 +58,15 @@ export function useChatPersistence() {
     }
 
     let cancelled = false
+    const install = (chats: Record<string, Chat>) => {
+      hydrating.current = true
+      try {
+        useStore.getState().setChats(chats)
+      } finally {
+        hydrating.current = false
+      }
+      hydratedRoot.current = rootPath
+    }
     ;(async () => {
       try {
         const summaries = await ipc.listChats(rootPath)
@@ -74,14 +90,12 @@ export function useChatPersistence() {
           lastWrittenJson.current.set(chat.id, JSON.stringify(chat))
           lastWrittenChat.current.set(chat.id, chat)
         }
-        hydrating.current = true
-        try {
-          useStore.getState().setChats(chats)
-        } finally {
-          hydrating.current = false
-        }
+        install(chats)
       } catch (e) {
         console.error("[chats] list failed", e)
+        // Don't leave the previous vault's chats installed (and persistable)
+        // under this vault.
+        if (!cancelled) install({})
       }
     })()
     return () => { cancelled = true }
@@ -105,6 +119,8 @@ export function useChatPersistence() {
       if (!root) return
       if (s.chats === prev.chats) return
       if (hydrating.current) return
+      // The store still holds another vault's chats (hydration pending).
+      if (hydratedRoot.current !== root) return
       // Diff chats: write new/changed, delete dropped.
       const oldChats = prev.chats
       const newChats = s.chats
@@ -135,6 +151,9 @@ export function useChatPersistence() {
         }
         const timer = setTimeout(() => {
           pendingTimers.current.delete(id)
+          // Belt-and-braces: never write into a vault other than the one the
+          // edit was made in.
+          if (hydratedRoot.current !== root || useStore.getState().rootPath !== root) return
           writeIfChanged(root, id, chat)
         }, WRITE_DEBOUNCE_MS)
         pendingTimers.current.set(id, timer)
@@ -144,7 +163,11 @@ export function useChatPersistence() {
       unsubscribe()
       // Flush any pending writes on unmount.
       const root = useStore.getState().rootPath
-      if (!root) return
+      if (!root || hydratedRoot.current !== root) {
+        for (const t of pendingTimers.current.values()) clearTimeout(t)
+        pendingTimers.current.clear()
+        return
+      }
       for (const [id, timer] of pendingTimers.current.entries()) {
         clearTimeout(timer)
         const chat = useStore.getState().chats[id]

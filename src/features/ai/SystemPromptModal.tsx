@@ -15,6 +15,13 @@ export function SystemPromptModal({ chatId, onClose }: Props) {
   const chat = useStore((s) => s.chats[chatId])
   const setChatSystemPrompt = useStore((s) => s.setChatSystemPrompt)
   const [draft, setDraft] = useState(chat?.systemPrompt ?? "")
+  // If the active chat switches while the modal is open, the draft must
+  // follow it — otherwise Save would write chat A's text into chat B.
+  const [draftFor, setDraftFor] = useState(chatId)
+  if (draftFor !== chatId) {
+    setDraftFor(chatId)
+    setDraft(chat?.systemPrompt ?? "")
+  }
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {

@@ -64,9 +64,21 @@ export function registerPendingExportFlush(flush: () => void): () => void {
   }
 }
 
-/** Synchronously emit any debounced block-editor markdown export. */
+/**
+ * Synchronously emit any debounced block-editor markdown export.
+ *
+ * Called from every save / close / reload / apply gate, so a failing export
+ * must not stop the save it precedes: each flush is isolated and the caller
+ * proceeds with whatever text the store holds.
+ */
 export function flushPendingBlockExports(): void {
-  for (const flush of [...pendingExportFlushes]) flush()
+  for (const flush of [...pendingExportFlushes]) {
+    try {
+      flush()
+    } catch (err) {
+      console.error("[block editor] pending markdown export flush failed:", err)
+    }
+  }
 }
 
 export function canEmitHydrationChange(

@@ -3,6 +3,7 @@ import { ipc } from "../../lib/ipc"
 import { useStore, treeOptionsFromSettings } from "../../lib/store"
 import { revealPath } from "../tree/treeLoader"
 import { beginOpenDocPathMutation } from "../../lib/writeDoc"
+import { flushPendingBlockExports } from "../editor/blockEditorHydration"
 import { pathIsWithin } from "../../lib/openDocumentPaths"
 import {
   runFolderSwitchExclusive,
@@ -90,6 +91,16 @@ async function openFolderExclusive(
 
   try {
     await runVaultListingExclusive(async () => {
+      // Write any dirty old-vault bytes while Rust's scope is still the old
+      // vault, so the common case needs no scope re-establishing below.
+      flushPendingBlockExports()
+      const docBeforeStop = useStore.getState().openDoc
+      if (
+        docBeforeStop?.dirty &&
+        oldRoots.some((root) => pathIsWithin(docBeforeStop.path, root))
+      ) {
+        await guard.flush(docBeforeStop.path)
+      }
       if (oldRoot) {
         await ipc.stopWatcher()
         oldWatcherStopped = true
@@ -100,6 +111,10 @@ async function openFolderExclusive(
         // `stopWatcher` clears Rust's active-vault scope, while `startWatcher`
         // deliberately does not restore it. Re-establish the old scope before
         // the final old-note flush, then make the new list the last authority.
+        // Land keystrokes still sitting in the debounced block export FIRST:
+        // they only mark the doc dirty when flushed, and deciding "clean" before
+        // that would let guard.flush write them with no vault scope.
+        flushPendingBlockExports()
         const currentDoc = useStore.getState().openDoc
         if (
           currentDoc &&
@@ -119,6 +134,7 @@ async function openFolderExclusive(
         // edited after the final flush, tear down the provisional new watcher
         // and repeat the scope/flush/switch cycle. Once this check is clean, the
         // store commit below is synchronous, so no later old-path edit can land.
+        flushPendingBlockExports()
         const latestDoc = useStore.getState().openDoc
         const hasLateOldEdit = Boolean(
           latestDoc?.dirty &&

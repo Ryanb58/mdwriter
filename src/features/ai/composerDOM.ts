@@ -11,6 +11,14 @@
 
 export const PILL_CLASS = "ai-pill"
 export const SKILL_PILL_CLASS = "ai-pill-skill"
+/**
+ * Attribute marking a trailing "sentinel" `<br>`. A contenteditable only
+ * renders an empty final line when the line break is followed by another
+ * `<br>`, so a Shift+Enter at the very end needs one extra break to make the
+ * caret visibly drop to the new line. The sentinel is purely presentational:
+ * every serializer below counts it as zero characters.
+ */
+export const SENTINEL_ATTR = "data-composer-sentinel"
 const PILL_PATTERN = /\[\[(skill:)?([^\]\n[]+)\]\]/g
 
 /** Replace the editor's content so it mirrors `text`, expanding pill runs
@@ -30,6 +38,79 @@ export function renderTextToEditor(root: HTMLElement, text: string): void {
   }
   const tail = text.slice(lastIndex)
   if (tail) appendTextWithBreaks(root, tail)
+  // A trailing newline needs a sentinel so the empty last line renders.
+  if (text.endsWith("\n")) root.appendChild(makeSentinel())
+}
+
+function makeSentinel(): HTMLBRElement {
+  const br = document.createElement("br")
+  br.setAttribute(SENTINEL_ATTR, "")
+  return br
+}
+
+/** True for the presentational trailing `<br>` (see `SENTINEL_ATTR`). */
+export function isSentinel(node: Node | null | undefined): boolean {
+  return (
+    node != null &&
+    node.nodeType === Node.ELEMENT_NODE &&
+    (node as Element).tagName === "BR" &&
+    (node as Element).hasAttribute(SENTINEL_ATTR)
+  )
+}
+
+/** Does `node` contribute anything (text, pill, real break, other element)? */
+function isMeaningful(node: Node): boolean {
+  if (node.nodeType === Node.TEXT_NODE) return (node.textContent ?? "").length > 0
+  if (node.nodeType !== Node.ELEMENT_NODE) return false
+  return !isSentinel(node)
+}
+
+/** Next meaningful node after `node` in document order, bounded by `root`. */
+function nextMeaningful(root: Node, node: Node): Node | null {
+  let cursor: Node | null = node
+  while (cursor && cursor !== root) {
+    let sib: Node | null = cursor.nextSibling
+    while (sib) {
+      if (isMeaningful(sib)) return sib
+      sib = sib.nextSibling
+    }
+    cursor = cursor.parentNode
+  }
+  return null
+}
+
+/** Previous meaningful sibling of `node` (same parent). */
+function prevMeaningfulSibling(node: Node): Node | null {
+  let sib = node.previousSibling
+  while (sib) {
+    if (isMeaningful(sib)) return sib
+    sib = sib.previousSibling
+  }
+  return null
+}
+
+/**
+ * Keep at most one sentinel, and only where it's needed: directly after a
+ * real `<br>` that ends the editor's content. Typing after a trailing break
+ * (or deleting that break) would otherwise leave a stray sentinel that
+ * renders a phantom line the serializer can't see. Returns true when the DOM
+ * changed.
+ */
+export function normalizeSentinel(root: HTMLElement): boolean {
+  let changed = false
+  for (const s of Array.from(root.querySelectorAll(`br[${SENTINEL_ATTR}]`))) {
+    const prev = prevMeaningfulSibling(s)
+    const valid =
+      prev != null &&
+      prev.nodeType === Node.ELEMENT_NODE &&
+      (prev as Element).tagName === "BR" &&
+      nextMeaningful(root, s) == null
+    if (!valid) {
+      s.remove()
+      changed = true
+    }
+  }
+  return changed
 }
 
 /** Build a single atomic note pill span for the given target. */
@@ -110,7 +191,7 @@ export function readEditorState(root: HTMLElement): { text: string; caret: numbe
       return
     }
     if (el.tagName === "BR") {
-      text += "\n"
+      if (!isSentinel(el)) text += "\n"
       return
     }
     for (const c of Array.from(el.childNodes)) walk(c)
@@ -122,8 +203,10 @@ export function readEditorState(root: HTMLElement): { text: string; caret: numbe
 }
 
 /** Serialized text form of a pill: `[[Name]]` for notes, `[[skill:name]]`
- *  for skills. The agent resolves both at run time via filesystem reads. */
-function serializePill(el: HTMLElement): string {
+ *  for skills. The agent resolves both at run time via filesystem reads.
+ *  Exported so every offset walker (e.g. MessageInput's `textRangeFor`)
+ *  measures pills exactly as the serializer does. */
+export function serializePill(el: HTMLElement): string {
   const target = el.dataset.target ?? el.textContent ?? ""
   if (el.dataset.kind === "skill") return `[[skill:${target}]]`
   return `[[${target}]]`
@@ -138,7 +221,7 @@ function textLengthOf(node: Node | undefined): number {
   if (el.classList.contains(PILL_CLASS)) {
     return serializePill(el).length
   }
-  if (el.tagName === "BR") return 1
+  if (el.tagName === "BR") return isSentinel(el) ? 0 : 1
   let sum = 0
   for (const c of Array.from(el.childNodes)) sum += textLengthOf(c)
   return sum
@@ -195,6 +278,7 @@ function positionAtTextOffset(
       return false
     }
     if (el.tagName === "BR") {
+      if (isSentinel(el)) return false
       if (target >= acc && target <= acc + 1) {
         snapToAtom(el, target - acc, 1)
         return true
@@ -282,14 +366,23 @@ export function insertTextAtCaret(text: string): void {
  * Insert a soft line break (`<br>`) at the current caret. Replaces the
  * deprecated `document.execCommand("insertLineBreak")` with a deterministic
  * Range-based implementation.
+ *
+ * When the new break ends the content, a sentinel `<br>` follows it so the
+ * empty line actually renders and the caret visibly moves down (pass `root`
+ * so the "ends the content" check is bounded by the editor).
  */
-export function insertLineBreakAtCaret(): void {
+export function insertLineBreakAtCaret(root?: HTMLElement): void {
   const sel = window.getSelection()
   if (!sel || sel.rangeCount === 0) return
   const range = sel.getRangeAt(0)
   range.deleteContents()
   const br = document.createElement("br")
   range.insertNode(br)
+  const bound = root ?? br.parentNode
+  if (bound && nextMeaningful(bound, br) == null) {
+    const following = br.nextSibling
+    if (!isSentinel(following)) br.after(makeSentinel())
+  }
   const next = document.createRange()
   next.setStartAfter(br)
   next.collapse(true)

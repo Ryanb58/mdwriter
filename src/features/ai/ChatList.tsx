@@ -21,11 +21,16 @@ export function ChatList() {
   const [open, setOpen] = useState(false)
   const wrapRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
+  // True while the Delete confirm dialog is up. That dialog renders outside
+  // `wrapRef`, so a mouse click on it would otherwise count as an outside
+  // click and close the menu, dropping focus to <body> (CL-F1).
+  const confirming = useRef(false)
   const listId = useId()
 
   useEffect(() => {
     if (!open) return
     function onClick(e: MouseEvent) {
+      if (confirming.current) return
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false)
     }
     document.addEventListener("mousedown", onClick)
@@ -61,14 +66,22 @@ export function ChatList() {
         <span className="truncate flex-1 text-left">{label}</span>
         <CaretDown size={9} className="text-text-subtle flex-none" />
       </button>
-      {open && <ChatListMenu id={listId} close={close} />}
+      {open && <ChatListMenu id={listId} close={close} confirming={confirming} />}
     </div>
   )
 }
 
 const NEW_CHAT = "__new__"
 
-function ChatListMenu({ id, close }: { id: string; close: (refocus: boolean) => void }) {
+function ChatListMenu({
+  id,
+  close,
+  confirming,
+}: {
+  id: string
+  close: (refocus: boolean) => void
+  confirming: { current: boolean }
+}) {
   const chats = useStore((s) => s.chats)
   const activeChatId = useStore((s) => s.activeChatId)
   const setActiveChat = useStore((s) => s.setActiveChat)
@@ -112,7 +125,6 @@ function ChatListMenu({ id, close }: { id: string; close: (refocus: boolean) => 
   // The keyboard shortcut is new (the trash button predates it and stays a
   // direct click), so a stray Delete keypress must not silently discard a
   // chat — and stop its agent if it is mid-turn — without asking.
-  const confirming = useRef(false)
   async function onDeleteKey(chatId: string) {
     if (confirming.current) return
     const chat = useStore.getState().chats[chatId]
@@ -128,7 +140,10 @@ function ChatListMenu({ id, close }: { id: string; close: (refocus: boolean) => 
       if (ok) deleteChat(chatId)
     } finally {
       confirming.current = false
-      listRef.current?.focus()
+      // Back to the list; if the menu went away meanwhile, to the trigger
+      // rather than <body>.
+      if (listRef.current?.isConnected) listRef.current.focus()
+      else close(true)
     }
   }
 

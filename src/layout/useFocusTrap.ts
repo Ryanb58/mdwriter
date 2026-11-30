@@ -45,9 +45,19 @@ function topTrap(): TrapEntry | undefined {
 }
 
 function onDocumentKeyDown(e: KeyboardEvent) {
+  // Drop layers whose root left the DOM without unmounting the hook, so a
+  // stale entry can never swallow Tab/Escape for the live layers.
+  for (let i = stack.length - 1; i >= 0; i--) {
+    if (!stack[i].root.isConnected) stack.splice(i, 1)
+  }
+  if (stack.length === 0) document.removeEventListener("keydown", onDocumentKeyDown)
   const top = topTrap()
   if (!top) return
   if (e.key === "Escape") {
+    // Something inside the layer already handled this Escape (a property
+    // edit, slash/wikilink popover, FindBar, context menu): it closed that
+    // inner thing, not the whole layer.
+    if (e.defaultPrevented) return
     // A top layer without onEscape (e.g. it handles Escape itself, or must
     // not be dismissed by it) still shields the layers beneath it.
     const onEscape = top.escapeRef.current

@@ -2,7 +2,16 @@ import { useRef, useState } from "react"
 import { formatYamlNumber } from "../../../lib/doc"
 
 /** Text that reads back from YAML as the same number (`parseScalar`'s forms). */
-const COMMITTABLE = /^-?\d+(?:\.\d+)?$/
+const NUMERIC = /^-?\d+(?:\.\d+)?$/
+
+/**
+ * Committable: numeric text whose value is finite. ~309+ digits parse to
+ * `Infinity`, which YAML can only store as `null` (C2-F2), so those stay a
+ * draft (shown invalid) instead.
+ */
+function committable(t: string): boolean {
+  return NUMERIC.test(t) && Number.isFinite(Number(t))
+}
 
 /**
  * Numeric property editor. Holds the typed text as a local draft so transient
@@ -33,13 +42,13 @@ export function NumberField({
     const t = text.trim()
     let next: number | null
     if (t === "") next = null
-    else if (COMMITTABLE.test(t)) next = Number(t)
+    else if (committable(t)) next = Number(t)
     else return // transient or invalid — keep the draft, write nothing
     lastWritten.current = next
     onChange(next)
   }
 
-  const invalid = draft.trim() !== "" && !COMMITTABLE.test(draft.trim())
+  const invalid = draft.trim() !== "" && !committable(draft.trim())
 
   return (
     <input

@@ -344,4 +344,79 @@ describe("useFocusTrap stacking", () => {
     })
     expect(screen.getByTestId("a").contains(document.activeElement)).toBe(true)
   })
+
+  // A11Y-F1: an inner control that handled Escape itself (property edit,
+  // slash popover, FindBar, context menu) must not also close the drawer.
+  it("Escape already handled (defaultPrevented) inside the layer doesn't close it; plain Escape still does", async () => {
+    vi.useFakeTimers()
+    const esc = vi.fn()
+    const innerEsc = vi.fn()
+    render(
+      <Trap name="d" onEscape={esc}>
+        <input
+          aria-label="inner-edit"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault()
+              innerEsc()
+            }
+          }}
+        />
+      </Trap>,
+    )
+    await act(async () => {
+      vi.advanceTimersByTime(5)
+    })
+    const inner = screen.getByLabelText("inner-edit")
+    inner.focus()
+    fireEvent.keyDown(inner, { key: "Escape" })
+    expect(innerEsc).toHaveBeenCalledTimes(1)
+    expect(esc).not.toHaveBeenCalled()
+
+    // A native (non-React) handler that preventDefaults is respected too.
+    const btn = screen.getByText("d2")
+    const native = (e: KeyboardEvent) => e.preventDefault()
+    btn.addEventListener("keydown", native)
+    btn.focus()
+    fireEvent.keyDown(btn, { key: "Escape" })
+    expect(esc).not.toHaveBeenCalled()
+    btn.removeEventListener("keydown", native)
+
+    fireEvent.keyDown(btn, { key: "Escape" })
+    expect(esc).toHaveBeenCalledTimes(1)
+    screen.getByText("d1").focus()
+    const ev = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })
+    document.activeElement!.dispatchEvent(ev)
+    expect(esc).toHaveBeenCalledTimes(2)
+    expect(ev.defaultPrevented).toBe(true)
+  })
+
+  it("a layer whose root left the DOM without unmounting no longer swallows Escape", async () => {
+    vi.useFakeTimers()
+    const escA = vi.fn()
+    const escB = vi.fn()
+    render(
+      <>
+        <Trap name="a" onEscape={escA} />
+        <div data-testid="b-host">
+          <Trap name="b" onEscape={escB} />
+        </div>
+      </>,
+    )
+    await act(async () => {
+      vi.advanceTimersByTime(5)
+    })
+    const bHost = screen.getByTestId("b-host")
+    const parent = bHost.parentNode!
+    bHost.remove()
+    try {
+      screen.getByText("a1").focus()
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" })
+      expect(escB).not.toHaveBeenCalled()
+      expect(escA).toHaveBeenCalledTimes(1)
+    } finally {
+      // Put it back so React's unmount can remove it.
+      parent.appendChild(bHost)
+    }
+  })
 })

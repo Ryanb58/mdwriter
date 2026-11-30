@@ -154,6 +154,13 @@ export function resolveShikiLanguage(lang: string | null | undefined): string | 
 }
 
 export const SHIKI_DARK_THEME = "github-dark"
+/**
+ * Lines at least this long are emitted as one uncoloured token instead of
+ * being tokenized. Shiki's grammars are roughly quadratic in line length (an
+ * unbroken 10,000-char line took ~7 s on the main thread), and every caller,
+ * including BlockNote code blocks, goes through `codeToTokens` below.
+ */
+export const SHIKI_MAX_LINE_LENGTH = 1_500
 export const SHIKI_LIGHT_THEME = "github-light"
 
 /**
@@ -235,6 +242,13 @@ async function createAppHighlighter(): Promise<AppHighlighter> {
     return opts
   }
 
+  /** Callers may lower the per-line cap but never lift or disable it. */
+  const capLineLength = <T extends { tokenizeMaxLineLength?: number }>(opts: T): T => {
+    const asked = opts.tokenizeMaxLineLength
+    const limit = asked && asked > 0 && asked < SHIKI_MAX_LINE_LENGTH ? asked : SHIKI_MAX_LINE_LENGTH
+    return { ...opts, tokenizeMaxLineLength: limit }
+  }
+
   return {
     ...core,
     ensureLanguage,
@@ -250,7 +264,7 @@ async function createAppHighlighter(): Promise<AppHighlighter> {
     // map them to plain text in the tokenizers below.
     getLoadedLanguages: () => [...core.getLoadedLanguages(), ...failed],
     codeToTokens: ((code: string, opts: Parameters<HighlighterCore["codeToTokens"]>[1]) =>
-      core.codeToTokens(code, plainIfUnavailable(opts))) as HighlighterCore["codeToTokens"],
+      core.codeToTokens(code, capLineLength(plainIfUnavailable(opts)))) as HighlighterCore["codeToTokens"],
   }
 }
 

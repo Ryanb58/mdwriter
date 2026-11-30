@@ -11,6 +11,7 @@ import {
   resolveShikiLanguage,
   __resetShikiHighlighterForTests,
   SUPPORTED_CODE_LANGUAGES,
+  SHIKI_MAX_LINE_LENGTH,
 } from "../shikiHighlighter"
 
 describe("resolveShikiLanguage", () => {
@@ -104,5 +105,36 @@ describe("getShikiHighlighter", () => {
       "--shiki-dark": expect.any(String),
       "--shiki-light": expect.any(String),
     })
+  })
+
+  // SHIKI-F1: BlockNote code blocks go through this wrapper too, so an
+  // unbroken huge line must not reach the (quadratic) tokenizer.
+  it("emits over-long lines as one plain token instead of tokenizing them", async () => {
+    const hl = await getShikiHighlighter()
+    await hl.ensureLanguage("typescript")
+    const long = "a".repeat(10_000)
+    const t0 = performance.now()
+    const { tokens } = hl.codeToTokens(`const x = 1\n${long}\nconst y = 2`, {
+      lang: "typescript",
+      themes: { dark: "github-dark", light: "github-light" },
+      defaultColor: false,
+    })
+    expect(performance.now() - t0).toBeLessThan(500)
+    expect(tokens).toHaveLength(3)
+    expect(tokens[1]).toHaveLength(1)
+    expect(tokens[1][0].content).toBe(long)
+    // Short lines around it are still coloured.
+    expect(tokens[0].length).toBeGreaterThan(1)
+    expect(tokens[2].length).toBeGreaterThan(1)
+  })
+
+  it("callers can't lift or disable the line-length cap", async () => {
+    const hl = await getShikiHighlighter()
+    await hl.ensureLanguage("typescript")
+    const long = "a".repeat(SHIKI_MAX_LINE_LENGTH)
+    for (const tokenizeMaxLineLength of [0, 1_000_000, undefined]) {
+      const { tokens } = hl.codeToTokens(long, { lang: "typescript", theme: "github-dark", tokenizeMaxLineLength })
+      expect(tokens[0]).toEqual([expect.objectContaining({ content: long })])
+    }
   })
 })

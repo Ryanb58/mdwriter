@@ -25,9 +25,16 @@ import {
  *   the code has stopped changing for `SETTLE_MS` (e.g. the fence closed or
  *   the turn ended). Meanwhile the previous tokens render and the newly
  *   streamed tail is appended as plain text.
+ * - Shiki's tokenizer is roughly quadratic in line length (one unbroken
+ *   10,000-char line took ~7 s), so a block with any line over
+ *   `MAX_HIGHLIGHT_LINE_LENGTH`, or more than `MAX_LONG_LINE_CHARS` in lines of
+ *   `LONG_LINE_LENGTH`+ chars, stays plain too.
  */
 export const MAX_HIGHLIGHT_LINES = 400
 export const MAX_HIGHLIGHT_CHARS = 30_000
+export const MAX_HIGHLIGHT_LINE_LENGTH = 1_500
+export const LONG_LINE_LENGTH = 500
+export const MAX_LONG_LINE_CHARS = 6_000
 export const SETTLE_MS = 250
 
 export function ShikiCode({
@@ -107,13 +114,20 @@ export function ShikiCode({
   )
 }
 
-function exceedsHighlightCap(code: string): boolean {
+export function exceedsHighlightCap(code: string): boolean {
   if (code.length > MAX_HIGHLIGHT_CHARS) return true
-  let lines = 1
-  for (let i = code.indexOf("\n"); i !== -1; i = code.indexOf("\n", i + 1)) {
-    if (++lines > MAX_HIGHLIGHT_LINES) return true
+  let lines = 0
+  let longChars = 0
+  // One indexOf pass over the newlines; no split, no per-line strings.
+  for (let start = 0; ; ) {
+    const nl = code.indexOf("\n", start)
+    const end = nl === -1 ? code.length : nl
+    const len = end - start
+    if (++lines > MAX_HIGHLIGHT_LINES || len > MAX_HIGHLIGHT_LINE_LENGTH) return true
+    if (len >= LONG_LINE_LENGTH && (longChars += len) > MAX_LONG_LINE_CHARS) return true
+    if (nl === -1) return false
+    start = nl + 1
   }
-  return false
 }
 
 function tokensText(tokens: ThemedToken[][]): string {

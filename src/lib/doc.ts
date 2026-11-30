@@ -293,8 +293,11 @@ const NON_STRING_PLAIN_RE = new RegExp(
   ].join("|"),
 )
 
-const YAML_UNSAFE_UNICODE_RE = /[\u0080-\u009f\u2028\u2029]/
-const YAML_UNSAFE_UNICODE_GLOBAL_RE = /[\u0080-\u009f\u2028\u2029]/g
+// DEL (U+007F), the C1 controls, U+2028/U+2029 and the U+FFFE/U+FFFF
+// non-characters: JSON.stringify leaves them raw, and YAML readers reject
+// them (PyYAML refuses the whole document) or read them as line breaks.
+const YAML_UNSAFE_UNICODE_RE = /[\u007f-\u009f\u2028\u2029\ufffe\uffff]/
+const YAML_UNSAFE_UNICODE_GLOBAL_RE = /[\u007f-\u009f\u2028\u2029\ufffe\uffff]/g
 
 /**
  * A finite number as plain decimal digits — never exponent notation, which
@@ -345,7 +348,7 @@ export function yamlScalar(v: unknown): string {
       YAML_UNSAFE_UNICODE_RE.test(v) ||
       NON_STRING_PLAIN_RE.test(v)
     ) {
-      // JSON.stringify leaves U+0080–U+009F and U+2028/U+2029 raw; escape
+      // JSON.stringify leaves U+007F–U+009F, U+2028/U+2029 and U+FFFE/U+FFFF raw; escape
       // them as `\uXXXX`, which both YAML and `parseScalar`'s JSON.parse
       // decode back to the identical character.
       return JSON.stringify(v).replace(

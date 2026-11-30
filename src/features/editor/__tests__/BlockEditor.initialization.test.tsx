@@ -117,11 +117,11 @@ vi.mock("../../../lib/toast", () => ({
 vi.mock("@blocknote/mantine", async () => {
   const React = await import("react")
   return {
-    BlockNoteView: ({ onChange, children }: { onChange: () => Promise<void>; children?: unknown }) => {
+    BlockNoteView: ({ onChange, children, editable }: { onChange: () => Promise<void>; children?: unknown; editable?: boolean }) => {
       harness.onChange = onChange
       return React.createElement(
         "div",
-        { "data-id": "title" },
+        { "data-id": "title", "data-testid": "bn-view", "data-editable": String(editable !== false) },
         "Title",
         React.createElement("input", { "aria-label": "Link URL" }),
         children as never,
@@ -870,6 +870,88 @@ describe("BlockEditor initialization", () => {
       nodeProcess.off("unhandledRejection", onUnhandled)
       consoleError.mockRestore()
     }
+  })
+
+  // S17-F1: after a failed hydration nothing typed is ever saved, so the user
+  // must be told (once) and the editor locked instead of silently eating edits.
+  describe("hydration failure feedback (S17-F1)", () => {
+    const LOAD_FAILED = "Couldn't load this note in block mode — switch to raw to edit it."
+    const editableAttr = (view: ReturnType<typeof render>) =>
+      view.getByTestId("bn-view").getAttribute("data-editable")
+    const settle = () =>
+      act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 30))
+      })
+
+    it("toasts once and locks the editor when parsing fails", async () => {
+      harness.editor.tryParseMarkdownToBlocks.mockRejectedValue(new Error("bad md"))
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {})
+      try {
+        const view = render(
+          <BlockEditor initialMarkdown="# Title" onChangeMarkdown={vi.fn()} docKey="/vault/title.md#2" />,
+        )
+        await waitFor(() => expect(harness.showToast).toHaveBeenCalledTimes(1))
+        await settle()
+        expect(harness.showToast).toHaveBeenCalledTimes(1)
+        expect(harness.showToast).toHaveBeenCalledWith(LOAD_FAILED, { kind: "error" })
+        expect(editableAttr(view)).toBe("false")
+      } finally {
+        consoleError.mockRestore()
+      }
+    })
+
+    it("toasts once and locks the editor when replaceBlocks throws, still never exporting", async () => {
+      harness.editor.replaceBlocks.mockImplementation(() => {
+        throw new Error("invalid block")
+      })
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {})
+      const onChangeMarkdown = vi.fn()
+      try {
+        const view = render(
+          <BlockEditor initialMarkdown="# Title" onChangeMarkdown={onChangeMarkdown} docKey="/vault/title.md#2" />,
+        )
+        await waitFor(() => expect(harness.showToast).toHaveBeenCalledTimes(1))
+        await settle()
+        expect(harness.showToast).toHaveBeenCalledTimes(1)
+        expect(harness.showToast).toHaveBeenCalledWith(LOAD_FAILED, { kind: "error" })
+        expect(editableAttr(view)).toBe("false")
+        act(() => {
+          void harness.onChange?.()
+        })
+        flushPendingBlockExports()
+        expect(onChangeMarkdown).not.toHaveBeenCalled()
+      } finally {
+        consoleError.mockRestore()
+      }
+    })
+
+    it("does not toast and stays editable on a successful load", async () => {
+      const view = render(
+        <BlockEditor initialMarkdown="# Title" onChangeMarkdown={vi.fn()} docKey="/vault/title.md#2" />,
+      )
+      await waitFor(() => expect(harness.editor.replaceBlocks).toHaveBeenCalledTimes(1))
+      await settle()
+      expect(harness.showToast).not.toHaveBeenCalled()
+      expect(editableAttr(view)).toBe("true")
+    })
+
+    it("a later successful load of the next note unlocks the editor", async () => {
+      harness.editor.tryParseMarkdownToBlocks.mockRejectedValueOnce(new Error("bad md"))
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {})
+      try {
+        const view = render(
+          <BlockEditor initialMarkdown="# Bad" onChangeMarkdown={vi.fn()} docKey="/vault/bad.md#1" />,
+        )
+        await waitFor(() => expect(editableAttr(view)).toBe("false"))
+        view.rerender(
+          <BlockEditor initialMarkdown="# Title" onChangeMarkdown={vi.fn()} docKey="/vault/title.md#1" />,
+        )
+        await waitFor(() => expect(editableAttr(view)).toBe("true"))
+        expect(harness.showToast).toHaveBeenCalledTimes(1)
+      } finally {
+        consoleError.mockRestore()
+      }
+    })
   })
 
   describe("[[ note fetch per popup session (1B8)", () => {

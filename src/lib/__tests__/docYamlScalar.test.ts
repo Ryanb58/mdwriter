@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 import {
   formatYamlNumber,
   getFrontmatterValues,
+  parseDoc,
   setFrontmatterField,
   validatePropertyKey,
   yamlScalar,
@@ -56,6 +57,24 @@ describe("yamlScalar numbers and Unicode separators (4.C2)", () => {
       const text = setFrontmatterField("---\nother: 1\n---\n\nbody", "k", v)
       expect(getFrontmatterValues(text)).toEqual({ other: 1, k: v })
       expect(getFrontmatterValues(setFrontmatterField("body", "k", [v, "z"]))).toEqual({ k: [v, "z"] })
+    },
+  )
+
+  // C2-F1: DEL was quoted but left raw, and PyYAML rejected the whole
+  // frontmatter ("special characters are not allowed"). Same for U+FFFE/U+FFFF.
+  it.each(["a\u007fb", "\u007f", "x\ufffey", "x\uffffy", "\u007f\u0080\u009f"])(
+    "escapes non-printable %j and round-trips through parseDoc",
+    (v) => {
+      const out = yamlScalar(v)
+      expect(out.startsWith('"')).toBe(true)
+      expect(out).not.toMatch(/[\u007f-\u009f\ufffe\uffff]/)
+      expect(JSON.parse(out)).toBe(v)
+      const text = setFrontmatterField("---\nother: 1\n---\n\nbody", "k", v)
+      expect(text).not.toMatch(/[\u007f-\u009f\ufffe\uffff]/)
+      const parsed = parseDoc(text)
+      expect(parsed.parseError).toBeNull()
+      expect(parsed.values).toEqual({ other: 1, k: v })
+      expect(parseDoc(setFrontmatterField("body", "k", [v, "z"])).values).toEqual({ k: [v, "z"] })
     },
   )
 })

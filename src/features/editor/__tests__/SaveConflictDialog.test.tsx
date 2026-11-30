@@ -158,4 +158,12 @@ describe("SaveConflictDialog", () => {
     release()
     await waitFor(() => expect(overwrite).toBeEnabled())
   })
+
+  it("puts initial focus on the safe Keep editing action, not Overwrite (4.C1)", () => {
+    useStore.getState().setSaveConflict(CONFLICT)
+    render(<SaveConflictDialog />)
+
+    expect(screen.getByRole("button", { name: "Keep editing" })).toHaveFocus()
+    expect(screen.getByRole("button", { name: "Overwrite with mine" })).not.toHaveFocus()
+  })
 })

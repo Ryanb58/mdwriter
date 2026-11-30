@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from "react"
+import { lazy, memo, Suspense, useCallback, useDeferredValue, useMemo, useRef, useState } from "react"
 import { useStore } from "../../lib/store"
 import { useOpenFile } from "./useOpenFile"
 import { useAutoSave } from "./useAutoSave"
@@ -6,7 +6,7 @@ import { useEditorMode } from "./useEditorMode"
 import { useAutoRename } from "./useAutoRename"
 import { renameOpenDoc } from "./renameOpenDoc"
 import { buildBreadcrumbTrail, type BreadcrumbFolder } from "./breadcrumbTrail"
-import { getBody, setBody } from "../../lib/doc"
+import { countWords, findFrontmatterEnd, getBody, setBody } from "../../lib/doc"
 import { TextAa, Code, NotePencil, FolderOpen, MagnifyingGlass } from "@phosphor-icons/react"
 import { openPalette } from "../palette/openPalette"
 import { createNewFile } from "../tree/useTreeActions"
@@ -21,28 +21,29 @@ import { documentRenderKey } from "./documentRenderKey"
 // the first-paint critical path — the app shell renders in the small main
 // chunk, then App warms this import up immediately after mount so the editor
 // is ready by the time a document opens.
+//
+// Memoized (1B5): the editors only need to re-render when their own props
+// change, not whenever the pane does. Their callbacks below are stable.
 const BlockEditor = lazy(() =>
-  import("./BlockEditor").then((m) => ({ default: m.BlockEditor })),
+  import("./BlockEditor").then((m) => ({ default: memo(m.BlockEditor) })),
 )
 
 // CodeMirror only loads when the user enters raw mode.
 const RawEditor = lazy(() =>
-  import("./RawEditor").then((m) => ({ default: m.RawEditor })),
+  import("./RawEditor").then((m) => ({ default: memo(m.RawEditor) })),
 )
-
-function wordCount(s: string): number {
-  return s.split(/\s+/).filter(Boolean).length
-}
 
 export function EditorPane() {
   const { retry } = useOpenFile()
   useAutoSave()
   useAutoRename()
   const { requestMode } = useEditorMode()
-  const doc = useStore((s) => s.openDoc)
+  // Narrow selectors (1B5): the pane itself depends on the document's
+  // identity, never its text, so typing does not re-render it. The text
+  // consumers (word count, editor hosts) subscribe on their own below.
+  const docPath = useStore((s) => s.openDoc?.path ?? null)
   const docRev = useStore((s) => s.docRev)
   const editorView = useStore((s) => s.editorMode)
-  const editOpenDoc = useStore((s) => s.editOpenDoc)
   const loadError = useStore((s) => s.loadError)
   const rootPath = useStore((s) => s.rootPath)
   const focusMode = useStore((s) => s.focusMode)
@@ -55,11 +56,11 @@ export function EditorPane() {
     )
   }
 
-  if (!doc) return <EmptyEditorState />
+  if (docPath === null) return <EmptyEditorState />
 
   // Breadcrumb: vault name → ...subdirs → filename. Subdir segments are
   // clickable — they reveal the folder in the tree sidebar.
-  const { vaultName, folders, fileName } = buildBreadcrumbTrail(rootPath, doc.path)
+  const { vaultName, folders, fileName } = buildBreadcrumbTrail(rootPath, docPath)
 
   // Switch to a target mode without toggling. Both modes are pure views
   // over the same `doc.text` — toggling is just a renderer swap, no
@@ -75,7 +76,7 @@ export function EditorPane() {
           <EditableFileName fileName={fileName} />
         </div>
         <div className="flex items-center gap-3 flex-none">
-          <span className="text-[11px] text-text-subtle">{wordCount(getBody(doc.text))} words</span>
+          <WordCount />
           <ModeSegmented mode={editorView} onBlock={setBlock} onRaw={setRaw} />
         </div>
       </div>
@@ -94,39 +95,77 @@ export function EditorPane() {
           // Empty fallback (not a spinner): the chunk is usually warm by the
           // time a doc opens, so any flash would just be visual noise.
           <Suspense fallback={<div className="h-full" />}>
-          <BlockEditor
-            key={docRev}
-            docKey={documentRenderKey(docRev)}
-            initialMarkdown={getBody(doc.text)}
-            onChangeMarkdown={(body) => {
-              const state = useStore.getState()
-              const cur = state.openDoc
-              // BlockNote's markdown export is asynchronous. If this editor
-              // was replaced while it awaited serialization, its result
-              // belongs to the previous buffer and must not touch the newly
-              // opened note. Renames intentionally keep the same revision.
-              if (!cur || state.docRev !== docRev) return
-              // Idempotent emit guard: BlockNote re-fires onChange after
-              // its own renders even when the resulting markdown is
-              // byte-identical. Suppress the patch entirely so we don't
-              // mark the doc dirty and trigger a no-op save loop.
-              if (getBody(cur.text) === body) return
-              editOpenDoc(setBody(cur.text, body))
-            }}
-          />
+            <BlockEditorHost key={docRev} docRev={docRev} />
           </Suspense>
         ) : (
           <Suspense fallback={<div className="p-4 text-text-subtle text-sm">Loading raw editor…</div>}>
-            <RawEditor
-              key={docRev}
-              value={doc.text}
-              onChange={editOpenDoc}
-            />
+            <RawEditorHost key={docRev} />
           </Suspense>
         )}
       </div>
     </div>
   )
+}
+
+/**
+ * Word count of the body, off the typing path: subscribes to the text by
+ * itself (so the pane doesn't), counts at deferred priority, and counts in
+ * place from the end of the frontmatter without slicing or splitting.
+ */
+function WordCount() {
+  const text = useStore((s) => s.openDoc?.text ?? "")
+  const deferred = useDeferredValue(text)
+  const words = useMemo(() => countWords(deferred, findFrontmatterEnd(deferred)), [deferred])
+  return <span className="text-[11px] text-text-subtle">{words} words</span>
+}
+
+/**
+ * Feeds the block editor. `initialMarkdown` only matters when the editor
+ * (re)initializes — BlockEditor ignores later changes for the same `docKey` —
+ * so the body this editor itself just emitted is not passed back down. That
+ * keeps the memoized editor's props stable while typing; any *other* change
+ * to the body (an external write that did not bump `docRev`) still flows
+ * through exactly as before.
+ */
+function BlockEditorHost({ docRev }: { docRev: number }) {
+  const text = useStore((s) => s.openDoc?.text ?? "")
+  const body = getBody(text)
+  const emitted = useRef<string | null>(null)
+  const shown = useRef(body)
+  if (body !== shown.current && body !== emitted.current) shown.current = body
+
+  const onChangeMarkdown = useCallback((next: string) => {
+    const state = useStore.getState()
+    const cur = state.openDoc
+    // BlockNote's markdown export is asynchronous. If this editor
+    // was replaced while it awaited serialization, its result
+    // belongs to the previous buffer and must not touch the newly
+    // opened note. Renames intentionally keep the same revision.
+    if (!cur || state.docRev !== docRev) return
+    // Idempotent emit guard: BlockNote re-fires onChange after
+    // its own renders even when the resulting markdown is
+    // byte-identical. Suppress the patch entirely so we don't
+    // mark the doc dirty and trigger a no-op save loop.
+    if (getBody(cur.text) === next) return
+    emitted.current = next
+    state.editOpenDoc(setBody(cur.text, next))
+  }, [docRev])
+
+  const docKey = useMemo(() => documentRenderKey(docRev), [docRev])
+  return (
+    <BlockEditor
+      docKey={docKey}
+      initialMarkdown={shown.current}
+      onChangeMarkdown={onChangeMarkdown}
+    />
+  )
+}
+
+/** Feeds the raw editor the live text; `editOpenDoc` is a stable store action. */
+function RawEditorHost() {
+  const text = useStore((s) => s.openDoc?.text ?? "")
+  const editOpenDoc = useStore((s) => s.editOpenDoc)
+  return <RawEditor value={text} onChange={editOpenDoc} />
 }
 
 function EmptyEditorState() {

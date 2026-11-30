@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { CaretDown, CaretUp, X } from "@phosphor-icons/react"
+import { useShallow } from "zustand/react/shallow"
 import { useStore, type PendingScroll } from "../../lib/store"
 import { findRanges, wrapIndex } from "./findInText"
 import { findRenderedBlockMatches } from "./blockTextSearch"
@@ -17,7 +18,11 @@ export function FindBar() {
   const hasJumped = useRef(false)
   const requestId = useRef(0)
 
-  const doc = useStore((state) => state.openDoc)
+  // Narrow (1B5): path always, text only while raw matches need it, so block-
+  // mode typing doesn't re-render the bar on every keystroke.
+  const doc = useStore(useShallow((state) => state.openDoc
+    ? { path: state.openDoc.path, text: state.editorMode === "raw" ? state.openDoc.text : "" }
+    : null))
   const docRev = useStore((state) => state.docRev)
   const editorMode = useStore((state) => state.editorMode)
   const blockTextIndex = useStore((state) => state.blockTextIndex)

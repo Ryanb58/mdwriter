@@ -11,7 +11,12 @@ function formatTime(ts: number | null): string {
 }
 
 export function StatusBar() {
-  const doc = useStore((s) => s.openDoc)
+  // Narrow selectors (1B5): only the save lifecycle fields, so typing (which
+  // replaces `openDoc` on every keystroke) re-renders this bar only when the
+  // status itself flips.
+  const saveStatus = useStore((s) => s.openDoc?.saveStatus ?? null)
+  const saveError = useStore((s) => s.openDoc?.saveError ?? null)
+  const savedAt = useStore((s) => s.openDoc?.savedAt ?? null)
   const setSettingsOpen = useStore((s) => s.setSettingsOpen)
 
   return (
@@ -20,17 +25,17 @@ export function StatusBar() {
         <VaultPicker />
       </div>
       <div className="flex items-center gap-3">
-        {doc?.saveStatus === "queued" && (
+        {saveStatus === "queued" && (
           <span className="text-warning">Unsaved</span>
         )}
-        {doc?.saveStatus === "saving" && (
+        {saveStatus === "saving" && (
           <span className="flex items-center gap-1 text-warning">
             <CircleNotch size={10} className="animate-spin" data-testid="save-spinner" />
             <span>Saving…</span>
           </span>
         )}
-        {doc?.saveStatus === "error" && (
-          <span className="flex items-center gap-1.5 text-danger" title={doc.saveError ?? undefined}>
+        {saveStatus === "error" && (
+          <span className="flex items-center gap-1.5 text-danger" title={saveError ?? undefined}>
             <span>Save failed</span>
             <button
               type="button"
@@ -45,8 +50,8 @@ export function StatusBar() {
         {/* A conflict is not retryable — the same bytes against the same disk
             fail the same way — so this reopens the decision instead. It is the
             only way back to the dialog once "Keep editing" set it aside. */}
-        {doc?.saveStatus === "conflict" && (
-          <span className="flex items-center gap-1.5 text-danger" title={doc.saveError ?? undefined}>
+        {saveStatus === "conflict" && (
+          <span className="flex items-center gap-1.5 text-danger" title={saveError ?? undefined}>
             <span>Changed on disk</span>
             <button
               type="button"
@@ -58,10 +63,10 @@ export function StatusBar() {
             </button>
           </span>
         )}
-        {doc?.saveStatus === "clean" && doc.savedAt && (
+        {saveStatus === "clean" && savedAt && (
           <span className="flex items-center gap-1">
             <Check size={10} weight="bold" />
-            <span>Saved {formatTime(doc.savedAt)}</span>
+            <span>Saved {formatTime(savedAt)}</span>
           </span>
         )}
         <AgentPicker placement="above" variant="compact" />

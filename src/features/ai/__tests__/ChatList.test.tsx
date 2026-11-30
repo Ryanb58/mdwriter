@@ -166,6 +166,36 @@ describe("ChatList keyboard + ARIA (5.4-i)", () => {
     expect(useStore.getState().chats.a).toBeDefined()
   })
 
+  // CL-F1: the confirm dialog renders outside the dropdown, so a real mouse
+  // click on it (mousedown first) used to count as an outside click: the menu
+  // closed and focus fell to <body>.
+  function mouseClick(el: HTMLElement) {
+    fireEvent.mouseDown(el)
+    fireEvent.mouseUp(el)
+    fireEvent.click(el)
+  }
+
+  it.each([
+    ["Delete", ["a", "b"]],
+    ["Cancel", ["a", "b", "c"]],
+  ])("a mouse click on %s in the confirmation keeps the menu open and focus in it", async (label, remaining) => {
+    const { list } = openMenuWithModals()
+    fireEvent.keyDown(list, { key: "End" })
+    fireEvent.keyDown(list, { key: "Delete" })
+    const dialog = await screen.findByRole("dialog")
+    await act(async () => {
+      mouseClick(within(dialog).getByRole("button", { name: label }))
+    })
+    expect(Object.keys(useStore.getState().chats).sort()).toEqual(remaining)
+    expect(screen.queryByRole("dialog")).toBeNull()
+    const listAfter = screen.getByRole("listbox", { name: "Chats" })
+    expect(document.activeElement).toBe(listAfter)
+
+    // Once the dialog is gone, an outside mousedown closes the menu again.
+    fireEvent.mouseDown(document.body)
+    expect(screen.queryByRole("listbox")).toBeNull()
+  })
+
   it("Backspace is not a delete shortcut", () => {
     const { list } = openMenuWithModals()
     fireEvent.keyDown(list, { key: "Backspace" })

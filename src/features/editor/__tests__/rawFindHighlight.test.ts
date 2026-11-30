@@ -1,5 +1,6 @@
 import { EditorState } from "@codemirror/state"
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
+import { markFindTarget, useFindState } from "../findState"
 import {
   applyRawFindHighlight,
   rawFindHighlightField,
@@ -54,6 +55,10 @@ describe("raw find highlight state", () => {
 })
 
 describe("applyRawFindHighlight", () => {
+  beforeEach(() => {
+    useFindState.setState({ open: false, lastTarget: null })
+  })
+
   it("scrolls and decorates without moving selection or focusing the editor", () => {
     const dispatch = vi.fn()
     const focus = vi.fn()
@@ -85,5 +90,27 @@ describe("applyRawFindHighlight", () => {
 
     expect(dispatch).toHaveBeenCalledTimes(1)
     expect(dispatch.mock.calls[0][0].effects).not.toBeInstanceOf(Array)
+  })
+
+  it("does not scroll a refresh target recorded as non-navigation (4.C3)", () => {
+    const dispatch = vi.fn()
+    const view = { state: { doc: { length: 20 } }, dispatch }
+
+    markFindTarget(41, false)
+    applyRawFindHighlight(view as never, { from: 10, to: 14 })
+    expect(dispatch.mock.calls[0][0].effects).toHaveLength(1)
+
+    markFindTarget(42, true)
+    applyRawFindHighlight(view as never, { from: 10, to: 14 })
+    expect(dispatch.mock.calls[1][0].effects).toHaveLength(2)
+  })
+
+  it("lets an explicit scroll flag override the recorded intent", () => {
+    const dispatch = vi.fn()
+    const view = { state: { doc: { length: 20 } }, dispatch }
+
+    markFindTarget(43, true)
+    applyRawFindHighlight(view as never, { from: 10, to: 14, scroll: false })
+    expect(dispatch.mock.calls[0][0].effects).toHaveLength(1)
   })
 })

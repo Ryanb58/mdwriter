@@ -1,7 +1,15 @@
 import { StateEffect, StateField } from "@codemirror/state"
 import { Decoration, EditorView, type DecorationSet } from "@codemirror/view"
+import { findTargetShouldScroll } from "./findState"
 
 export type RawFindRange = { from: number; to: number }
+
+/**
+ * `scroll` overrides the recorded Find intent. When omitted, the intent the
+ * FindBar recorded for the latest published target decides: explicit
+ * navigation scrolls, a refresh after a document edit does not.
+ */
+export type RawFindHighlightRequest = RawFindRange & { scroll?: boolean }
 
 /** A null payload clears the active in-note Find decoration. */
 export const setRawFindHighlight = StateEffect.define<RawFindRange | null>()
@@ -38,18 +46,19 @@ export const rawFindHighlightTheme = EditorView.baseTheme({
  */
 export function applyRawFindHighlight(
   view: EditorView,
-  range: RawFindRange | null,
+  range: RawFindHighlightRequest | null,
 ): void {
   const valid = isValidRange(range, view.state.doc.length) ? range : null
   if (!valid) {
     view.dispatch({ effects: setRawFindHighlight.of(null) })
     return
   }
+  const highlight = setRawFindHighlight.of({ from: valid.from, to: valid.to })
+  const scroll = valid.scroll ?? findTargetShouldScroll()
   view.dispatch({
-    effects: [
-      setRawFindHighlight.of(valid),
-      EditorView.scrollIntoView(valid.from, { y: "center" }),
-    ],
+    effects: scroll
+      ? [highlight, EditorView.scrollIntoView(valid.from, { y: "center" })]
+      : [highlight],
   })
 }
 

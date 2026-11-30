@@ -5,18 +5,86 @@ import { useStore, type PendingScroll } from "../../lib/store"
 import { findRanges, wrapIndex } from "./findInText"
 import { findRenderedBlockMatches } from "./blockTextSearch"
 import { documentRenderKey } from "./documentRenderKey"
+import { markFindTarget, useFindState } from "./findState"
 
 const QUERY_DEBOUNCE_MS = 150
 
 /** In-note Find uses exact ranges from whichever editor is currently visible. */
 export function FindBar() {
-  const [open, setOpen] = useState(false)
+  const open = useFindState((state) => state.open)
+  const setOpen = useFindState((state) => state.setOpen)
   const [query, setQuery] = useState("")
-  const [idx, setIdx] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
+  // Monotonic across open/close cycles so a reopened bar never reuses ids.
+  const requestId = useRef(0)
+  const hasDoc = useStore((state) => state.openDoc !== null)
+
+  // Cmd/Ctrl+F opens or re-focuses the bar without pulling focus into either
+  // editor. Editor-specific target handling also leaves this input focused.
+  // This listener stays mounted while the match logic below does not.
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) return
+      if (event.key !== "f" && event.key !== "F") return
+      if (event.defaultPrevented || document.querySelector('[aria-modal="true"]')) return
+      const target = event.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA") &&
+        !target.closest("[data-find-bar]")
+      ) {
+        return
+      }
+      event.preventDefault()
+      setOpen(true)
+      requestAnimationFrame(() => {
+        inputRef.current?.focus()
+        inputRef.current?.select()
+      })
+    }
+    document.addEventListener("keydown", onKey)
+    return () => document.removeEventListener("keydown", onKey)
+  }, [setOpen])
+
+  // FindBar normally stays mounted, but a surrounding editor teardown should
+  // not leave an exact decoration alive in session state, nor leave the
+  // shared flag claiming Find is open.
+  useEffect(() => () => {
+    clearExactFindTarget()
+    useFindState.getState().setOpen(false)
+  }, [])
+
+  // Match computation (and its store subscriptions to text / the block
+  // index) only exists while the bar is visible (1B6).
+  if (!open || !hasDoc) return null
+
+  return (
+    <OpenFindBar
+      query={query}
+      setQuery={setQuery}
+      inputRef={inputRef}
+      requestId={requestId}
+      onClose={() => setOpen(false)}
+    />
+  )
+}
+
+function OpenFindBar({
+  query,
+  setQuery,
+  inputRef,
+  requestId,
+  onClose,
+}: {
+  query: string
+  setQuery: (query: string) => void
+  inputRef: React.RefObject<HTMLInputElement | null>
+  requestId: React.MutableRefObject<number>
+  onClose: () => void
+}) {
+  const [idx, setIdx] = useState(0)
   const rootRef = useRef<HTMLDivElement>(null)
   const hasJumped = useRef(false)
-  const requestId = useRef(0)
 
   // Narrow (1B5): path always, text only while raw matches need it, so block-
   // mode typing doesn't re-render the bar on every keystroke.
@@ -81,36 +149,20 @@ export function FindBar() {
     if (!target) return
     setIdx(next)
     hasJumped.current = true
+    publishTarget(target, true)
+  }
+  // Explicit navigation (query debounce, Enter/arrows, next/prev) scrolls the
+  // match into view; a geometry refresh after a document edit must not yank
+  // the viewport back to it (4.C3). Intent is recorded before publishing so
+  // the editor reading the target sees the matching flag.
+  function publishTarget(target: PendingScroll, scroll: boolean) {
+    if (target.kind === "find-raw" || target.kind === "find-block") {
+      markFindTarget(target.requestId, scroll)
+    }
     setPendingScroll(target)
   }
   const jumpRef = useRef(jump)
   jumpRef.current = jump
-
-  // Cmd/Ctrl+F opens or re-focuses the bar without pulling focus into either
-  // editor. Editor-specific target handling also leaves this input focused.
-  useEffect(() => {
-    function onKey(event: KeyboardEvent) {
-      if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) return
-      if (event.key !== "f" && event.key !== "F") return
-      if (event.defaultPrevented || document.querySelector('[aria-modal="true"]')) return
-      const target = event.target as HTMLElement | null
-      if (
-        target &&
-        (target.tagName === "INPUT" || target.tagName === "TEXTAREA") &&
-        !target.closest("[data-find-bar]")
-      ) {
-        return
-      }
-      event.preventDefault()
-      setOpen(true)
-      requestAnimationFrame(() => {
-        inputRef.current?.focus()
-        inputRef.current?.select()
-      })
-    }
-    document.addEventListener("keydown", onKey)
-    return () => document.removeEventListener("keydown", onKey)
-  }, [])
 
   // A new query, note, mode, or freshly-published BlockNote index starts at
   // the first match. The short delay keeps typing responsive.
@@ -118,17 +170,17 @@ export function FindBar() {
     setIdx(0)
     hasJumped.current = false
     clearExactFindTarget()
-    if (!open || !query) return
+    if (!query) return
     const timer = window.setTimeout(() => {
       if (!hasJumped.current) jumpRef.current(0)
     }, QUERY_DEBOUNCE_MS)
     return () => window.clearTimeout(timer)
-  }, [query, open, domainKey])
+  }, [query, domainKey])
 
   // Local edits can remove earlier matches or shift the active exact range.
   // Clamp derived state and refresh only after this query has already jumped.
   useEffect(() => {
-    if (!open || !query || !hasJumped.current) return
+    if (!query || !hasJumped.current) return
     if (total === 0) {
       setIdx(0)
       clearExactFindTarget()
@@ -143,25 +195,14 @@ export function FindBar() {
     // host-owned geometry overlays, so every newly-published rendered index
     // must redraw even when the semantic block/range is unchanged.
     if (editorMode === "block" || !sameExactTarget(current, desired)) {
-      setPendingScroll(desired)
+      publishTarget(desired, false)
     }
-  }, [blockMatches, rawMatches, total, idx, open, query, editorMode])
-
-  // FindBar normally stays mounted, but a surrounding editor teardown should
-  // not leave an exact decoration alive in session state.
-  useEffect(() => () => clearExactFindTarget(), [])
-
-  function clearExactFindTarget() {
-    const pending = useStore.getState().pendingScroll
-    if (pending?.kind === "find-raw" || pending?.kind === "find-block") {
-      useStore.getState().setPendingScroll(null)
-    }
-  }
+  }, [blockMatches, rawMatches, total, idx, query, editorMode])
 
   function close() {
     const pane = rootRef.current?.parentElement
     clearExactFindTarget()
-    setOpen(false)
+    onClose()
     requestAnimationFrame(() => {
       pane?.querySelector<HTMLElement>('[contenteditable="true"]')?.focus()
     })
@@ -184,7 +225,7 @@ export function FindBar() {
     }
   }
 
-  if (!open || !doc) return null
+  if (!doc) return null
 
   return (
     <div
@@ -238,6 +279,13 @@ export function FindBar() {
       </button>
     </div>
   )
+}
+
+function clearExactFindTarget() {
+  const pending = useStore.getState().pendingScroll
+  if (pending?.kind === "find-raw" || pending?.kind === "find-block") {
+    useStore.getState().setPendingScroll(null)
+  }
 }
 
 function sameExactTarget(left: PendingScroll | null, right: PendingScroll): boolean {

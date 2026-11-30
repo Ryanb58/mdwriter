@@ -28,3 +28,35 @@ export function relativeTo(root: string, path: string): string {
   if (path.startsWith(prefix)) return path.slice(prefix.length)
   return path
 }
+
+/**
+ * True when `path` is `root` itself or a descendant of it, separated by `/`
+ * or `\`. A `root` that already ends in a separator (`/`, `C:\`) is used as
+ * the prefix as-is.
+ */
+export function pathIsWithin(path: string, root: string): boolean {
+  if (path === root) return true
+  if (root.endsWith("/") || root.endsWith("\\")) return path.startsWith(root)
+  return path.startsWith(`${root}/`) || path.startsWith(`${root}\\`)
+}
+
+/**
+ * Follow a rename of `from` to `to` for `path`: `to` when `path` is `from`,
+ * `to` + the remainder when `path` lives under `from`, or `null` when `path`
+ * is unrelated. Trailing separators on either root are honoured, so `/a/`
+ * remaps `/a/x` to `/b/x` rather than missing it (or producing `/b//x`).
+ *
+ * The single implementation shared by the store, the save coordinator and
+ * the open-document remapper — they must agree on which paths a rename moves.
+ */
+export function remapPath(path: string, from: string, to: string): string | null {
+  if (path === from) return to
+  for (const separator of ["/", "\\"]) {
+    const prefix = from.endsWith(separator) ? from : `${from}${separator}`
+    if (path.startsWith(prefix)) {
+      const targetPrefix = to.endsWith(separator) ? to : `${to}${separator}`
+      return `${targetPrefix}${path.slice(prefix.length)}`
+    }
+  }
+  return null
+}

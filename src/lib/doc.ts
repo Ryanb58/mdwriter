@@ -44,36 +44,107 @@ const FM_RE = /^---\n([\s\S]*?\n)---(?:\r?\n)?/
 // always starts with `---\n` so the YAML payload always begins at position 4.
 const YAML_CONTENT_START = 4
 
+type FrontmatterBounds = {
+  /** End (exclusive) of the YAML payload — `text.slice(YAML_CONTENT_START, yamlEnd)` is `FM_RE`'s group 1. */
+  yamlEnd: number
+  /** First body character: after the closing fence, its optional line break, and one more `\n`. */
+  bodyStart: number
+}
+
+/**
+ * Locate the frontmatter envelope without a regex over the whole document
+ * and without parsing any YAML. Exactly mirrors `FM_RE` followed by the
+ * single extra `\n` that `parseDoc` consumes:
+ *
+ * - the text starts with `---\n`;
+ * - the YAML group is the shortest run ending in `\n` that is followed by
+ *   `---`, i.e. the first `\n---` whose `\n` is at index ≥ 4;
+ * - after the closing `---`, an optional `\r\n` or `\n`, then one more `\n`.
+ */
+function frontmatterBounds(text: string): FrontmatterBounds | null {
+  if (!text.startsWith("---\n")) return null
+  const close = text.indexOf("\n---", YAML_CONTENT_START)
+  if (close < 0) return null
+  const yamlEnd = close + 1
+  let end = yamlEnd + 3
+  if (text.charCodeAt(end) === 13 /* \r */ && text.charCodeAt(end + 1) === 10) end += 2
+  else if (text.charCodeAt(end) === 10) end += 1
+  if (text.charCodeAt(end) === 10) end += 1
+  return { yamlEnd, bodyStart: end }
+}
+
+/**
+ * Index of the first body character — the end of the frontmatter region
+ * (`parseDoc(text).frontmatterRange.end`), or `0` when there is no
+ * frontmatter. A present envelope always ends at index ≥ 8, so `0` is
+ * unambiguous. Never parses YAML; cheap enough for every keystroke.
+ */
+export function findFrontmatterEnd(text: string): number {
+  return frontmatterBounds(text)?.bodyStart ?? 0
+}
+
 export function parseDoc(text: string): ParsedDoc {
-  const m = text.match(FM_RE)
-  if (!m) return { frontmatterRange: null, values: {}, body: text, parseError: null }
-  const matchEnd = m[0].length
+  const bounds = frontmatterBounds(text)
+  if (!bounds) return { frontmatterRange: null, values: {}, body: text, parseError: null }
   let values: Record<string, unknown> = {}
   let parseError: string | null = null
   try {
-    values = parseSimpleYaml(m[1])
+    values = parseSimpleYaml(text.slice(YAML_CONTENT_START, bounds.yamlEnd))
   } catch (e) {
     parseError = e instanceof Error ? e.message : String(e)
   }
-  // Consume one more newline after the closing fence so the body slice
-  // starts at the first real content character.
-  const bodyStart = text[matchEnd] === "\n" ? matchEnd + 1 : matchEnd
   return {
-    frontmatterRange: { start: 0, end: bodyStart },
+    frontmatterRange: { start: 0, end: bounds.bodyStart },
     values,
-    body: text.slice(bodyStart),
+    body: text.slice(bounds.bodyStart),
     parseError,
   }
 }
 
+/**
+ * Count whitespace-separated words in `text` starting at `from`, without
+ * allocating. Same answer as `text.slice(from).split(/\s+/).filter(Boolean).length`
+ * — "whitespace" is exactly JavaScript's `\s` set.
+ */
+export function countWords(text: string, from = 0): number {
+  let count = 0
+  let inWord = false
+  for (let index = from; index < text.length; index += 1) {
+    if (isJsWhitespace(text.charCodeAt(index))) {
+      inWord = false
+    } else if (!inWord) {
+      inWord = true
+      count += 1
+    }
+  }
+  return count
+}
+
+/** Membership in the regex `\s` class (ECMAScript WhiteSpace + LineTerminator). */
+function isJsWhitespace(code: number): boolean {
+  if (code <= 0x20) return code === 0x20 || (code >= 0x09 && code <= 0x0d)
+  if (code < 0xa0) return false
+  return (
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  )
+}
+
 export function getBody(text: string): string {
-  return parseDoc(text).body
+  return text.slice(findFrontmatterEnd(text))
 }
 
 export function setBody(text: string, body: string): string {
-  const r = parseDoc(text)
-  if (!r.frontmatterRange) return body
-  return text.slice(0, r.frontmatterRange.end) + body
+  const end = findFrontmatterEnd(text)
+  if (end === 0) return body
+  return text.slice(0, end) + body
 }
 
 export function getFrontmatterValues(text: string): Record<string, unknown> {
@@ -205,7 +276,9 @@ function formatYamlKv(key: string, value: unknown): string {
 
 function yamlScalar(v: unknown): string {
   if (typeof v === "string") {
-    if (/[:#\-]|^\s|\s$/.test(v)) return JSON.stringify(v)
+    // A leading quote would be read back as (the start of) a quoted scalar,
+    // so a value like `"` or `'x` must be written quoted to round-trip.
+    if (/[:#\-]|^\s|\s$|^["']/.test(v)) return JSON.stringify(v)
     return v
   }
   if (typeof v === "number" || typeof v === "boolean") return String(v)
@@ -278,8 +351,24 @@ function parseScalar(s: string): unknown {
   if (s === "false") return false
   if (/^-?\d+$/.test(s)) return parseInt(s, 10)
   if (/^-?\d+\.\d+$/.test(s)) return parseFloat(s)
-  if (s.startsWith('"') && s.endsWith('"')) return JSON.parse(s)
+  if (s.startsWith('"')) return parseDoubleQuoted(s)
   return s
+}
+
+/**
+ * A double-quoted scalar, optionally followed by a `# comment`. Text that is
+ * not a complete quoted scalar at all — a lone `"`, an unterminated quote, a
+ * quote followed by more value text — is kept as the raw string rather than
+ * thrown: a value the user is mid-way through typing must not flag the whole
+ * frontmatter as unparseable. A *complete* quoted scalar with an invalid
+ * escape (`"bad\q"`) is still a genuine structural error and still throws.
+ */
+function parseDoubleQuoted(s: string): unknown {
+  const quoted = /^"(?:[^"\\]|\\.)*"/.exec(s)
+  if (!quoted) return s
+  const rest = s.slice(quoted[0].length)
+  if (rest !== "" && !/^\s+#/.test(rest)) return s
+  return JSON.parse(quoted[0])
 }
 
 function deepEqual(a: unknown, b: unknown): boolean {

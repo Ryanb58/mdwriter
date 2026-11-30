@@ -362,4 +362,47 @@ describe("detectMarkdownRisks", () => {
   it("detects a link title after a nested-bracket label", () => {
     expect(codes('[outer [inner]](/docs "Title")')).toEqual(["link-title"])
   })
+
+  describe("UTF-16 offsets (emoji before a block)", () => {
+    const emoji = "\u{1F600}".repeat(12)
+
+    it("masks a fenced block that follows emoji, not a region shifted past it", () => {
+      // Code-point indexing drifted one slot per astral character, so the
+      // fence mask landed 12 characters late and left the fenced HTML visible.
+      expect(codes(`${emoji}\n\n\`\`\`\n<div>\n\`\`\`\n`)).toEqual([])
+    })
+
+    it("still sees constructs that sit right after a fence preceded by emoji", () => {
+      expect(codes(`${emoji}\n\`\`\`\ncode\n\`\`\`\n<!-- note -->`)).toEqual(["html-comment"])
+    })
+
+    it("masks indented code after emoji", () => {
+      expect(codes(`${emoji}\n\n    <div>\n`)).toEqual([])
+    })
+
+    it("masks raw HTML blocks after emoji so later prose is classified correctly", () => {
+      expect(codes(`${emoji}\n\n<div>\nblock\n</div>\n\nplain {a}`)).toEqual(["raw-html"])
+    })
+  })
+
+  describe("pathological input", () => {
+    const LIMIT_MS = 200
+    const SIZE = 50_000
+
+    it.each([
+      ["unmatched backticks", "` a "],
+      ["unmatched brackets", "[ a "],
+      ["unmatched braces", "{ a "],
+      ["mixed unmatched ` [ {", "` [ { x "],
+      ["escaped tags without closers", "\\<div> "],
+      ["long indented run", "     x\n"],
+      ["escaped display-math openers", "\\[ \\["],
+    ])("%s (50k chars) runs in under 200ms", (_name, unit) => {
+      const input = unit.repeat(Math.ceil(SIZE / unit.length)).slice(0, SIZE)
+      detectMarkdownRisks(input.slice(0, 1000)) // warm up the JIT
+      const started = performance.now()
+      detectMarkdownRisks(input)
+      expect(performance.now() - started).toBeLessThan(LIMIT_MS)
+    })
+  })
 })

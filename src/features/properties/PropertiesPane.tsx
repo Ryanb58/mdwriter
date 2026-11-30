@@ -1,8 +1,9 @@
-import { useState } from "react"
+import { useMemo, useState } from "react"
 import { useStore } from "../../lib/store"
 import { PropertyField } from "./PropertyField"
 import { Plus, Warning, X } from "@phosphor-icons/react"
 import {
+  findFrontmatterEnd,
   getFrontmatterValues,
   setFrontmatterField,
   renameFrontmatterField,
@@ -17,19 +18,29 @@ import {
  * separate sync step.
  */
 export function PropertiesPane() {
-  const doc = useStore((s) => s.openDoc)
+  // Narrow selectors (1B5): the frontmatter region (a string, compared by
+  // value) instead of the whole document, so body typing doesn't re-render
+  // the pane. Mutations read the live text at call time.
+  const hasDoc = useStore((s) => s.openDoc !== null)
+  const parseError = useStore((s) => s.openDoc?.parseError ?? null)
+  const frontmatter = useStore((s) =>
+    s.openDoc ? s.openDoc.text.slice(0, findFrontmatterEnd(s.openDoc.text)) : "",
+  )
   const loadError = useStore((s) => s.loadError)
   const editOpenDoc = useStore((s) => s.editOpenDoc)
   const mode = useStore((s) => s.editorMode)
   const [adding, setAdding] = useState(false)
+  // The prefix carries the whole frontmatter envelope, so parsing it yields
+  // the same values as parsing the full text.
+  const values = useMemo(() => getFrontmatterValues(frontmatter), [frontmatter])
 
   if (loadError) {
     return <PaneNotice>Resolve the file load error before editing properties.</PaneNotice>
   }
-  if (!doc) {
+  if (!hasDoc) {
     return <PaneNotice>No file open.</PaneNotice>
   }
-  if (doc.parseError) {
+  if (parseError) {
     return (
       <div className="px-4 py-4">
         <div className="flex items-start gap-2 rounded-md bg-danger/10 text-danger px-3 py-2.5 text-[12px] leading-relaxed">
@@ -51,25 +62,27 @@ export function PropertiesPane() {
     )
   }
 
-  const values = getFrontmatterValues(doc.text)
   const entries = Object.entries(values)
 
-  function applyText(nextText: string) {
-    editOpenDoc(nextText)
+  // Mutations splice the live document text, read at call time.
+  function applyEdit(mutate: (text: string) => string) {
+    const text = useStore.getState().openDoc?.text
+    if (text === undefined) return
+    editOpenDoc(mutate(text))
   }
   function setField(k: string, v: unknown) {
-    applyText(setFrontmatterField(doc!.text, k, v))
+    applyEdit((text) => setFrontmatterField(text, k, v))
   }
   function renameField(oldKey: string, newKey: string) {
-    applyText(renameFrontmatterField(doc!.text, oldKey, newKey))
+    applyEdit((text) => renameFrontmatterField(text, oldKey, newKey))
   }
   function removeField(k: string) {
-    applyText(removeFrontmatterField(doc!.text, k))
+    applyEdit((text) => removeFrontmatterField(text, k))
   }
   function addField(name: string, value: string) {
     const trimmed = name.trim()
     if (trimmed && !(trimmed in values)) {
-      applyText(setFrontmatterField(doc!.text, trimmed, value))
+      applyEdit((text) => setFrontmatterField(text, trimmed, value))
     }
     setAdding(false)
   }

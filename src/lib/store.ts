@@ -20,7 +20,14 @@ import type {
   AiPermissionRequest,
   AgentBusyDetail,
 } from "./ipc"
-import { analyzeDocument, type DocumentRisk } from "./documentAnalysis"
+import {
+  analyzeDocument,
+  fingerprintDocument,
+  preserveRisks,
+  type DocumentRisk,
+} from "./documentAnalysis"
+import { parseDoc } from "./doc"
+import { pathIsWithin, remapPath } from "./paths"
 
 export type EditorMode = "block" | "raw"
 
@@ -264,6 +271,13 @@ export type AppStore = {
     diskDigest?: string | null,
   ): void
   editOpenDoc(nextText: string): void
+  /**
+   * Bring `openDoc.markdownRisks` up to date with `openDoc.text` now.
+   * Local edits defer the risk scan (`RISK_ANALYSIS_DELAY_MS`); every gate
+   * that decides on risks calls this first, so it never reads a stale list.
+   * A no-op when nothing is pending.
+   */
+  flushMarkdownRisks(): void
   requestEditorMode(mode: EditorMode): "changed" | "blocked"
   overrideBlockModeForCurrentDoc(): void
   remapBlockModeOverride(from: string, to: string): void
@@ -490,17 +504,8 @@ function pickMostRecent(chats: Record<string, Chat>): string | null {
   return ids[0]
 }
 
-function remapPath(path: string, fromRoot: string, toRoot: string): string | null {
-  if (path === fromRoot) return toRoot
-  for (const sep of ["/", "\\"]) {
-    const prefix = fromRoot + sep
-    if (path.startsWith(prefix)) return toRoot + sep + path.slice(prefix.length)
-  }
-  return null
-}
-
 function isUnderAny(path: string, roots: readonly string[]): boolean {
-  return roots.some((root) => remapPath(path, root, root) !== null)
+  return roots.some((root) => pathIsWithin(path, root))
 }
 
 /**
@@ -666,6 +671,10 @@ export const persistedStorageForTests = persistedStorage
  */
 export function syncSharedPersistedState(): void {
   const disk = persistedStorage.readShared()
+  const patch = normalizeSharedPersisted(disk, useStore.getState())
+  // Nothing to adopt: skip the setState entirely so subscribers don't re-run
+  // and persist doesn't rewrite on every focus / notification.
+  if (Object.keys(patch).length === 0) return
   useStore.setState((current) => normalizeSharedPersisted(disk, current))
 }
 
@@ -807,9 +816,39 @@ export function legacyPersistedSlice(legacy: Record<string, unknown>): Partial<P
   return out
 }
 
+/**
+ * Local edits run the cheap parts of document analysis synchronously
+ * (fingerprint — the block-mode override is keyed by it — and the frontmatter
+ * parse error) and defer the Markdown risk scan, which is linear in the whole
+ * document, until typing pauses. Opening/reloading a document analyzes
+ * synchronously, and every consumer that *decides* on risks
+ * (`requestEditorMode("block")`, `overrideBlockModeForCurrentDoc`) flushes
+ * first. Only the passive compatibility banner can trail by up to this delay.
+ */
+export const RISK_ANALYSIS_DELAY_MS = 250
+let riskAnalysisPending = false
+let riskAnalysisTimer: ReturnType<typeof setTimeout> | null = null
+
+function cancelRiskAnalysis(): void {
+  riskAnalysisPending = false
+  if (riskAnalysisTimer !== null) {
+    clearTimeout(riskAnalysisTimer)
+    riskAnalysisTimer = null
+  }
+}
+
+function scheduleRiskAnalysis(): void {
+  riskAnalysisPending = true
+  if (riskAnalysisTimer !== null) clearTimeout(riskAnalysisTimer)
+  riskAnalysisTimer = setTimeout(() => {
+    riskAnalysisTimer = null
+    useStore.getState().flushMarkdownRisks()
+  }, RISK_ANALYSIS_DELAY_MS)
+}
+
 export const useStore = create<AppStore>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       rootPath: null,
       tree: null,
       startupRestoring: true,
@@ -857,9 +896,19 @@ export const useStore = create<AppStore>()(
       setTree: (tree) => set({ tree }),
       setRecent: (list) => set({ recentFolders: list }),
       setSelected: (path) =>
-        set({
-          selectedPath: path,
-          selectedPaths: path ? new Set([path]) : new Set(),
+        set((s) => {
+          // Re-selecting the current single selection is a no-op: return the
+          // same state so zustand skips listeners.
+          if (
+            s.selectedPath === path &&
+            (path ? s.selectedPaths.size === 1 && s.selectedPaths.has(path) : s.selectedPaths.size === 0)
+          ) {
+            return s
+          }
+          return {
+            selectedPath: path,
+            selectedPaths: path ? new Set([path]) : new Set(),
+          }
         }),
       setSelectedPaths: (paths, anchor) =>
         set({
@@ -869,14 +918,17 @@ export const useStore = create<AppStore>()(
         }),
       toggleFolderExpanded: (path, expanded) =>
         set((s) => {
+          const has = s.expandedFolders.has(path)
+          const want = expanded ?? !has
+          if (want === has) return s
           const next = new Set(s.expandedFolders)
-          const want = expanded ?? !next.has(path)
           if (want) next.add(path)
           else next.delete(path)
           return { expandedFolders: next }
         }),
       setFolderLoading: (path, loading) =>
         set((s) => {
+          if (s.loadingFolders.has(path) === loading) return s
           const next = new Set(s.loadingFolders)
           if (loading) next.add(path)
           else next.delete(path)
@@ -885,7 +937,7 @@ export const useStore = create<AppStore>()(
       setFolderLoadError: (path, message) =>
         set((s) => {
           if (message === null) {
-            if (!(path in s.folderLoadErrors)) return {}
+            if (!(path in s.folderLoadErrors)) return s
             const { [path]: _removed, ...rest } = s.folderLoadErrors
             void _removed
             return { folderLoadErrors: rest }
@@ -897,9 +949,11 @@ export const useStore = create<AppStore>()(
       clearFolderLoadState: () =>
         set({ loadingFolders: new Set<string>(), folderLoadErrors: {} }),
       pinPath: (path) =>
-        set((s) => s.pinnedPaths.includes(path) ? {} : { pinnedPaths: [...s.pinnedPaths, path] }),
+        set((s) => s.pinnedPaths.includes(path) ? s : { pinnedPaths: [...s.pinnedPaths, path] }),
       unpinPath: (path) =>
-        set((s) => ({ pinnedPaths: s.pinnedPaths.filter((p) => p !== path) })),
+        set((s) => (s.pinnedPaths.includes(path)
+          ? { pinnedPaths: s.pinnedPaths.filter((p) => p !== path) }
+          : s)),
       togglePinnedPath: (path) =>
         set((s) => s.pinnedPaths.includes(path)
           ? { pinnedPaths: s.pinnedPaths.filter((p) => p !== path) }
@@ -917,15 +971,17 @@ export const useStore = create<AppStore>()(
               next.push(remapped)
             }
           }
-          return changed ? { pinnedPaths: next } : {}
+          return changed ? { pinnedPaths: next } : s
         }),
       removePinnedUnder: (paths) =>
         set((s) => {
           const next = s.pinnedPaths.filter((p) => !isUnderAny(p, paths))
-          return next.length === s.pinnedPaths.length ? {} : { pinnedPaths: next }
+          return next.length === s.pinnedPaths.length ? s : { pinnedPaths: next }
         }),
       setOpenDoc: (doc) =>
         set((s) => {
+          // The caller hands over a fully analyzed document (or none).
+          cancelRiskAnalysis()
           // Any prior editor selection refers to the buffer being replaced
           // (file switch or watcher reload), so it can't stay attached to the
           // AI composer — drop it.
@@ -943,8 +999,9 @@ export const useStore = create<AppStore>()(
           return next
         }),
       patchOpenDoc: (patch) =>
-        set((s) => (s.openDoc ? { openDoc: { ...s.openDoc, ...patch } } : {})),
+        set((s) => (s.openDoc ? { openDoc: { ...s.openDoc, ...patch } } : s)),
       openAnalyzedDocument: (path, text, _source, diskDigest = null) => {
+        cancelRiskAnalysis()
         const analysis = analyzeDocument(path, text)
         set((s) => {
           const existingOverride = s.blockModeOverrides[path]
@@ -966,6 +1023,11 @@ export const useStore = create<AppStore>()(
             dirty: false,
             savedAt: null,
             ...analysis,
+            // A reload with the same risks keeps the array identity.
+            markdownRisks:
+              s.openDoc?.path === path
+                ? preserveRisks(s.openDoc.markdownRisks, analysis.markdownRisks)
+                : analysis.markdownRisks,
             saveStatus: "clean",
             saveError: null,
             diskDigest,
@@ -1000,8 +1062,14 @@ export const useStore = create<AppStore>()(
       editOpenDoc: (nextText) =>
         set((s) => {
           const doc = s.openDoc
-          if (!doc || doc.text === nextText) return {}
-          const analysis = analyzeDocument(doc.path, nextText)
+          if (!doc || doc.text === nextText) return s
+          // Cheap, synchronous part of the analysis. `markdownRisks` keeps
+          // its previous value (and identity) until the deferred scan runs.
+          const analysis = {
+            parseError: parseDoc(nextText).parseError,
+            contentFingerprint: fingerprintDocument(nextText),
+          }
+          scheduleRiskAnalysis()
           const hadActiveOverride = s.blockModeOverrides[doc.path] === doc.contentFingerprint
           let blockModeOverrides = s.blockModeOverrides
           if (hadActiveOverride) {
@@ -1031,7 +1099,21 @@ export const useStore = create<AppStore>()(
             blockModeOverrides,
           }
         }),
+      flushMarkdownRisks: () => {
+        if (!riskAnalysisPending) return
+        cancelRiskAnalysis()
+        set((s) => {
+          const doc = s.openDoc
+          if (!doc) return s
+          const analysis = analyzeDocument(doc.path, doc.text)
+          const markdownRisks = preserveRisks(doc.markdownRisks, analysis.markdownRisks)
+          if (markdownRisks === doc.markdownRisks && analysis.parseError === doc.parseError) return s
+          return { openDoc: { ...doc, parseError: analysis.parseError, markdownRisks } }
+        })
+      },
       requestEditorMode: (mode) => {
+        // The raw→block gate must judge the text as it is right now.
+        if (mode === "block") get().flushMarkdownRisks()
         let result: "changed" | "blocked" = "changed"
         set((s) => {
           if (mode === "raw") {
@@ -1050,10 +1132,11 @@ export const useStore = create<AppStore>()(
         })
         return result
       },
-      overrideBlockModeForCurrentDoc: () =>
+      overrideBlockModeForCurrentDoc: () => {
+        get().flushMarkdownRisks()
         set((s) => {
           const doc = s.openDoc
-          if (!doc || doc.markdownRisks.length === 0) return {}
+          if (!doc || doc.markdownRisks.length === 0) return s
           return {
             editorMode: "block",
             blockModeOverrides: {
@@ -1061,7 +1144,8 @@ export const useStore = create<AppStore>()(
               [doc.path]: doc.contentFingerprint,
             },
           }
-        }),
+        })
+      },
       remapBlockModeOverride: (from, to) =>
         set((s) => {
           let changed = false
@@ -1071,11 +1155,17 @@ export const useStore = create<AppStore>()(
             if (remapped !== path) changed = true
             next[remapped] = fingerprint
           }
-          return changed ? { blockModeOverrides: next } : {}
+          return changed ? { blockModeOverrides: next } : s
         }),
       setLoadError: (loadError) => set({ loadError }),
       setSaveConflict: (saveConflict) => set({ saveConflict }),
-      bumpDocRev: () => set((s) => ({ docRev: s.docRev + 1 })),
+      bumpDocRev: () => {
+        // `docRev` marks an external replacement of the buffer ("Apply to
+        // note", reloads): analyze it now, like any other reload, instead of
+        // waiting for the typing debounce.
+        get().flushMarkdownRisks()
+        set((s) => ({ docRev: s.docRev + 1 }))
+      },
       setRightPaneTab: (tab) => set({ rightPaneTab: tab }),
       setFocusMode: (v) => set({ focusMode: v }),
       setSettingsOpen: (open) => set({ settingsOpen: open }),
@@ -1086,7 +1176,7 @@ export const useStore = create<AppStore>()(
       setBlockTextIndex: (index) => set({ blockTextIndex: index }),
       setPendingCursorAtEnd: (path) => set({ pendingCursorAtEnd: path }),
       setHeadingCommittedPath: (path) =>
-        set((s) => (s.headingCommittedPath === path ? {} : { headingCommittedPath: path })),
+        set((s) => (s.headingCommittedPath === path ? s : { headingCommittedPath: path })),
 
       setAiAgent: (id) =>
         set((s) => {
@@ -1253,11 +1343,14 @@ export const useStore = create<AppStore>()(
       consumeAiSkillInsertRequest: () => set({ aiSkillInsertRequest: null }),
       setEditorSelection: (s) =>
         set((state) => {
-          if (!s || !s.text) return { editorSelection: null }
+          if (!s || !s.text) return state.editorSelection === null ? state : { editorSelection: null }
           // Re-attach on the next non-empty selection so the user can recover
           // from a previous dismissal by simply re-selecting.
           const prev = state.editorSelection
           const sameContent = prev && prev.text === s.text && prev.sourcePath === s.sourcePath
+          // Same selection pushed again (every cursor move does this): keep the
+          // identical object so subscribers and persist see a no-op.
+          if (sameContent) return state
           return {
             editorSelection: {
               text: s.text,
@@ -1267,7 +1360,7 @@ export const useStore = create<AppStore>()(
           }
         }),
       detachEditorSelection: () =>
-        set((s) => (s.editorSelection ? { editorSelection: { ...s.editorSelection, attached: false } } : {})),
+        set((s) => (s.editorSelection?.attached ? { editorSelection: { ...s.editorSelection, attached: false } } : s)),
     }),
     {
       // The scoped storage below derives its own keys per persisted field and

@@ -1,6 +1,6 @@
 import { ipc, saveConflictDetail } from "./ipc"
 import { useStore } from "./store"
-import { basename } from "./paths"
+import { basename, pathIsWithin, remapPath } from "./paths"
 import { showToast } from "./toast"
 import { noteSelfWrite } from "../features/watcher/useExternalChanges"
 
@@ -458,24 +458,8 @@ export function cancelQueuedOpenDocSave(path?: string): void {
   notifyWaiters()
 }
 
-function remapPath(path: string, fromRoot: string, toRoot: string): string | null {
-  if (path === fromRoot) return toRoot
-  for (const separator of ["/", "\\"]) {
-    const prefix = fromRoot.endsWith(separator)
-      ? fromRoot
-      : `${fromRoot}${separator}`
-    if (path.startsWith(prefix)) {
-      const targetPrefix = toRoot.endsWith(separator)
-        ? toRoot
-        : `${toRoot}${separator}`
-      return `${targetPrefix}${path.slice(prefix.length)}`
-    }
-  }
-  return null
-}
-
 function underAny(path: string, roots: readonly string[]): boolean {
-  return roots.some((root) => remapPath(path, root, root) !== null)
+  return roots.some((root) => pathIsWithin(path, root))
 }
 
 /** Remap queued/failed snapshots after a successful filesystem rename. */

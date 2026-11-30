@@ -1,8 +1,14 @@
 import { Warning } from "@phosphor-icons/react"
 import { useStore } from "../../lib/store"
+import type { DocumentRisk } from "../../lib/documentAnalysis"
+
+/** Module-level so the "no document" case is referentially stable (1B5). */
+const NO_RISKS: readonly DocumentRisk[] = []
 
 export function MarkdownCompatibilityBanner() {
-  const risks = useStore((state) => state.openDoc?.markdownRisks ?? [])
+  // The store keeps `markdownRisks`' identity while the risk set is unchanged,
+  // so this re-renders only when the risks actually change, not per keystroke.
+  const risks = useStore((state) => state.openDoc?.markdownRisks ?? NO_RISKS)
   const editorMode = useStore((state) => state.editorMode)
   const override = useStore((state) => state.overrideBlockModeForCurrentDoc)
 

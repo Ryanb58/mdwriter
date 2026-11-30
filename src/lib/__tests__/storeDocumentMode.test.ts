@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
-import { useStore } from "../store"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { RISK_ANALYSIS_DELAY_MS, useStore } from "../store"
+import { fingerprintDocument } from "../documentAnalysis"
 
 function resetStore() {
   useStore.setState({
@@ -128,9 +129,94 @@ describe("document analysis store transitions", () => {
     expect(useStore.getState().editorMode).toBe("block")
 
     useStore.getState().editOpenDoc("Now risky[^one].")
+    // Local edits defer the risk scan (1B3); force it so the assertion below
+    // is about "risky content does not flip the renderer", not about timing.
+    useStore.getState().flushMarkdownRisks()
 
     expect(useStore.getState().openDoc?.markdownRisks).not.toEqual([])
     expect(useStore.getState().editorMode).toBe("block")
+  })
+
+  describe("deferred risk analysis on local edits (1B3)", () => {
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    it("defers the scan while typing and applies it once typing pauses", () => {
+      vi.useFakeTimers()
+      useStore.getState().openAnalyzedDocument("/vault/safe.md", "Safe", "disk")
+
+      useStore.getState().editOpenDoc("Now risky[^one].")
+      expect(useStore.getState().openDoc?.markdownRisks).toEqual([])
+      // Fingerprint (the override key) is never deferred.
+      expect(useStore.getState().openDoc?.contentFingerprint).toBe(
+        fingerprintDocument("Now risky[^one]."),
+      )
+
+      vi.advanceTimersByTime(RISK_ANALYSIS_DELAY_MS)
+      expect(useStore.getState().openDoc?.markdownRisks.map((r) => r.code)).toEqual(["footnote"])
+    })
+
+    it("flushes before the raw→block gate so a fresh risk still blocks", () => {
+      vi.useFakeTimers()
+      useStore.setState({ preferredEditorMode: "raw" })
+      useStore.getState().openAnalyzedDocument("/vault/safe.md", "Safe", "disk")
+      expect(useStore.getState().editorMode).toBe("raw")
+
+      useStore.getState().editOpenDoc("Now risky[^one].")
+      // No timers advanced: the gate must not read the stale empty list.
+      expect(useStore.getState().requestEditorMode("block")).toBe("blocked")
+      expect(useStore.getState().editorMode).toBe("raw")
+    })
+
+    it("flushes before the raw→block gate so a removed risk no longer blocks", () => {
+      vi.useFakeTimers()
+      useStore.getState().openAnalyzedDocument("/vault/risky.md", "A footnote[^one].", "disk")
+      expect(useStore.getState().editorMode).toBe("raw")
+
+      useStore.getState().editOpenDoc("No footnote any more.")
+      expect(useStore.getState().requestEditorMode("block")).toBe("changed")
+      expect(useStore.getState().editorMode).toBe("block")
+    })
+
+    it("flushes before an explicit block-mode override", () => {
+      vi.useFakeTimers()
+      useStore.getState().openAnalyzedDocument("/vault/risky.md", "A footnote[^one].", "disk")
+      useStore.getState().editOpenDoc("No footnote any more.")
+
+      // Risks are gone once flushed, so there is nothing to override.
+      useStore.getState().overrideBlockModeForCurrentDoc()
+      expect(useStore.getState().blockModeOverrides).toEqual({})
+    })
+
+    it("opening a document cancels a pending scan for the previous one", () => {
+      vi.useFakeTimers()
+      useStore.getState().openAnalyzedDocument("/vault/a.md", "Safe", "disk")
+      useStore.getState().editOpenDoc("Risky[^one].")
+      useStore.getState().openAnalyzedDocument("/vault/b.md", "Other safe", "disk")
+      const opened = useStore.getState().openDoc
+
+      vi.advanceTimersByTime(RISK_ANALYSIS_DELAY_MS * 2)
+      expect(useStore.getState().openDoc).toBe(opened)
+      expect(opened?.markdownRisks).toEqual([])
+    })
+
+    it("keeps the markdownRisks reference when an edit leaves the risks unchanged", () => {
+      vi.useFakeTimers()
+      useStore.getState().openAnalyzedDocument("/vault/risky.md", "A footnote[^one].", "disk")
+      const before = useStore.getState().openDoc!.markdownRisks
+
+      useStore.getState().editOpenDoc("A footnote[^one]. More text.")
+      expect(useStore.getState().openDoc!.markdownRisks).toBe(before)
+      vi.advanceTimersByTime(RISK_ANALYSIS_DELAY_MS)
+      expect(useStore.getState().openDoc!.markdownRisks).toBe(before)
+
+      // An external reload of the same path with the same risks keeps it too.
+      useStore
+        .getState()
+        .openAnalyzedDocument("/vault/risky.md", "A footnote[^one]. Reloaded.", "external")
+      expect(useStore.getState().openDoc!.markdownRisks).toBe(before)
+    })
   })
 
   it("invalidates an old override when external bytes replace the document", () => {

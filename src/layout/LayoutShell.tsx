@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react"
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react"
 import {
   PANEL_DIMS,
   isDockedMode,
@@ -151,10 +151,13 @@ export function LayoutShell({
     ["--layout-rail-w" as string]: `${PANEL_DIMS.RAIL}px`,
   }
 
+  const layoutValue = useMemo(
+    () => ({ mode, leftState, rightState, setPanelState, togglePanel, reducedMotion }),
+    [mode, leftState, rightState, setPanelState, togglePanel, reducedMotion],
+  )
+
   return (
-    <LayoutProvider
-      value={{ mode, leftState, rightState, setPanelState, togglePanel, reducedMotion }}
-    >
+    <LayoutProvider value={layoutValue}>
       <div
         ref={ref}
         className="layout-shell"

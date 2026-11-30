@@ -247,6 +247,12 @@
   right: calc(var(--layout-right-panel, 0px) - 3px);
 }
 
+.layout-resize-handle:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
+  background-color: color-mix(in oklch, var(--color-accent) 50%, transparent);
+}
+
 .layout-resize-handle:hover,
 .layout-resize-handle:active {
   background-color: color-mix(in oklch, var(--color-accent) 50%, transparent);

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react"
+import { useState, useLayoutEffect, useRef } from "react"
 import { modeFromWidth, type LayoutMode } from "./constants"
 
 /**
@@ -11,9 +11,11 @@ export function useLayoutMode() {
   const [mode, setMode] = useState<LayoutMode>(() =>
     typeof window !== "undefined" ? modeFromWidth(window.innerWidth) : "docked-wide",
   )
-  const [width, setWidth] = useState(0)
+  // Seed from the window so the first paint isn't a 0-wide shell; the layout
+  // effect below replaces it with the real root width before the browser paints.
+  const [width, setWidth] = useState(() => (typeof window !== "undefined" ? window.innerWidth : 0))
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = ref.current
     if (!el) return
 
@@ -25,7 +27,8 @@ export function useLayoutMode() {
       })
     }
 
-    apply(el.clientWidth)
+    // jsdom / a not-yet-laid-out element reports 0; keep the window seed then.
+    if (el.clientWidth > 0) apply(el.clientWidth)
 
     const observer = new ResizeObserver(([entry]) => {
       apply(entry.contentRect.width)

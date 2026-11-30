@@ -1,3 +1,4 @@
+import { useRef } from "react"
 import { Robot, SlidersHorizontal } from "@phosphor-icons/react"
 import { useStore } from "./lib/store"
 import { EmptyFolderState } from "./features/folder/EmptyFolderState"
@@ -27,7 +28,32 @@ import { LayoutShell, useLayout } from "./layout/LayoutShell"
 import { Toasts } from "./components/Toasts"
 import "./App.css"
 
+// The updater polls and streams download progress, so its state lives in a
+// leaf: ticks re-render this banner, never the whole app tree. It is mounted
+// once, outside the vault/no-vault branches, so opening a vault doesn't remount
+// it (which would reset the 10s silent-check timer and any in-flight download).
+function UpdatesHost() {
+  const updates = useUpdates()
+  return (
+    <UpdateBanner
+      status={updates.status}
+      onInstall={updates.install}
+      onDismiss={updates.dismiss}
+      onRetry={() => void updates.runCheck(false)}
+    />
+  )
+}
+
 export default function App() {
+  return (
+    <>
+      <AppBody />
+      <UpdatesHost />
+    </>
+  )
+}
+
+function AppBody() {
   useStartupRestore()
   useSharedPersistSync()
   useExternalChanges()
@@ -37,7 +63,6 @@ export default function App() {
   useAiSession()
   useChatPersistence()
   useAiShortcuts()
-  const updates = useUpdates()
   const rootPath = useStore((s) => s.rootPath)
   const startupRestoring = useStore((s) => s.startupRestoring)
 
@@ -57,7 +82,6 @@ export default function App() {
         <EmptyFolderState />
         <SettingsPanel />
         <DndModals />
-        <UpdateBanner status={updates.status} onInstall={updates.install} onDismiss={updates.dismiss} />
       </>
     )
   }
@@ -81,7 +105,6 @@ export default function App() {
       <ShortcutsModal />
       <DndModals />
       <SaveConflictDialog />
-      <UpdateBanner status={updates.status} onInstall={updates.install} onDismiss={updates.dismiss} />
       <Toasts />
     </>
   )
@@ -94,17 +117,56 @@ export default function App() {
 function RightPanel() {
   const tab = useStore((s) => s.rightPaneTab)
   const setTab = useStore((s) => s.setRightPaneTab)
+  const tabRefs = useRef<Partial<Record<RightTab, HTMLButtonElement | null>>>({})
+
+  // Roving tabindex: only the selected tab is in the Tab order; arrows move
+  // (and activate) between tabs per the WAI-ARIA tabs pattern.
+  function onTabKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    const i = RIGHT_TABS.indexOf(tab)
+    let next: RightTab
+    if (e.key === "ArrowRight") next = RIGHT_TABS[(i + 1) % RIGHT_TABS.length]
+    else if (e.key === "ArrowLeft") next = RIGHT_TABS[(i - 1 + RIGHT_TABS.length) % RIGHT_TABS.length]
+    else if (e.key === "Home") next = RIGHT_TABS[0]
+    else if (e.key === "End") next = RIGHT_TABS[RIGHT_TABS.length - 1]
+    else return
+    e.preventDefault()
+    setTab(next)
+    tabRefs.current[next]?.focus()
+  }
+
   return (
     <div className="flex flex-col h-full min-h-0">
-      <div role="tablist" className="flex items-stretch border-b border-border h-9 px-2 flex-none">
-        <TabBtn active={tab === "properties"} onClick={() => setTab("properties")}>
+      <div
+        role="tablist"
+        aria-label="Sidebar sections"
+        onKeyDown={onTabKeyDown}
+        className="flex items-stretch border-b border-border h-9 px-2 flex-none"
+      >
+        <TabBtn
+          id="right-tab-properties"
+          controls="right-tabpanel"
+          btnRef={(el) => { tabRefs.current.properties = el }}
+          active={tab === "properties"}
+          onClick={() => setTab("properties")}
+        >
           Properties
         </TabBtn>
-        <TabBtn active={tab === "ai"} onClick={() => setTab("ai")}>
+        <TabBtn
+          id="right-tab-ai"
+          controls="right-tabpanel"
+          btnRef={(el) => { tabRefs.current.ai = el }}
+          active={tab === "ai"}
+          onClick={() => setTab("ai")}
+        >
           Assistant
         </TabBtn>
       </div>
-      <div className="flex-1 min-h-0 overflow-hidden">
+      <div
+        role="tabpanel"
+        id="right-tabpanel"
+        aria-labelledby={`right-tab-${tab}`}
+        className="flex-1 min-h-0 overflow-hidden"
+      >
         {tab === "properties" ? (
           <div className="h-full overflow-y-auto">
             <PropertiesPane />
@@ -141,12 +203,18 @@ function RightRail() {
   )
 }
 
+type RightTab = "properties" | "ai"
+const RIGHT_TABS: readonly RightTab[] = ["properties", "ai"]
+
 function TabBtn({
-  active, onClick, children,
+  active, onClick, children, id, controls, btnRef,
 }: {
   active: boolean
   onClick: () => void
   children: React.ReactNode
+  id: string
+  controls: string
+  btnRef: (el: HTMLButtonElement | null) => void
 }) {
   // Underline-style tab: the active button's 2px bottom border overlaps the
   // tablist's own border-b (via -mb-px) so it reads as a tab punching through
@@ -155,7 +223,11 @@ function TabBtn({
     <button
       type="button"
       role="tab"
+      id={id}
+      ref={btnRef}
       aria-selected={active}
+      aria-controls={controls}
+      tabIndex={active ? 0 : -1}
       onClick={onClick}
       className={[
         "h-9 px-3 -mb-px text-[12px] border-b-2 transition-colors",

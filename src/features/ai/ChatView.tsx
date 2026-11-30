@@ -1,10 +1,10 @@
-import { lazy, Suspense, useEffect, useRef } from "react"
-import { useStore, type AssistantMessage } from "../../lib/store"
+import { lazy, memo, Suspense, useCallback, useEffect, useRef } from "react"
+import { useStore, type AiMessage, type AssistantMessage } from "../../lib/store"
 import { basename } from "../../lib/paths"
 import { MessageActions } from "./MessageActions"
 import { PermissionApprovalCard } from "./PermissionApprovalCard"
 import { ToolActionCard } from "./ToolActionCard"
-import { sendPrompt } from "./useAiSession"
+import { sendPrompt, useStreamingChatId } from "./useAiSession"
 
 // react-markdown + remark/rehype live in the heavy editor-vendor chunk; a
 // lazy import keeps the chat panel from dragging that chunk into the app's
@@ -13,38 +13,63 @@ const MarkdownView = lazy(() =>
   import("./MarkdownView").then((m) => ({ default: m.MarkdownView })),
 )
 
+/** Distance from the bottom (px) still counted as "at the bottom". */
+export const AT_BOTTOM_THRESHOLD = 80
+
 export function ChatView() {
   const messages = useStore((s) => s.aiMessages)
   const running = useStore((s) => s.aiRunning)
+  const activeChatId = useStore((s) => s.activeChatId)
+  const streamChatId = useStreamingChatId()
   const scrollRef = useRef<HTMLDivElement>(null)
+  // Whether the user is parked at the bottom. Updated only by scroll events,
+  // so a single streamed chunk taller than the threshold can't knock us off.
+  const atBottomRef = useRef(true)
+  const userCountRef = useRef(-1)
+  const chatRef = useRef<string | null | undefined>(undefined)
 
-  // Auto-scroll to bottom on new content unless user has scrolled up.
-  useEffect(() => {
+  const onScroll = useCallback(() => {
     const el = scrollRef.current
     if (!el) return
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80
-    if (nearBottom) el.scrollTop = el.scrollHeight
-  }, [messages, running])
+    atBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < AT_BOTTOM_THRESHOLD
+  }, [])
+
+  // Scroll after layout (next frame) so the new content's height counts.
+  useEffect(() => {
+    // A new user turn (the user just sent) or a chat switch always snaps
+    // back to the bottom, even if they'd scrolled up before.
+    let userCount = 0
+    for (const m of messages) if (m.role === "user") userCount++
+    if (userCount > userCountRef.current || chatRef.current !== activeChatId) {
+      atBottomRef.current = true
+    }
+    userCountRef.current = userCount
+    chatRef.current = activeChatId
+    if (!atBottomRef.current) return
+    const id = requestAnimationFrame(() => {
+      const el = scrollRef.current
+      if (el && atBottomRef.current) el.scrollTop = el.scrollHeight
+    })
+    return () => cancelAnimationFrame(id)
+  }, [messages, running, activeChatId])
 
   if (messages.length === 0) {
     return (
-      <div ref={scrollRef} className="flex-1 overflow-y-auto">
+      <div ref={scrollRef} onScroll={onScroll} className="flex-1 overflow-y-auto">
         <EmptyState />
       </div>
     )
   }
 
+  // Live-turn affordances (approval cards, "Thinking…") belong to the chat
+  // the agent is actually streaming into, not whichever chat is on screen.
+  const streamingHere = streamChatId === activeChatId
+
   return (
-    <div ref={scrollRef} className="flex-1 overflow-y-auto px-3 py-3 space-y-4">
+    <div ref={scrollRef} onScroll={onScroll} className="flex-1 overflow-y-auto px-3 py-3 space-y-4">
       {messages.map((msg, i) => {
         if (msg.role === "user") {
-          return (
-            <div key={i} className="group text-[13px]">
-              <div className="text-[10px] uppercase tracking-[0.14em] text-text-subtle mb-1">You</div>
-              <div className="text-text whitespace-pre-wrap break-words">{msg.text}</div>
-              <MessageActions messageIdx={i} message={msg} />
-            </div>
-          )
+          return <UserBlock key={i} idx={i} msg={msg} />
         }
         if (msg.role === "system") {
           return (
@@ -53,11 +78,30 @@ export function ChatView() {
             </div>
           )
         }
-        return <AssistantBlock key={i} idx={i} msg={msg} isLast={i === messages.length - 1} running={running} />
+        const isLast = i === messages.length - 1
+        return (
+          <AssistantBlock
+            key={i}
+            idx={i}
+            msg={msg}
+            isLast={isLast && streamingHere}
+            isStreaming={isLast && streamingHere && running}
+          />
+        )
       })}
     </div>
   )
 }
+
+const UserBlock = memo(function UserBlock({ idx, msg }: { idx: number; msg: Extract<AiMessage, { role: "user" }> }) {
+  return (
+    <div className="group text-[13px]">
+      <div className="text-[10px] uppercase tracking-[0.14em] text-text-subtle mb-1">You</div>
+      <div className="text-text whitespace-pre-wrap break-words">{msg.text}</div>
+      <MessageActions messageIdx={idx} message={msg} />
+    </div>
+  )
+})
 
 /**
  * Empty-state surface for a fresh chat. Suggests prompts the agent can act
@@ -103,13 +147,19 @@ function EmptyState() {
   )
 }
 
-function AssistantBlock({
-  idx, msg, isLast, running,
+/**
+ * Memoized: historical turns get stable props (`msg` keeps its reference,
+ * `isLast`/`isStreaming` are false), so a streaming last turn re-renders
+ * only itself.
+ */
+const AssistantBlock = memo(function AssistantBlock({
+  idx, msg, isLast, isStreaming,
 }: {
   idx: number
   msg: AssistantMessage
+  /** Last turn of the chat the agent is streaming into. */
   isLast: boolean
-  running: boolean
+  isStreaming: boolean
 }) {
   return (
     <div className="group text-[13px]">
@@ -122,7 +172,7 @@ function AssistantBlock({
           on isLast means non-last blocks don't re-render when the
           pending-permission map changes. */}
       {isLast && <TrailingPermissions />}
-      {isLast && running && !msg.finished && msg.text === "" && msg.tools.length === 0 && (
+      {isStreaming && !msg.finished && msg.text === "" && msg.tools.length === 0 && (
         <SpinnerIfNoPending />
       )}
       {msg.text && (
@@ -137,7 +187,7 @@ function AssistantBlock({
       )}
     </div>
   )
-}
+})
 
 function TrailingPermissions() {
   const order = useStore((s) => s.pendingPermissionOrder)

@@ -5,6 +5,89 @@ import { useStore, EMPTY_USAGE, type Chat, type ChatUsage } from "../../lib/stor
 const WRITE_DEBOUNCE_MS = 400
 
 /**
+ * Per-(vault, chat id) operation chain. The Rust chat commands run
+ * concurrently on the blocking pool, so two IPC calls for the same chat can
+ * finish in either order: a delete racing an in-flight write could be undone
+ * by the write's final rename, and an older write could land after a newer
+ * one. Every write/delete for a key therefore starts only after the previous
+ * op on that key settled (success or failure). Module-level so a remounted
+ * hook (StrictMode, unmount flush + remount) still orders behind ops the
+ * previous instance issued. Keys are scoped by root, so vaults never wait on
+ * each other.
+ */
+interface ChatOpChain {
+  tail: Promise<void>
+  /** Monotonic per-key op counter. */
+  seq: number
+  /** `seq` of the most recently enqueued delete (0 = none). */
+  lastDeleteSeq: number
+}
+const chatOpChains = new Map<string, ChatOpChain>()
+
+function chainKey(root: string, id: string): string {
+  return `${root}\u0000${id}`
+}
+
+function enqueueChatOp(
+  root: string,
+  id: string,
+  kind: "write" | "delete",
+  run: () => Promise<unknown>,
+): Promise<void> {
+  const key = chainKey(root, id)
+  const existing = chatOpChains.get(key)
+  const owner: ChatOpChain = existing ?? { tail: Promise.resolve(), seq: 0, lastDeleteSeq: 0 }
+  if (!existing) chatOpChains.set(key, owner)
+  const seq = ++owner.seq
+  if (kind === "delete") owner.lastDeleteSeq = seq
+  // Idle key: dispatch synchronously, exactly as before chaining existed.
+  // Busy key: start only after the previous op settled.
+  const started: Promise<unknown> = existing
+    ? existing.tail.then(() => {
+      // A write queued behind an in-flight op is dropped when the chat was
+      // deleted after it was enqueued: the delete is the newer intent.
+      if (kind === "write" && owner.lastDeleteSeq > seq) return
+      return run()
+    })
+    : invoke(run)
+  const tail: Promise<void> = started
+    .then(
+      () => undefined,
+      (e) => console.error(`[chats] ${kind} failed`, id, e),
+    )
+    .finally(() => {
+      // Idle: nothing newer was chained behind this op.
+      if (owner.tail === tail && chatOpChains.get(key) === owner) chatOpChains.delete(key)
+    })
+  owner.tail = tail
+  return tail
+}
+
+/** Run now; a synchronous throw becomes a rejection so the chain survives. */
+function invoke(run: () => Promise<unknown>): Promise<unknown> {
+  try {
+    return Promise.resolve(run())
+  } catch (e) {
+    return Promise.reject(e)
+  }
+}
+
+/** Resolves once every op already queued for `root` has settled. */
+function settledForRoot(root: string): Promise<void> | null {
+  const prefix = `${root}\u0000`
+  const tails: Promise<void>[] = []
+  for (const [key, chain] of chatOpChains) {
+    if (key.startsWith(prefix)) tails.push(chain.tail)
+  }
+  return tails.length ? Promise.all(tails).then(() => undefined) : null
+}
+
+/** Test hook: ops still queued or in flight. */
+export function pendingChatOpCount(): number {
+  return chatOpChains.size
+}
+
+/**
  * Mirror the in-memory `chats` map to `<vault>/.mdwriter/chats/`. The hook
  * does two things:
  *
@@ -69,6 +152,12 @@ export function useChatPersistence() {
     }
     ;(async () => {
       try {
+        // Re-opening a vault whose writes/deletes are still in flight
+        // (A -> B -> A): read only after they settle, so hydration sees the
+        // final bytes rather than racing them.
+        const inFlight = settledForRoot(rootPath)
+        if (inFlight) await inFlight
+        if (cancelled) return
         const summaries = await ipc.listChats(rootPath)
         const chats: Record<string, Chat> = {}
         await Promise.all(
@@ -109,9 +198,7 @@ export function useChatPersistence() {
       lastWrittenChat.current.set(id, chat)
       if (lastWrittenJson.current.get(id) === json) return
       lastWrittenJson.current.set(id, json)
-      ipc.writeChat(root, id, chat).catch((e) =>
-        console.error("[chats] write failed", id, e),
-      )
+      void enqueueChatOp(root, id, "write", () => ipc.writeChat(root, id, chat))
     }
 
     const unsubscribe = useStore.subscribe((s, prev) => {
@@ -132,7 +219,7 @@ export function useChatPersistence() {
           pendingTimers.current.delete(id)
           lastWrittenJson.current.delete(id)
           lastWrittenChat.current.delete(id)
-          ipc.deleteChat(root, id).catch((e) => console.error("[chats] delete failed", id, e))
+          void enqueueChatOp(root, id, "delete", () => ipc.deleteChat(root, id))
         }
       }
       // Detect creates / updates. Store updates are immutable, so an

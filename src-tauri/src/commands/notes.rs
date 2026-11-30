@@ -277,12 +277,18 @@ mod tests {
 
         let notes = list_markdown_notes_impl(
             dir.path().to_path_buf(),
-            TreeOptions { hide_gitignored: true, ..Default::default() },
+            TreeOptions {
+                hide_gitignored: true,
+                ..Default::default()
+            },
         )
         .unwrap();
 
         assert_eq!(
-            notes.iter().map(|note| note.rel.as_str()).collect::<Vec<_>>(),
+            notes
+                .iter()
+                .map(|note| note.rel.as_str())
+                .collect::<Vec<_>>(),
             vec!["note.md"]
         );
     }
@@ -299,12 +305,18 @@ mod tests {
 
         let notes = list_markdown_notes_impl(
             vault,
-            TreeOptions { hide_gitignored: true, ..Default::default() },
+            TreeOptions {
+                hide_gitignored: true,
+                ..Default::default()
+            },
         )
         .unwrap();
 
         assert_eq!(
-            notes.iter().map(|note| note.rel.as_str()).collect::<Vec<_>>(),
+            notes
+                .iter()
+                .map(|note| note.rel.as_str())
+                .collect::<Vec<_>>(),
             vec!["note.md"]
         );
     }

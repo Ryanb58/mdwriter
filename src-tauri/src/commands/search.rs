@@ -720,7 +720,10 @@ mod tests {
         let vault = outer.path().join("vault");
         fs::create_dir(&vault).unwrap();
         fs::write(vault.join("note.md"), "needle\n").unwrap();
-        let opts = SearchOptions { hide_gitignored: true, ..Default::default() };
+        let opts = SearchOptions {
+            hide_gitignored: true,
+            ..Default::default()
+        };
         let r = search_vault_impl(vault, "needle".into(), Some(opts)).unwrap();
         assert_eq!(r.hits.len(), 1);
         assert!(r.hits[0].path.ends_with("note.md"));

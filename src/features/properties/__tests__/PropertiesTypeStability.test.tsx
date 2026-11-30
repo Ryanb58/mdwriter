@@ -136,6 +136,35 @@ describe("Properties type stability (4.C2)", () => {
     expect(input).not.toHaveAttribute("aria-invalid")
   })
 
+  // C2-F2: 309+ digits parse to Infinity, which used to be written as
+  // `count: null`. Hold it as an invalid draft instead.
+  it("number field: an overflowing digit string is never committed", () => {
+    open("---\ncount: 5\n---\n\nbody")
+    render(<PropertiesPane />)
+    const input = screen.getByRole("textbox", { name: "count value" }) as HTMLInputElement
+    input.focus()
+    const huge = "9".repeat(400)
+    fireEvent.change(input, { target: { value: huge } })
+    expect(values()).toEqual({ count: 5 })
+    expect(text()).toContain("count: 5\n")
+    expect(input).toHaveValue(huge)
+    expect(input).toHaveAttribute("aria-invalid", "true")
+    expect(screen.getByRole("textbox", { name: "count value" })).toBe(input)
+
+    // Typing digit by digit commits up to the last finite prefix only.
+    fireEvent.change(input, { target: { value: "" } })
+    typeInto(input, huge)
+    const committed = values().count
+    expect(typeof committed).toBe("number")
+    expect(Number.isFinite(committed)).toBe(true)
+    expect(text()).not.toContain("count: null")
+
+    // Blur drops the uncommittable draft back to the stored value.
+    fireEvent.blur(input)
+    expect(Number(input.value)).toBe(committed)
+    expect(input).not.toHaveAttribute("aria-invalid")
+  })
+
   it.each(["a\u2028b", "a\u2029b", "a\u0085b", "\u2028"])(
     "string field: %j with a Unicode line separator keeps the field",
     (typed) => {

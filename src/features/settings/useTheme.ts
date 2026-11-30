@@ -1,4 +1,4 @@
-import { useEffect } from "react"
+import { useEffect, useSyncExternalStore } from "react"
 import { useStore, type Theme } from "../../lib/store"
 
 /**
@@ -30,11 +30,22 @@ export function useTheme() {
  */
 export function useResolvedTheme(): "light" | "dark" {
   const theme = useStore((s) => s.settings.theme)
+  // Always subscribe (hooks can't be conditional); only consult it for "system".
+  const systemDark = useSyncExternalStore(subscribeSystemDark, getSystemDark, () => false)
   if (theme === "light" || theme === "dark") return theme
-  if (typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches) {
-    return "dark"
-  }
-  return "light"
+  return systemDark ? "dark" : "light"
+}
+
+function subscribeSystemDark(cb: () => void): () => void {
+  if (typeof window === "undefined" || !window.matchMedia) return () => {}
+  const mql = window.matchMedia("(prefers-color-scheme: dark)")
+  mql.addEventListener("change", cb)
+  return () => mql.removeEventListener("change", cb)
+}
+
+function getSystemDark(): boolean {
+  return typeof window !== "undefined" && !!window.matchMedia &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches
 }
 
 function resolveTheme(theme: Theme, system: "light" | "dark"): "light" | "dark" {

@@ -81,7 +81,9 @@ function AppBody() {
       <>
         <EmptyFolderState />
         <SettingsPanel />
+        <ShortcutsModal />
         <DndModals />
+        <Toasts />
       </>
     )
   }

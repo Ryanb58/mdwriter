@@ -139,9 +139,11 @@ fn search_vault_cancellable(
         .standard_filters(false)
         .hidden(true)
         .git_ignore(opts.hide_gitignored)
-        .git_global(opts.hide_gitignored)
+        // Only the vault's own ignore files: no .gitignore above the vault
+        // root and no global excludes file, matching the tree (RTC-5).
+        .git_global(false)
         .git_exclude(opts.hide_gitignored)
-        .parents(opts.hide_gitignored)
+        .parents(false)
         // The ignore crate normally requires a `.git` directory before applying
         // .gitignore rules. Vaults aren't always git repos — but if the user
         // ships a .gitignore, honor it regardless.
@@ -707,6 +709,21 @@ mod tests {
         let r = search_vault_impl(dir.path().to_path_buf(), "needle".into(), Some(opts)).unwrap();
         assert_eq!(r.hits.len(), 1);
         assert!(r.hits[0].path.ends_with("public.md"));
+    }
+
+    // RTC-5: the tree only honors the vault's own .gitignore; a .gitignore
+    // above the vault root must not make notes unsearchable.
+    #[test]
+    fn ignores_gitignore_files_above_the_vault_root() {
+        let outer = tempdir().unwrap();
+        fs::write(outer.path().join(".gitignore"), "*.md\n").unwrap();
+        let vault = outer.path().join("vault");
+        fs::create_dir(&vault).unwrap();
+        fs::write(vault.join("note.md"), "needle\n").unwrap();
+        let opts = SearchOptions { hide_gitignored: true, ..Default::default() };
+        let r = search_vault_impl(vault, "needle".into(), Some(opts)).unwrap();
+        assert_eq!(r.hits.len(), 1);
+        assert!(r.hits[0].path.ends_with("note.md"));
     }
 
     #[test]

@@ -1,5 +1,4 @@
 use crate::commands::fs::TreeOptions;
-use crate::commands::search::is_skipped_dir;
 use crate::errors::{AppError, Result};
 use crate::state::{AppState, WindowState};
 use ignore::{WalkBuilder, WalkState};
@@ -50,16 +49,27 @@ fn list_markdown_notes_impl(
     root: PathBuf,
     options: TreeOptions,
 ) -> Result<Vec<VaultNoteRecord>> {
+    // Unlike content search, the note list does NOT skip `node_modules/` or
+    // `target/` (search's `is_skipped_dir`): notes in a folder that happens to
+    // have one of those names would otherwise vanish from Cmd+P, the `[[`
+    // popup and wikilink resolution while the tree still shows them (RTC-2).
+    // Tradeoff: a vault holding a JS/Rust project now walks its dependency /
+    // build tree here (names + metadata only, never contents; the walk is
+    // parallel). Users who list those dirs in the vault's .gitignore and turn
+    // on "hide gitignored" skip them via the rules below.
+    //
+    // Ignore rules come from the vault itself only — no .gitignore above the
+    // vault root (`parents`) and no global excludes file (`git_global`) — so
+    // they match the tree's notion of "gitignored" (RTC-5).
     let mut walker = WalkBuilder::new(&root);
     walker
         .standard_filters(false)
         .hidden(true)
         .git_ignore(options.hide_gitignored)
-        .git_global(options.hide_gitignored)
+        .git_global(false)
         .git_exclude(options.hide_gitignored)
-        .parents(options.hide_gitignored)
-        .require_git(false)
-        .filter_entry(|entry| !is_skipped_dir(entry));
+        .parents(false)
+        .require_git(false);
 
     let notes = Mutex::new(Vec::new());
     walker.build_parallel().run(|| {
@@ -227,12 +237,16 @@ mod tests {
         assert!(matches!(cross, Err(AppError::InvalidPath(_))));
     }
 
+    // Inverted from the old `skips_node_modules_and_target_dirs`: the note
+    // list must contain every note the tree shows, including ones under a
+    // folder named `node_modules/` or `target/` (RTC-2). Content search still
+    // skips those (search.rs tests).
     #[test]
-    fn skips_node_modules_and_target_dirs() {
+    fn lists_notes_under_node_modules_and_target_dirs() {
         let dir = tempdir().unwrap();
-        for skipped in ["node_modules", "target", "nested/node_modules"] {
-            fs::create_dir_all(dir.path().join(skipped)).unwrap();
-            fs::write(dir.path().join(skipped).join("README.md"), "x").unwrap();
+        for nested in ["node_modules", "target", "nested/node_modules"] {
+            fs::create_dir_all(dir.path().join(nested)).unwrap();
+            fs::write(dir.path().join(nested).join("README.md"), "x").unwrap();
         }
         fs::write(dir.path().join("target.md"), "x").unwrap();
 
@@ -244,7 +258,54 @@ mod tests {
                 .iter()
                 .map(|note| note.rel.as_str())
                 .collect::<Vec<_>>(),
-            vec!["target.md"]
+            vec![
+                "nested/node_modules/README.md",
+                "node_modules/README.md",
+                "target.md",
+                "target/README.md",
+            ]
+        );
+    }
+
+    #[test]
+    fn hide_gitignored_can_still_drop_node_modules() {
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join("node_modules")).unwrap();
+        fs::write(dir.path().join("node_modules/README.md"), "x").unwrap();
+        fs::write(dir.path().join(".gitignore"), "node_modules/\n").unwrap();
+        fs::write(dir.path().join("note.md"), "x").unwrap();
+
+        let notes = list_markdown_notes_impl(
+            dir.path().to_path_buf(),
+            TreeOptions { hide_gitignored: true, ..Default::default() },
+        )
+        .unwrap();
+
+        assert_eq!(
+            notes.iter().map(|note| note.rel.as_str()).collect::<Vec<_>>(),
+            vec!["note.md"]
+        );
+    }
+
+    // RTC-5: the tree only reads the vault's own .gitignore, so a .gitignore
+    // ABOVE the vault root must not hide notes from the note list either.
+    #[test]
+    fn ignores_gitignore_files_above_the_vault_root() {
+        let outer = tempdir().unwrap();
+        fs::write(outer.path().join(".gitignore"), "*.md\n").unwrap();
+        let vault = outer.path().join("vault");
+        fs::create_dir(&vault).unwrap();
+        fs::write(vault.join("note.md"), "x").unwrap();
+
+        let notes = list_markdown_notes_impl(
+            vault,
+            TreeOptions { hide_gitignored: true, ..Default::default() },
+        )
+        .unwrap();
+
+        assert_eq!(
+            notes.iter().map(|note| note.rel.as_str()).collect::<Vec<_>>(),
+            vec!["note.md"]
         );
     }
 

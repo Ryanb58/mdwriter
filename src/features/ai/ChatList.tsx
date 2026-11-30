@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useId, useMemo, useRef, useState } from "react"
 import { CaretDown, ChatCircle, Plus, Trash } from "@phosphor-icons/react"
 import { useStore, type Chat } from "../../lib/store"
 
@@ -6,15 +6,21 @@ import { useStore, type Chat } from "../../lib/store"
  * Dropdown header that lists this vault's chats. The active chat's title is
  * the trigger label; clicking opens a menu with all other threads sorted by
  * recency, a "New chat" button, and per-row delete.
+ *
+ * The closed header subscribes only to the active chat's title — not the
+ * whole `chats` map — so streaming tokens into any chat don't re-render it.
+ * The full list (and its sort) lives in `ChatListMenu`, mounted only while
+ * the menu is open.
  */
 export function ChatList() {
-  const chats = useStore((s) => s.chats)
-  const activeChatId = useStore((s) => s.activeChatId)
-  const setActiveChat = useStore((s) => s.setActiveChat)
-  const createChat = useStore((s) => s.createChat)
-  const deleteChat = useStore((s) => s.deleteChat)
+  const label = useStore((s) => {
+    const active = s.activeChatId ? s.chats[s.activeChatId] : null
+    return active ? chatLabel(active) : "New chat"
+  })
   const [open, setOpen] = useState(false)
   const wrapRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const listId = useId()
 
   useEffect(() => {
     if (!open) return
@@ -25,30 +31,26 @@ export function ChatList() {
     return () => document.removeEventListener("mousedown", onClick)
   }, [open])
 
-  const sorted = useMemo(() => sortChats(chats), [chats])
-  const active = activeChatId ? chats[activeChatId] : null
-  const label = active ? chatLabel(active) : "New chat"
-
-  function onCreate() {
-    createChat({ activate: true })
+  function close(refocus: boolean) {
     setOpen(false)
-  }
-
-  function onOpen(id: string) {
-    setActiveChat(id)
-    setOpen(false)
-  }
-
-  function onDelete(id: string, e: React.MouseEvent) {
-    e.stopPropagation()
-    deleteChat(id)
+    if (refocus) triggerRef.current?.focus()
   }
 
   return (
     <div ref={wrapRef} className="relative min-w-0 flex-1">
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => setOpen((o) => !o)}
+        onKeyDown={(e) => {
+          if (!open && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+            e.preventDefault()
+            setOpen(true)
+          }
+        }}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-controls={open ? listId : undefined}
         className={`w-full flex items-center gap-1.5 px-1.5 py-0.5 rounded text-[11px] min-w-0 transition-colors ${
           open ? "bg-elevated text-text" : "text-text-muted hover:text-text hover:bg-elevated"
         }`}
@@ -58,51 +60,177 @@ export function ChatList() {
         <span className="truncate flex-1 text-left">{label}</span>
         <CaretDown size={9} className="text-text-subtle flex-none" />
       </button>
-      {open && (
-        <div
-          className="absolute left-0 top-[calc(100%+4px)] z-[100] w-[280px] rounded-lg bg-elevated border border-border-strong overflow-hidden"
-          style={{ boxShadow: "0 12px 32px -8px oklch(0 0 0 / 0.55), 0 2px 4px oklch(0 0 0 / 0.3)" }}
-        >
-          <button
-            type="button"
-            onClick={onCreate}
-            className="w-full flex items-center gap-2 px-3 py-2 text-[13px] text-text hover:bg-surface text-left"
-          >
-            <Plus size={12} weight="bold" className="text-text-subtle" />
-            New chat
-          </button>
-          {sorted.length > 0 && (
-            <div className="border-t border-border max-h-[320px] overflow-y-auto py-1">
-              {sorted.map((chat) => {
-                const isActive = chat.id === activeChatId
-                return (
-                  <div
-                    key={chat.id}
-                    className={`group flex items-center gap-2 px-3 py-1.5 text-[12px] cursor-pointer ${
-                      isActive
-                        ? "bg-accent-soft text-text"
-                        : "text-text-muted hover:text-text hover:bg-surface"
-                    }`}
-                    onClick={() => onOpen(chat.id)}
-                  >
-                    <div className="flex-1 min-w-0">
-                      <div className="truncate">{chatLabel(chat)}</div>
-                      <div className="text-[10px] text-text-subtle">{relativeTime(chat.updatedAt)}</div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={(e) => onDelete(chat.id, e)}
-                      className="p-1 rounded text-text-subtle hover:text-danger hover:bg-bg opacity-0 group-hover:opacity-100 transition-opacity flex-none"
-                      title="Delete chat"
-                      aria-label="Delete chat"
-                    >
-                      <Trash size={11} />
-                    </button>
-                  </div>
-                )
-              })}
-            </div>
-          )}
+      {open && <ChatListMenu id={listId} close={close} />}
+    </div>
+  )
+}
+
+const NEW_CHAT = "__new__"
+
+function ChatListMenu({ id, close }: { id: string; close: (refocus: boolean) => void }) {
+  const chats = useStore((s) => s.chats)
+  const activeChatId = useStore((s) => s.activeChatId)
+  const setActiveChat = useStore((s) => s.setActiveChat)
+  const createChat = useStore((s) => s.createChat)
+  const deleteChat = useStore((s) => s.deleteChat)
+  const listRef = useRef<HTMLDivElement>(null)
+
+  const sorted = useMemo(() => sortChats(chats), [chats])
+  // Option 0 is "New chat"; options 1..n are the chats.
+  const keys = useMemo(() => [NEW_CHAT, ...sorted.map((c) => c.id)], [sorted])
+  const [highlight, setHighlight] = useState(() => {
+    const i = activeChatId ? keys.indexOf(activeChatId) : -1
+    return i >= 0 ? i : 0
+  })
+  const current = Math.min(highlight, keys.length - 1)
+
+  useEffect(() => {
+    listRef.current?.focus()
+  }, [])
+
+  useEffect(() => {
+    const el = listRef.current?.querySelector<HTMLElement>(`[data-idx="${current}"]`)
+    el?.scrollIntoView?.({ block: "nearest" })
+  }, [current])
+
+  function onCreate() {
+    createChat({ activate: true })
+    close(true)
+  }
+
+  function onOpen(chatId: string) {
+    setActiveChat(chatId)
+    close(true)
+  }
+
+  function onDelete(chatId: string, e?: React.SyntheticEvent) {
+    e?.stopPropagation()
+    deleteChat(chatId)
+  }
+
+  function activate(i: number) {
+    const key = keys[i]
+    if (key === NEW_CHAT) onCreate()
+    else if (key) onOpen(key)
+  }
+
+  function onKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    const n = keys.length
+    switch (e.key) {
+      case "ArrowDown":
+        e.preventDefault()
+        setHighlight((current + 1) % n)
+        return
+      case "ArrowUp":
+        e.preventDefault()
+        setHighlight((current - 1 + n) % n)
+        return
+      case "Home":
+        e.preventDefault()
+        setHighlight(0)
+        return
+      case "End":
+        e.preventDefault()
+        setHighlight(n - 1)
+        return
+      case "Enter":
+      case " ":
+        e.preventDefault()
+        activate(current)
+        return
+      case "Escape":
+        e.preventDefault()
+        e.stopPropagation()
+        close(true)
+        return
+      case "Tab":
+        close(false)
+        return
+      case "Delete":
+      case "Backspace": {
+        const key = keys[current]
+        if (key && key !== NEW_CHAT) {
+          e.preventDefault()
+          onDelete(key)
+        }
+        return
+      }
+    }
+  }
+
+  return (
+    <div
+      ref={listRef}
+      id={id}
+      role="listbox"
+      aria-label="Chats"
+      tabIndex={0}
+      aria-activedescendant={`${id}-opt-${current}`}
+      onKeyDown={onKeyDown}
+      className="absolute left-0 top-[calc(100%+4px)] z-[100] w-[280px] rounded-lg bg-elevated border border-border-strong overflow-hidden outline-none"
+      style={{ boxShadow: "0 12px 32px -8px oklch(0 0 0 / 0.55), 0 2px 4px oklch(0 0 0 / 0.3)" }}
+    >
+      <div
+        id={`${id}-opt-0`}
+        role="option"
+        aria-selected={current === 0}
+        data-idx={0}
+        onClick={onCreate}
+        onMouseEnter={() => setHighlight(0)}
+        className={`w-full flex items-center gap-2 px-3 py-2 text-[13px] text-text text-left cursor-pointer ${
+          current === 0 ? "bg-surface" : "hover:bg-surface"
+        }`}
+      >
+        <Plus size={12} weight="bold" className="text-text-subtle" />
+        New chat
+      </div>
+      {sorted.length > 0 && (
+        <div role="presentation" className="border-t border-border max-h-[320px] overflow-y-auto py-1">
+          {sorted.map((chat, j) => {
+            const i = j + 1
+            const isActive = chat.id === activeChatId
+            const highlighted = i === current
+            return (
+              <div
+                key={chat.id}
+                id={`${id}-opt-${i}`}
+                role="option"
+                aria-selected={highlighted}
+                aria-current={isActive ? "true" : undefined}
+                aria-keyshortcuts="Delete"
+                data-idx={i}
+                className={`group flex items-center gap-2 px-3 py-1.5 text-[12px] cursor-pointer ${
+                  isActive
+                    ? "bg-accent-soft text-text"
+                    : highlighted
+                      ? "bg-surface text-text"
+                      : "text-text-muted hover:text-text hover:bg-surface"
+                } ${highlighted ? "ring-1 ring-inset ring-accent/50" : ""}`}
+                onClick={() => onOpen(chat.id)}
+                onMouseEnter={() => setHighlight(i)}
+              >
+                <div className="flex-1 min-w-0">
+                  <div className="truncate">{chatLabel(chat)}</div>
+                  <div className="text-[10px] text-text-subtle">{relativeTime(chat.updatedAt)}</div>
+                </div>
+                {/* Mouse affordance only; keyboard users press Delete on the
+                    highlighted option (an interactive control nested in an
+                    option is invalid ARIA). */}
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  aria-hidden="true"
+                  onClick={(e) => onDelete(chat.id, e)}
+                  className={`p-1 rounded text-text-subtle hover:text-danger hover:bg-bg group-hover:opacity-100 transition-opacity flex-none ${
+                    highlighted ? "opacity-100" : "opacity-0"
+                  }`}
+                  title="Delete chat"
+                >
+                  <Trash size={11} />
+                </button>
+              </div>
+            )
+          })}
         </div>
       )}
     </div>

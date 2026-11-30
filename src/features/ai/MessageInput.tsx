@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useMemo, useCallback } from "react"
+import { useEffect, useRef, useState, useMemo, useCallback, useId } from "react"
 import { ArrowUp, Stop, TextAa, X, Lightning } from "@phosphor-icons/react"
 import { useStore } from "../../lib/store"
 import { useOnDemandVaultNotes, type VaultNote } from "../../lib/vaultNotes"
@@ -13,13 +13,17 @@ import { ipc } from "../../lib/ipc"
 import { readClipboardImageAsPng } from "../../lib/imagePaste"
 import { detectSlashTrigger, matchSlashCommands, type SlashCommand } from "./slashCommands"
 import {
+  PILL_CLASS,
   insertLineBreakAtCaret,
   insertTextAtCaret,
+  isSentinel,
   makePill,
   makeSkillPill,
+  normalizeSentinel,
   pillBeforeCaret,
   readEditorState,
   renderTextToEditor,
+  serializePill,
   setCaretAtTextOffset,
 } from "./composerDOM"
 
@@ -39,8 +43,11 @@ export function MessageInput() {
   const consumeSkillInsertRequest = useStore((s) => s.consumeAiSkillInsertRequest)
   const openDocPath = useStore((s) => s.openDoc?.path ?? null)
   const hasSelection = useStore((s) => !!s.editorSelection?.text)
-  const { notes } = useOnDemandVaultNotes(trigger !== null)
+  const { notes, status: notesStatus } = useOnDemandVaultNotes(trigger !== null)
   const editorRef = useRef<HTMLDivElement>(null)
+  const listboxBaseId = useId()
+  const wikilinkListId = `${listboxBaseId}-wikilink`
+  const slashListId = `${listboxBaseId}-slash`
 
   const slashQuery = useMemo(() => detectSlashTrigger(draft), [draft])
   const slashMatches = useMemo(
@@ -68,6 +75,12 @@ export function MessageInput() {
     const root = editorRef.current
     if (!root) return
     const { text, caret } = readEditorState(root)
+    // Drop a stale trailing-break sentinel (e.g. the user typed after it).
+    // Sentinels serialize to nothing, so the text offset is unchanged and
+    // restoring the caret by offset is exact.
+    if (normalizeSentinel(root) && root.contains(window.getSelection()?.focusNode ?? null)) {
+      setCaretAtTextOffset(root, caret)
+    }
     setDraft(text)
     setTrigger(detectMentionTrigger(text, caret))
   }, [])
@@ -137,6 +150,9 @@ export function MessageInput() {
   }
 
   async function handlePaste(e: React.ClipboardEvent<HTMLDivElement>) {
+    // Someone upstream (e.g. a document-level capture handler) already
+    // claimed this paste — don't double-handle it.
+    if (e.defaultPrevented) return
     const cd = e.clipboardData
     if (!cd) return
     for (const item of Array.from(cd.items)) {
@@ -146,7 +162,7 @@ export function MessageInput() {
         e.preventDefault()
         const bytes = new Uint8Array(await file.arrayBuffer())
         const mime = file.type || "image/png"
-        await attachImage(bytes, mime, draft, replaceDraft)
+        await attachImage(bytes, mime, editorRef, replaceDraft)
         return
       }
     }
@@ -155,7 +171,7 @@ export function MessageInput() {
       e.preventDefault()
       try {
         const bytes = await readClipboardImageAsPng()
-        if (bytes) await attachImage(bytes, "image/png", draft, replaceDraft)
+        if (bytes) await attachImage(bytes, "image/png", editorRef, replaceDraft)
       } catch (err) {
         console.error("[chat image paste] failed:", err)
       }
@@ -254,13 +270,20 @@ export function MessageInput() {
     // default behaviour drop a `<div>` (which would break our text serializer).
     if (e.key === "Enter" && e.shiftKey) {
       e.preventDefault()
-      insertLineBreakAtCaret()
+      insertLineBreakAtCaret(editorRef.current ?? undefined)
       syncFromDOM()
       return
     }
   }
 
   const empty = draft.length === 0
+  const showSlash = slashQuery != null && slashMatches.length > 0 && !trigger
+  const wikiActive = trigger && results.length > 0
+    ? `${wikilinkListId}-opt-${Math.min(activeIdx, results.length - 1)}`
+    : undefined
+  const slashActive = showSlash
+    ? `${slashListId}-opt-${Math.min(slashActiveIdx, slashMatches.length - 1)}`
+    : undefined
 
   return (
     <div className="border-t border-border p-2.5" data-mdwriter-ai-composer>
@@ -280,6 +303,9 @@ export function MessageInput() {
           role="textbox"
           aria-multiline="true"
           aria-label="Message"
+          aria-autocomplete="list"
+          aria-controls={trigger ? wikilinkListId : showSlash ? slashListId : undefined}
+          aria-activedescendant={wikiActive ?? slashActive}
           onInput={syncFromDOM}
           onKeyDown={onKeyDown}
           onPaste={handlePaste}
@@ -291,15 +317,18 @@ export function MessageInput() {
         />
         {trigger && (
           <WikilinkPopover
-            notes={notes}
+            id={wikilinkListId}
+            results={results}
+            loading={notesStatus === "loading"}
             query={trigger.query}
             activeIndex={activeIdx}
             onHover={setActiveIdx}
             onSelect={selectNote}
           />
         )}
-        {slashQuery != null && slashMatches.length > 0 && !trigger && (
+        {showSlash && (
           <SlashPopover
+            id={slashListId}
             matches={slashMatches}
             activeIndex={slashActiveIdx}
             onHover={setSlashActiveIdx}
@@ -309,6 +338,7 @@ export function MessageInput() {
         <div className="absolute right-1.5 bottom-1.5">
           {running ? (
             <button
+              type="button"
               onClick={cancelSession}
               className="p-1.5 rounded-md bg-danger/15 text-danger hover:bg-danger/25 transition-colors"
               title="Stop"
@@ -318,6 +348,7 @@ export function MessageInput() {
             </button>
           ) : (
             <button
+              type="button"
               onClick={submit}
               disabled={!draft.trim() || !!busyElsewhere}
               className="p-1.5 rounded-md bg-accent text-accent-fg disabled:opacity-30 disabled:cursor-not-allowed hover:opacity-90 transition-opacity"
@@ -405,7 +436,7 @@ function insertSkillPillAtCaret(root: HTMLDivElement, skillName: string) {
  * the editor. Walks the tree the same way `readEditorState` does, so
  * offsets line up with the serialized text the trigger detector saw.
  */
-function textRangeFor(root: HTMLElement, startOffset: number, endOffset: number): Range | null {
+export function textRangeFor(root: HTMLElement, startOffset: number, endOffset: number): Range | null {
   let acc = 0
   let startSet = false
   let endSet = false
@@ -439,8 +470,9 @@ function textRangeFor(root: HTMLElement, startOffset: number, endOffset: number)
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return false
     const el = node as HTMLElement
-    if (el.classList.contains("ai-pill")) {
-      const len = `[[${el.dataset.target ?? el.textContent ?? ""}]]`.length
+    if (el.classList.contains(PILL_CLASS)) {
+      // Must match the serializer exactly — skill pills are `[[skill:x]]`.
+      const len = serializePill(el).length
       const parent = el.parentNode!
       const idx = Array.from(parent.childNodes).indexOf(el as ChildNode)
       if (!startSet && startOffset >= acc && startOffset <= acc + len) {
@@ -453,6 +485,7 @@ function textRangeFor(root: HTMLElement, startOffset: number, endOffset: number)
       return startSet && endSet
     }
     if (el.tagName === "BR") {
+      if (isSentinel(el)) return false // presentational, zero-width
       const parent = el.parentNode!
       const idx = Array.from(parent.childNodes).indexOf(el as ChildNode)
       if (!startSet && startOffset === acc) maybeSetStart(parent, idx)
@@ -479,11 +512,15 @@ function textRangeFor(root: HTMLElement, startOffset: number, endOffset: number)
  * a markdown image reference to the draft. The relative path is used so the
  * agent (which runs from the vault root) can resolve it with its Read tool.
  * Silently no-ops when there's no vault.
+ *
+ * The draft is read from the live editor DOM *after* the async write, never
+ * captured up front: the user can keep typing while the image is saved, and
+ * a closure-captured draft would wipe out those keystrokes.
  */
 async function attachImage(
   bytes: Uint8Array,
   mime: string,
-  draft: string,
+  editorRef: React.RefObject<HTMLDivElement | null>,
   replaceDraft: (text: string, caret?: number) => void,
 ) {
   const root = useStore.getState().rootPath
@@ -503,14 +540,18 @@ async function attachImage(
     return
   }
   const ref = `![${name}](${rel})`
+  const editor = editorRef.current
+  if (!editor) return // composer unmounted while the write was in flight
+  const draft = readEditorState(editor).text
   const sep = draft && !draft.endsWith("\n") ? "\n" : ""
   const next = `${draft}${sep}${ref}`
   replaceDraft(next)
 }
 
 function SlashPopover({
-  matches, activeIndex, onHover, onPick,
+  id, matches, activeIndex, onHover, onPick,
 }: {
+  id: string
   matches: SlashCommand[]
   activeIndex: number
   onHover: (i: number) => void
@@ -518,16 +559,23 @@ function SlashPopover({
 }) {
   return (
     <div
+      id={id}
+      role="listbox"
+      aria-label="Commands"
       className="absolute left-0 right-0 bottom-[calc(100%+4px)] z-[100] rounded-lg bg-elevated border border-border-strong overflow-hidden"
       style={{ boxShadow: "0 12px 32px -8px oklch(0 0 0 / 0.55), 0 2px 4px oklch(0 0 0 / 0.3)" }}
     >
-      <div className="text-[10px] uppercase tracking-[0.14em] text-text-subtle px-3 pt-2 pb-1">Commands</div>
+      <div aria-hidden="true" className="text-[10px] uppercase tracking-[0.14em] text-text-subtle px-3 pt-2 pb-1">Commands</div>
       {matches.map((cmd, i) => {
         const active = i === Math.min(activeIndex, matches.length - 1)
         return (
           <button
             key={cmd.name}
+            id={`${id}-opt-${i}`}
             type="button"
+            role="option"
+            aria-selected={active}
+            tabIndex={-1}
             onMouseDown={(e) => { e.preventDefault(); onPick(cmd) }}
             onMouseEnter={() => onHover(i)}
             className={`w-full flex items-start gap-2.5 px-3 py-2 text-left ${
@@ -639,12 +687,14 @@ function AgentBusyNotice() {
         Agent is busy in <span className="font-medium">{where}</span>.
       </span>
       <button
+        type="button"
         onClick={() => ipc.focusWindow(busy.ownerLabel).catch(console.error)}
         className="flex-none px-1.5 py-0.5 rounded bg-warning/15 hover:bg-warning/25 transition-colors"
       >
         Focus
       </button>
       <button
+        type="button"
         onClick={() => dismiss(null)}
         className="flex-none p-0.5 rounded text-text-subtle hover:text-text hover:bg-elevated transition-colors"
         title="Dismiss"

@@ -24,6 +24,13 @@ export function useChatPersistence() {
   // without re-subscribing on every chat mutation.
   const previousRoot = useRef<string | null>(null)
   const lastWrittenJson = useRef<Map<string, string>>(new Map())
+  // The exact Chat object last known to match disk. Lets the subscriber skip
+  // a chat by reference without stringifying it.
+  const lastWrittenChat = useRef<Map<string, Chat>>(new Map())
+  // True while hydration installs the on-disk chats, so the subscriber
+  // doesn't treat the swap as user edits (writes) or the previous vault's
+  // chats as deletions in the new vault.
+  const hydrating = useRef(false)
   const pendingTimers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
 
   // Hydrate when vault changes.
@@ -35,6 +42,7 @@ export function useChatPersistence() {
     for (const t of pendingTimers.current.values()) clearTimeout(t)
     pendingTimers.current.clear()
     lastWrittenJson.current.clear()
+    lastWrittenChat.current.clear()
 
     if (!rootPath) {
       useStore.getState().setChats({})
@@ -59,11 +67,18 @@ export function useChatPersistence() {
           }),
         )
         if (cancelled) return
-        useStore.getState().setChats(chats)
-        // Pre-fill `lastWrittenJson` so the persist effect doesn't immediately
-        // rewrite every loaded chat back to disk.
+        // Record what's on disk BEFORE installing it: the persist subscriber
+        // runs synchronously inside `setChats`, and must already know these
+        // chats are clean or it would rewrite every one of them.
         for (const chat of Object.values(chats)) {
           lastWrittenJson.current.set(chat.id, JSON.stringify(chat))
+          lastWrittenChat.current.set(chat.id, chat)
+        }
+        hydrating.current = true
+        try {
+          useStore.getState().setChats(chats)
+        } finally {
+          hydrating.current = false
         }
       } catch (e) {
         console.error("[chats] list failed", e)
@@ -74,10 +89,22 @@ export function useChatPersistence() {
 
   // Persist on chat change.
   useEffect(() => {
+    /** Stringify now and write only if it differs from what's on disk. */
+    function writeIfChanged(root: string, id: string, chat: Chat) {
+      const json = JSON.stringify(chat)
+      lastWrittenChat.current.set(id, chat)
+      if (lastWrittenJson.current.get(id) === json) return
+      lastWrittenJson.current.set(id, json)
+      ipc.writeChat(root, id, chat).catch((e) =>
+        console.error("[chats] write failed", id, e),
+      )
+    }
+
     const unsubscribe = useStore.subscribe((s, prev) => {
       const root = s.rootPath
       if (!root) return
       if (s.chats === prev.chats) return
+      if (hydrating.current) return
       // Diff chats: write new/changed, delete dropped.
       const oldChats = prev.chats
       const newChats = s.chats
@@ -88,22 +115,27 @@ export function useChatPersistence() {
           if (t) clearTimeout(t)
           pendingTimers.current.delete(id)
           lastWrittenJson.current.delete(id)
+          lastWrittenChat.current.delete(id)
           ipc.deleteChat(root, id).catch((e) => console.error("[chats] delete failed", id, e))
         }
       }
-      // Detect creates / updates.
+      // Detect creates / updates. Store updates are immutable, so an
+      // untouched chat keeps its object identity — skip it by reference.
+      // Serialization is deferred to the debounced write so a streaming turn
+      // costs one stringify per 400ms window, not one per token.
       for (const id of Object.keys(newChats)) {
         const chat = newChats[id]
-        const json = JSON.stringify(chat)
-        if (lastWrittenJson.current.get(id) === json) continue
+        if (chat === oldChats[id]) continue
         const existingTimer = pendingTimers.current.get(id)
         if (existingTimer) clearTimeout(existingTimer)
+        if (chat === lastWrittenChat.current.get(id)) {
+          // Reverted to exactly what's on disk — drop any queued write.
+          pendingTimers.current.delete(id)
+          continue
+        }
         const timer = setTimeout(() => {
           pendingTimers.current.delete(id)
-          lastWrittenJson.current.set(id, json)
-          ipc.writeChat(root, id, chat).catch((e) =>
-            console.error("[chats] write failed", id, e),
-          )
+          writeIfChanged(root, id, chat)
         }, WRITE_DEBOUNCE_MS)
         pendingTimers.current.set(id, timer)
       }
@@ -116,7 +148,7 @@ export function useChatPersistence() {
       for (const [id, timer] of pendingTimers.current.entries()) {
         clearTimeout(timer)
         const chat = useStore.getState().chats[id]
-        if (chat) ipc.writeChat(root, id, chat).catch(() => undefined)
+        if (chat) writeIfChanged(root, id, chat)
       }
       pendingTimers.current.clear()
     }

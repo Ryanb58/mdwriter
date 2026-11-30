@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest"
-import { getFrontmatterValues, setFrontmatterField, validatePropertyKey, yamlScalar } from "../doc"
+import {
+  formatYamlNumber,
+  getFrontmatterValues,
+  setFrontmatterField,
+  validatePropertyKey,
+  yamlScalar,
+} from "../doc"
 
 // 4.C2: a string written by the Properties pane must read back as the very
 // same string — never as a number, boolean, null or anything else.
@@ -13,6 +19,46 @@ const AMBIGUOUS = [
   "'x", "\"x", "a: b", "a #b", "- item", " lead", "trail ", "line\nbreak", "tab\there",
 ]
 const PLAIN = ["draft", "123 Main St", "hello world", "a\"b", "nullable", "trueish", "v1", "1st"]
+
+describe("yamlScalar numbers and Unicode separators (4.C2)", () => {
+  it.each([
+    [1e-7, "0.0000001"],
+    [1e21, "1000000000000000000000"],
+    [123456789012345678901234, "123456789012345690000000"],
+    [0.1 + 0.2, "0.30000000000000004"],
+    [-1.5e-10, "-0.00000000015"],
+    [1.5e300, `15${"0".repeat(299)}`],
+    [5e-324, `0.${"0".repeat(323)}5`],
+    [-0, "0"],
+    [42, "42"],
+    [-3.25, "-3.25"],
+  ])("formats %d without exponent notation and reads it back", (n, expected) => {
+    expect(formatYamlNumber(n)).toBe(expected)
+    expect(yamlScalar(n)).toBe(expected)
+    const text = setFrontmatterField("body", "k", n)
+    expect(text).toContain(`k: ${expected}\n`)
+    expect(getFrontmatterValues(text)).toEqual({ k: Object.is(n, -0) ? 0 : n })
+  })
+
+  it("writes non-finite numbers as null", () => {
+    expect(yamlScalar(Number.NaN)).toBe("null")
+    expect(yamlScalar(Number.POSITIVE_INFINITY)).toBe("null")
+  })
+
+  it.each(["\u2028", "a\u2028b", "a\u2029b", "a\u0085b", "x\u0080y\u009f", "\u2028\u2029\u0085"])(
+    "escapes %j as \\uXXXX inside a double-quoted scalar and round-trips",
+    (v) => {
+      const out = yamlScalar(v)
+      expect(out.startsWith('"')).toBe(true)
+      expect(out).not.toMatch(/[\u0080-\u009f\u2028\u2029]/)
+      expect(out).toMatch(/\\u(?:2028|2029|0085|0080|009f)/)
+      expect(JSON.parse(out)).toBe(v)
+      const text = setFrontmatterField("---\nother: 1\n---\n\nbody", "k", v)
+      expect(getFrontmatterValues(text)).toEqual({ other: 1, k: v })
+      expect(getFrontmatterValues(setFrontmatterField("body", "k", [v, "z"]))).toEqual({ k: [v, "z"] })
+    },
+  )
+})
 
 describe("yamlScalar (4.C2)", () => {
   it.each(AMBIGUOUS)("quotes %j so it reads back as the same string", (v) => {

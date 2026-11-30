@@ -2,12 +2,35 @@ use super::fs::run_blocking;
 use crate::errors::{AppError, Result};
 use crate::state::AppState;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use notify_debouncer_full::{new_debouncer, DebouncedEvent, Debouncer, FileIdMap};
+use notify_debouncer_full::{
+    new_debouncer_opt, DebounceEventHandler, DebouncedEvent, Debouncer, NoCache,
+};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tauri::{Emitter, Manager};
+
+/// The production debouncer type, shared with `WindowState::watcher`.
+pub type VaultDebouncer = Debouncer<RecommendedWatcher, NoCache>;
+
+/// Build a vault debouncer: 150ms debounce, `NoCache` file-id cache.
+///
+/// `NoCache`, not the default `FileIdMap`: nothing ever calls `add_root` on
+/// that map, so it never knew the vault and instead walked/stat'ed the path of
+/// every create/modify it hadn't seen yet, keeping an entry per path. Its only
+/// payoff is stitching rename halves by file id when the backend gives no
+/// rename tracker (macOS FSEvents); our callback only reads `event.paths`, and
+/// an unstitched rename still reports both the old and the new path.
+pub fn new_vault_debouncer<F: DebounceEventHandler>(handler: F) -> notify::Result<VaultDebouncer> {
+    new_debouncer_opt::<_, RecommendedWatcher, NoCache>(
+        Duration::from_millis(150),
+        None,
+        handler,
+        NoCache,
+        notify::Config::default(),
+    )
+}
 
 #[derive(Serialize, Clone, Debug)]
 pub struct VaultChangeEvent {
@@ -49,9 +72,7 @@ fn start_watcher_blocking<R: tauri::Runtime>(
     // vault it doesn't have open.
     let label_for_emit = label.to_string();
     let root_for_filter = root.clone();
-    let mut debouncer = new_debouncer(
-        Duration::from_millis(150),
-        None,
+    let mut debouncer = new_vault_debouncer(
         move |result: notify_debouncer_full::DebounceEventResult| {
             let events = match result {
                 Ok(events) => events,
@@ -117,7 +138,7 @@ fn start_watcher_blocking<R: tauri::Runtime>(
 fn store_watcher(
     state: &AppState,
     label: &str,
-    debouncer: Debouncer<RecommendedWatcher, FileIdMap>,
+    debouncer: VaultDebouncer,
 ) {
     let previous = state
         .get_or_create(label)
@@ -319,13 +340,79 @@ mod tests {
 
     /// A real debouncer of the production type watching `dir`, so the drop
     /// semantics under test are the ones that ship.
-    fn debouncer_for(dir: &TempDir) -> Debouncer<RecommendedWatcher, FileIdMap> {
-        let mut debouncer = new_debouncer(Duration::from_millis(150), None, |_result| {}).unwrap();
+    fn debouncer_for(dir: &TempDir) -> VaultDebouncer {
+        let mut debouncer = new_vault_debouncer(|_result| {}).unwrap();
         debouncer
             .watcher()
             .watch(dir.path(), RecursiveMode::Recursive)
             .unwrap();
         debouncer
+    }
+
+    /// Collect batches from `rx` until every path in `expected` has been seen,
+    /// or panic after 5s. Generous on purpose: slow CI must not flake.
+    fn await_paths(rx: &std::sync::mpsc::Receiver<Vec<PathBuf>>, expected: &[&Path], step: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        while !expected.iter().all(|p| seen.contains(*p)) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(batch) => seen.extend(batch),
+                Err(_) => panic!("{step}: expected {expected:?} within 5s, saw {seen:?}"),
+            }
+        }
+    }
+
+    /// Let the debouncer flush whatever trailing events the last step left
+    /// (e.g. the close-write after a create), so they can't satisfy the next
+    /// step's expectation by accident.
+    fn settle(rx: &std::sync::mpsc::Receiver<Vec<PathBuf>>) {
+        std::thread::sleep(Duration::from_millis(500));
+        while rx.try_recv().is_ok() {}
+    }
+
+    #[test]
+    fn real_watcher_reports_create_modify_rename_delete() {
+        // End to end through the production debouncer construction (NoCache)
+        // and `changed_paths`: without the file-id cache a rename may surface
+        // as separate from/to (or remove/create) events, but both the old and
+        // the new path must still be reported.
+        let vault = tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<PathBuf>>();
+        let root_for_filter = root.clone();
+        let mut debouncer =
+            new_vault_debouncer(move |result: notify_debouncer_full::DebounceEventResult| {
+                if let Ok(events) = result {
+                    let paths = changed_paths(events, &root_for_filter);
+                    if !paths.is_empty() {
+                        let _ = tx.send(paths);
+                    }
+                }
+            })
+            .unwrap();
+        debouncer
+            .watcher()
+            .watch(&root, RecursiveMode::Recursive)
+            .unwrap();
+
+        let a = root.join("a.md");
+        let b = root.join("b.md");
+
+        std::fs::write(&a, "one").unwrap();
+        await_paths(&rx, &[&a], "create");
+        settle(&rx);
+
+        std::fs::write(&a, "two").unwrap();
+        await_paths(&rx, &[&a], "modify");
+        settle(&rx);
+
+        std::fs::rename(&a, &b).unwrap();
+        await_paths(&rx, &[&a, &b], "rename");
+        settle(&rx);
+
+        std::fs::remove_file(&b).unwrap();
+        await_paths(&rx, &[&b], "delete");
     }
 
     #[test]

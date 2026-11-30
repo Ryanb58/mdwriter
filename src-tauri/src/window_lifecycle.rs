@@ -705,9 +705,8 @@ fn show_and_focus<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::RecommendedWatcher;
+    use crate::commands::watch::{new_vault_debouncer, VaultDebouncer};
     use notify::{RecursiveMode, Watcher};
-    use notify_debouncer_full::{new_debouncer, Debouncer, FileIdMap};
     use std::cell::Cell;
     use std::collections::HashSet;
     use std::sync::Arc;
@@ -1013,8 +1012,8 @@ mod tests {
 
     /// A real watcher of the production type, so the drop under test is the drop
     /// that ships.
-    fn watch(dir: &TempDir) -> Debouncer<RecommendedWatcher, FileIdMap> {
-        let mut debouncer = new_debouncer(Duration::from_millis(150), None, |_result| {}).unwrap();
+    fn watch(dir: &TempDir) -> VaultDebouncer {
+        let mut debouncer = new_vault_debouncer(|_result| {}).unwrap();
         debouncer
             .watcher()
             .watch(dir.path(), RecursiveMode::Recursive)

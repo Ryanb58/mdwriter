@@ -10,10 +10,109 @@ const FOCUSABLE_SELECTOR = [
   '[contenteditable]:not([contenteditable="false"])',
 ].join(",")
 
-function focusableWithin(root: HTMLElement): HTMLElement[] {
-  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) => !el.hasAttribute("disabled") && el.offsetParent !== null,
-  )
+function isTabbable(el: HTMLElement): boolean {
+  if (el.hasAttribute("disabled")) return false
+  // Negative tabindex removes an element from the Tab order even when the
+  // selector matched it by tag (`button`, `input`, contenteditable, ...).
+  const tabindex = el.getAttribute("tabindex")
+  if (tabindex !== null && tabindex.trim() !== "" && Number(tabindex) < 0) return false
+  // Inert subtrees (e.g. a SidePanel's rail while its drawer is open) can't
+  // take focus; treating them as the first/last stop breaks the wrap.
+  if (el.closest("[inert]")) return false
+  return el.offsetParent !== null
+}
+
+export function focusableWithin(root: HTMLElement): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(isTabbable)
+}
+
+type TrapEntry = {
+  root: HTMLElement
+  escapeRef: RefObject<(() => void) | undefined>
+  /** Where focus returns when this trap deactivates. */
+  opener: HTMLElement | null
+}
+
+/**
+ * Active traps, bottom → top. Only the topmost trap handles Tab and Escape:
+ * a modal opened over an overlay drawer owns the keyboard until it closes,
+ * and one Escape closes one layer.
+ */
+const stack: TrapEntry[] = []
+
+function topTrap(): TrapEntry | undefined {
+  return stack[stack.length - 1]
+}
+
+function onDocumentKeyDown(e: KeyboardEvent) {
+  const top = topTrap()
+  if (!top) return
+  if (e.key === "Escape") {
+    // A top layer without onEscape (e.g. it handles Escape itself, or must
+    // not be dismissed by it) still shields the layers beneath it.
+    const onEscape = top.escapeRef.current
+    if (!onEscape) return
+    e.preventDefault()
+    onEscape()
+    return
+  }
+  if (e.key !== "Tab" || e.defaultPrevented) return
+  const root = top.root
+  const focusables = focusableWithin(root)
+  if (focusables.length === 0) {
+    e.preventDefault()
+    return
+  }
+  const first = focusables[0]
+  const last = focusables[focusables.length - 1]
+  const current = document.activeElement as HTMLElement | null
+  const outside = !current || !root.contains(current)
+  if (outside || focusables.length === 1) {
+    e.preventDefault()
+    ;(e.shiftKey ? last : first).focus()
+  } else if (e.shiftKey && current === first) {
+    e.preventDefault()
+    last.focus()
+  } else if (!e.shiftKey && current === last) {
+    e.preventDefault()
+    first.focus()
+  }
+}
+
+function pushTrap(entry: TrapEntry) {
+  // A trap nested inside the new one's root (it activated in the same commit:
+  // child effects run first) belongs above it.
+  const nestedAt = stack.findIndex((t) => entry.root !== t.root && entry.root.contains(t.root))
+  if (nestedAt === -1) stack.push(entry)
+  else stack.splice(nestedAt, 0, entry)
+  if (stack.length === 1) document.addEventListener("keydown", onDocumentKeyDown)
+}
+
+function popTrap(entry: TrapEntry) {
+  const i = stack.indexOf(entry)
+  if (i === -1) return
+  const wasTop = i === stack.length - 1
+  stack.splice(i, 1)
+  if (stack.length === 0) document.removeEventListener("keydown", onDocumentKeyDown)
+
+  if (!wasTop) {
+    // A lower layer went away underneath the top one: don't touch focus. If
+    // the layer above was opened from inside it, hand over our opener so the
+    // chain still unwinds somewhere sensible.
+    const above = stack[i]
+    if (above && (!above.opener || entry.root.contains(above.opener))) above.opener = entry.opener
+    return
+  }
+
+  const opener = entry.opener
+  if (opener && opener.isConnected && !opener.closest("[inert]")) {
+    opener.focus?.()
+    if (document.activeElement === opener) return
+  }
+  // Opener is gone: keep focus within the layer that is now on top rather
+  // than letting it fall to <body> behind a still-open modal.
+  const next = topTrap()
+  if (next && !next.root.contains(document.activeElement)) focusableWithin(next.root)[0]?.focus()
 }
 
 /**
@@ -24,6 +123,10 @@ function focusableWithin(root: HTMLElement): HTMLElement[] {
  * deactivation, focus returns to whichever element had focus before
  * activation. Escape calls `onEscape` (callers wire this up to close the
  * overlay).
+ *
+ * Traps stack: only the most recently activated trap handles Tab/Escape, so a
+ * dialog over an overlay drawer keeps focus and Escape closes one layer at a
+ * time. A trap that deactivates while another is above it leaves focus alone.
  *
  * `onEscape` is kept in a ref so an unstable callback identity never re-runs
  * the effect: a host re-render must not steal or restore focus.
@@ -55,51 +158,21 @@ export function useFocusTrap(
     const root = ref.current
     if (!root) return
 
-    const previouslyFocused = openerRef.current
+    const entry: TrapEntry = { root, escapeRef, opener: openerRef.current }
+    pushTrap(entry)
 
     // Defer to allow the slide-in transition's first frame to land before
     // moving focus — avoids the first focusable element jumping into view.
     const focusTimer = window.setTimeout(() => {
-      // Respect focus a child already claimed (autoFocus attribute).
-      if (!autoFocusRef.current || root.contains(document.activeElement)) return
+      // Respect focus a child already claimed (autoFocus attribute), and
+      // never pull focus out of a layer stacked above this one.
+      if (!autoFocusRef.current || topTrap() !== entry || root.contains(document.activeElement)) return
       focusableWithin(root)[0]?.focus()
     }, 0)
 
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (!escapeRef.current) return
-        e.preventDefault()
-        escapeRef.current()
-        return
-      }
-      if (e.key !== "Tab" || e.defaultPrevented) return
-      const focusables = focusableWithin(root)
-      if (focusables.length === 0) {
-        e.preventDefault()
-        return
-      }
-      const first = focusables[0]
-      const last = focusables[focusables.length - 1]
-      const current = document.activeElement as HTMLElement | null
-      const outside = !current || !root.contains(current)
-      if (outside || focusables.length === 1) {
-        e.preventDefault()
-        ;(e.shiftKey ? last : first).focus()
-      } else if (e.shiftKey && current === first) {
-        e.preventDefault()
-        last.focus()
-      } else if (!e.shiftKey && current === last) {
-        e.preventDefault()
-        first.focus()
-      }
-    }
-
-    document.addEventListener("keydown", onKeyDown)
     return () => {
       window.clearTimeout(focusTimer)
-      document.removeEventListener("keydown", onKeyDown)
-      // Return focus to whatever triggered the overlay.
-      if (previouslyFocused && previouslyFocused.isConnected) previouslyFocused.focus?.()
+      popTrap(entry)
     }
   }, [active, ref])
 }

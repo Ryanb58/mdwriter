@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, fireEvent, render, screen } from "@testing-library/react"
-import { useRef, useState } from "react"
+import { useRef, useState, type ReactNode } from "react"
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { useFocusTrap } from "../useFocusTrap"
 
@@ -144,5 +144,204 @@ describe("useFocusTrap", () => {
     fireEvent.keyDown(document, { key: "Escape" })
     expect(first).not.toHaveBeenCalled()
     expect(second).toHaveBeenCalledTimes(1)
+  })
+
+  it("excludes disabled, tabindex=-1 and [inert] subtrees from the Tab order", async () => {
+    vi.useFakeTimers()
+    function H() {
+      const ref = useRef<HTMLDivElement>(null)
+      useFocusTrap(ref, true)
+      return (
+        <div ref={ref}>
+          <button disabled>dis</button>
+          <button tabIndex={-1}>neg</button>
+          <button>a</button>
+          <button>b</button>
+          <div inert>
+            <button>inert-btn</button>
+          </div>
+        </div>
+      )
+    }
+    render(<H />)
+    await act(async () => {
+      vi.advanceTimersByTime(5)
+    })
+    expect(document.activeElement?.textContent).toBe("a")
+    screen.getByText("b").focus()
+    fireEvent.keyDown(document.activeElement!, { key: "Tab" })
+    expect(document.activeElement?.textContent).toBe("a")
+    fireEvent.keyDown(document.activeElement!, { key: "Tab", shiftKey: true })
+    expect(document.activeElement?.textContent).toBe("b")
+  })
+})
+
+describe("useFocusTrap stacking", () => {
+  function Trap({ name, onEscape, children }: { name: string; onEscape?: () => void; children?: ReactNode }) {
+    const ref = useRef<HTMLDivElement>(null)
+    useFocusTrap(ref, true, onEscape)
+    return (
+      <div ref={ref} data-testid={name}>
+        <button>{name}1</button>
+        <button>{name}2</button>
+        {children}
+      </div>
+    )
+  }
+
+  it("sibling: a newer trap owns Tab; the older one doesn't steal focus; Escape closes one layer", async () => {
+    vi.useFakeTimers()
+    const escA = vi.fn()
+    function H() {
+      const [b, setB] = useState(false)
+      return (
+        <>
+          <Trap name="a" onEscape={escA} />
+          <button onClick={() => setB(true)}>openB</button>
+          {b && <Trap name="b" onEscape={() => setB(false)} />}
+        </>
+      )
+    }
+    render(<H />)
+    await act(async () => {
+      vi.advanceTimersByTime(5)
+    })
+    const openB = screen.getByText("openB")
+    openB.focus()
+    await act(async () => {
+      fireEvent.click(openB)
+    })
+    await act(async () => {
+      vi.advanceTimersByTime(5)
+    })
+    expect(document.activeElement?.textContent).toBe("b1")
+    // (jsdom has no native Tab movement; the trap only acts at the edges.)
+    // Before the fix the older trap A saw focus "outside" itself and pulled it in.
+    fireEvent.keyDown(document.activeElement!, { key: "Tab", shiftKey: true })
+    expect(document.activeElement?.textContent).toBe("b2")
+    fireEvent.keyDown(document.activeElement!, { key: "Tab" })
+    expect(document.activeElement?.textContent).toBe("b1")
+
+    // One Escape: only B closes, focus returns to its opener (LIFO).
+    await act(async () => {
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" })
+    })
+    expect(screen.queryByTestId("b")).toBeNull()
+    expect(escA).not.toHaveBeenCalled()
+    expect(document.activeElement).toBe(openB)
+
+    // A is top again: Tab from outside re-enters A.
+    fireEvent.keyDown(document.activeElement!, { key: "Tab" })
+    expect(document.activeElement?.textContent).toBe("a1")
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" })
+    expect(escA).toHaveBeenCalledTimes(1)
+  })
+
+  it("nested (modal inside an overlay drawer): Tab stays in the inner trap, Escape closes only it", async () => {
+    vi.useFakeTimers()
+    const outerEsc = vi.fn()
+    function Outer() {
+      const [modal, setModal] = useState(false)
+      return (
+        <Trap name="o" onEscape={outerEsc}>
+          <button onClick={() => setModal(true)}>open-inner</button>
+          {modal && <Trap name="i" onEscape={() => setModal(false)} />}
+        </Trap>
+      )
+    }
+    render(<Outer />)
+    await act(async () => {
+      vi.advanceTimersByTime(5)
+    })
+    const opener = screen.getByText("open-inner")
+    opener.focus()
+    await act(async () => {
+      fireEvent.click(opener)
+    })
+    await act(async () => {
+      vi.advanceTimersByTime(5)
+    })
+    expect(document.activeElement?.textContent).toBe("i1")
+    screen.getByText("i2").focus()
+    fireEvent.keyDown(document.activeElement!, { key: "Tab" })
+    expect(document.activeElement?.textContent).toBe("i1")
+    await act(async () => {
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" })
+    })
+    expect(outerEsc).not.toHaveBeenCalled()
+    expect(screen.queryByTestId("i")).toBeNull()
+    expect(document.activeElement).toBe(opener)
+  })
+
+  it("a top trap without onEscape shields the layers below from Escape", async () => {
+    vi.useFakeTimers()
+    const escA = vi.fn()
+    render(
+      <>
+        <Trap name="a" onEscape={escA} />
+        <Trap name="b" />
+      </>,
+    )
+    await act(async () => {
+      vi.advanceTimersByTime(5)
+    })
+    fireEvent.keyDown(document, { key: "Escape" })
+    expect(escA).not.toHaveBeenCalled()
+  })
+
+  it("a lower trap deactivating under the top one leaves focus in the top trap", async () => {
+    vi.useFakeTimers()
+    function H() {
+      const [a, setA] = useState(true)
+      return (
+        <>
+          <button onClick={() => setA(false)}>closeA</button>
+          {a && <Trap name="a" />}
+          <Trap name="b" />
+        </>
+      )
+    }
+    render(<H />)
+    await act(async () => {
+      vi.advanceTimersByTime(5)
+    })
+    const b2 = screen.getByText("b2")
+    b2.focus()
+    await act(async () => {
+      fireEvent.click(screen.getByText("closeA"))
+    })
+    expect(document.activeElement).toBe(b2)
+    fireEvent.keyDown(document.activeElement!, { key: "Tab" })
+    expect(document.activeElement?.textContent).toBe("b1")
+  })
+
+  it("top trap closing with a removed opener moves focus into the trap below, not <body>", async () => {
+    vi.useFakeTimers()
+    function H() {
+      const [b, setB] = useState(false)
+      return (
+        <Trap name="a">
+          {!b && <button onClick={() => setB(true)}>ephemeral-opener</button>}
+          {b && <Trap name="b" onEscape={() => setB(false)} />}
+        </Trap>
+      )
+    }
+    render(<H />)
+    await act(async () => {
+      vi.advanceTimersByTime(5)
+    })
+    const opener = screen.getByText("ephemeral-opener")
+    opener.focus()
+    await act(async () => {
+      fireEvent.click(opener)
+    })
+    await act(async () => {
+      vi.advanceTimersByTime(5)
+    })
+    expect(document.activeElement?.textContent).toBe("b1")
+    await act(async () => {
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" })
+    })
+    expect(screen.getByTestId("a").contains(document.activeElement)).toBe(true)
   })
 })

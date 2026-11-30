@@ -133,11 +133,12 @@ fn scan_dir(dir: &Path, source: SkillSource, vault_root: Option<&Path>, out: &mu
             Some(n) => n.to_string(),
             None => continue,
         };
-        let raw = match std::fs::read_to_string(&skill_md) {
-            Ok(s) => s,
-            Err(_) => continue,
+        let head = match std::fs::File::open(&skill_md).and_then(read_skill_head) {
+            Ok(Some(head)) => head,
+            // Unreadable or not UTF-8 (read_to_string used to fail on that too).
+            _ => continue,
         };
-        let (name, description) = parse_meta(&raw, &dir_name);
+        let (name, description) = parse_meta_head(&head.text, head.truncated, &dir_name);
         let abs_path = skill_md.to_string_lossy().into_owned();
         let vault_rel_path = vault_root.and_then(|root| {
             pathdiff(&skill_md, root).map(|p| p.to_string_lossy().into_owned())
@@ -157,11 +158,70 @@ fn pathdiff(file: &Path, root: &Path) -> Option<PathBuf> {
     file.strip_prefix(root).ok().map(|p| p.to_path_buf())
 }
 
+/// How much of each SKILL.md is read. Only the frontmatter and the first body
+/// line are used, and real frontmatter is well under 1 KiB, so this is far
+/// more than enough — but it bounds the work (and memory) a hostile file in a
+/// cloned vault's `.claude/skills` can cost: the reader's nested-block checks
+/// scale with nesting depth × block size, and a multi-GB file used to be read
+/// into memory whole.
+///
+/// Files larger than the cap are parsed from their first `SKILL_READ_CAP`
+/// bytes only (cut back to a UTF-8 boundary). A frontmatter block whose
+/// closing `---` line (with its line break) does not fit inside the cap is
+/// treated as unterminated
+/// (name = folder name, description = first line after the opener), and a
+/// NUL inside the frontmatter still ends it. A file whose frontmatter closes
+/// inside the cap gets exactly the result it got before, except when its
+/// first non-blank body line starts within 80 chars of the cap (the snippet
+/// is then cut short) or after it (empty description), and invalid UTF-8
+/// after the cap no longer hides the skill.
+const SKILL_READ_CAP: usize = 128 * 1024;
+
+/// The (possibly truncated) start of a SKILL.md.
+struct SkillHead {
+    text: String,
+    /// The file continues past `text`.
+    truncated: bool,
+}
+
+/// Reads at most `SKILL_READ_CAP + 1` bytes from `reader` (the extra byte only
+/// tells whether the file is longer than the cap). `Ok(None)` when the
+/// prefix is not UTF-8 — the old `read_to_string` skipped such files.
+fn read_skill_head(reader: impl std::io::Read) -> std::io::Result<Option<SkillHead>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader
+        .take(SKILL_READ_CAP as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let truncated = bytes.len() > SKILL_READ_CAP;
+    if truncated {
+        bytes.truncate(SKILL_READ_CAP);
+        // A multi-byte character cut in half by the cap is dropped, but only
+        // an *incomplete* trailing sequence: invalid bytes still reject.
+        if let Err(e) = std::str::from_utf8(&bytes) {
+            if e.error_len().is_some() {
+                return Ok(None);
+            }
+            bytes.truncate(e.valid_up_to());
+        }
+    }
+    Ok(String::from_utf8(bytes)
+        .ok()
+        .map(|text| SkillHead { text, truncated }))
+}
+
+#[cfg(test)]
 fn parse_meta(raw: &str, dir_name: &str) -> (String, String) {
+    parse_meta_head(raw, false, dir_name)
+}
+
+/// `raw` is the start of the file; `truncated` says the file continues past
+/// it (see `SKILL_READ_CAP` for what that changes).
+fn parse_meta_head(raw: &str, truncated: bool, dir_name: &str) -> (String, String) {
     // Deliberate change from the gray_matter version: a UTF-8 BOM no longer
     // hides the frontmatter (it used to surface as a "\u{feff}---" description).
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let (matter, body) = split_frontmatter(raw);
+    let (matter, body) = split_frontmatter(raw, truncated);
     let (fm_name, fm_desc) = match matter {
         // yaml-rust2's scanner treats NUL as end of input (`is_z`), so the old
         // loader silently ignored everything from the first NUL on.
@@ -184,7 +244,11 @@ fn parse_meta(raw: &str, dir_name: &str) -> (String, String) {
 /// and trimmed; `None` when it is absent, empty, or never closed. The body is
 /// everything after the closing line — or, when unclosed, everything after the
 /// opening line; without an opening line it is the whole input.
-fn split_frontmatter(raw: &str) -> (Option<String>, &str) {
+///
+/// With `truncated` (`raw` is only the start of the file) a last line with no
+/// line break after it may continue past the cut (`---` could be `----`), so
+/// it never closes the block.
+fn split_frontmatter(raw: &str, truncated: bool) -> (Option<String>, &str) {
     if raw.len() <= 3 {
         return (None, "");
     }
@@ -194,9 +258,9 @@ fn split_frontmatter(raw: &str) -> (Option<String>, &str) {
     };
     let mut matter = String::new();
     for line in rest.lines() {
-        if line.trim_end() == "---" {
-            // `line` borrows from `rest`, so its end is a valid byte offset.
-            let end = line.as_ptr() as usize - rest.as_ptr() as usize + line.len();
+        // `line` borrows from `rest`, so its end is a valid byte offset.
+        let end = line.as_ptr() as usize - rest.as_ptr() as usize + line.len();
+        if line.trim_end() == "---" && !(truncated && end == rest.len()) {
             let matter = matter.trim();
             let matter = (!matter.is_empty()).then(|| matter.to_string());
             return (matter, &rest[end..]);
@@ -316,7 +380,13 @@ fn frontmatter_name_description(
 }
 
 /// Nesting limit for the structural checks, so a hostile file can't recurse
-/// deeply; anything deeper is treated as unparsable.
+/// deeply; anything deeper is treated as unparsable. Every nested block
+/// (map or list) below a top-level key counts one level, so a value may hold
+/// up to 64 nested levels; the 65th makes the whole frontmatter fall back.
+/// (yaml-rust2 had no limit and overflowed the stack on deep input.)
+///
+/// Each level re-reads a de-indented copy of its block, so the work is
+/// O(depth × frontmatter size); `SKILL_READ_CAP` keeps that bounded.
 const MAX_DEPTH: usize = 64;
 
 #[derive(PartialEq, Eq, Hash)]
@@ -568,7 +638,9 @@ fn validate_node(block: &str, depth: usize) -> Option<()> {
     let end = if is_item(lines[start]) {
         skip_nested(&lines, start, true, depth + 1)?
     } else if looks_like_mapping_entry(lines[start]) {
-        return frontmatter_name_description(block.trim(), depth + 1).map(|_| ());
+        // Same depth: the `skip_nested` that built this block already counted
+        // the level (counting it twice capped maps at ~32 levels).
+        return frontmatter_name_description(block.trim(), depth).map(|_| ());
     } else {
         parse_node(&lines, start, 0)?.1
     };
@@ -1277,6 +1349,188 @@ mod tests {
             "]".repeat(100_000)
         );
         assert_eq!(parse_meta(&flow, "dir").0, "deep");
+    }
+
+    /// Serves `prefix` then `fill` repeated up to `total` bytes, counting every
+    /// byte handed out — a multi-MB "file" without allocating it.
+    struct GenReader {
+        data: Vec<u8>,
+        fill: &'static [u8],
+        total: usize,
+        served: usize,
+    }
+
+    impl GenReader {
+        fn new(prefix: &str, fill: &'static str, total: usize) -> Self {
+            Self { data: prefix.as_bytes().to_vec(), fill: fill.as_bytes(), total, served: 0 }
+        }
+    }
+
+    impl std::io::Read for GenReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let mut n = 0;
+            while n < buf.len() && self.served < self.total {
+                let byte = match self.data.get(self.served) {
+                    Some(&b) => b,
+                    None => self.fill[(self.served - self.data.len()) % self.fill.len()],
+                };
+                buf[n] = byte;
+                n += 1;
+                self.served += 1;
+            }
+            Ok(n)
+        }
+    }
+
+    fn parse_from_reader(reader: &mut GenReader) -> (String, String) {
+        let head = read_skill_head(&mut *reader).unwrap().expect("utf-8");
+        assert!(head.truncated);
+        assert!(head.text.len() <= SKILL_READ_CAP);
+        parse_meta_head(&head.text, head.truncated, "dir")
+    }
+
+    const FIVE_MB: usize = 5 * 1024 * 1024;
+
+    #[test]
+    fn huge_skill_file_reads_only_the_cap_and_keeps_closed_frontmatter() {
+        let mut reader = GenReader::new(
+            "---\nname: big\ndescription: d\n---\nbody line\n",
+            "junk ---\n...\n---\n",
+            FIVE_MB,
+        );
+        let start = std::time::Instant::now();
+        let got = parse_from_reader(&mut reader);
+        assert_eq!(got, ("big".to_string(), "d".to_string()));
+        assert!(reader.served <= SKILL_READ_CAP + 1, "read {} bytes", reader.served);
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+
+        // No description → the first body line, as before.
+        let mut reader = GenReader::new("---\nname: big\n---\n\nfirst\n", "x", FIVE_MB);
+        assert_eq!(parse_from_reader(&mut reader), ("big".to_string(), "first".to_string()));
+    }
+
+    #[test]
+    fn huge_unterminated_frontmatter_falls_back_within_the_cap() {
+        // 5 MB of keys that never close: unterminated → folder name + the
+        // first line after the opener (the pre-existing fallback).
+        let mut reader = GenReader::new("---\nname: open\n", "k: v\n", FIVE_MB);
+        let start = std::time::Instant::now();
+        let got = parse_from_reader(&mut reader);
+        assert_eq!(got, ("dir".to_string(), "name: open".to_string()));
+        assert!(reader.served <= SKILL_READ_CAP + 1, "read {} bytes", reader.served);
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+
+        // Frontmatter that does close, but only past the cap: same fallback.
+        let mut prefix = String::from("---\nname: late\n");
+        prefix.push_str(&"x: y\n".repeat(SKILL_READ_CAP / 5 + 10));
+        prefix.push_str("---\nbody\n");
+        let mut reader = GenReader::new(&prefix, "z", prefix.len());
+        assert_eq!(parse_from_reader(&mut reader), ("dir".to_string(), "name: late".to_string()));
+    }
+
+    #[test]
+    fn a_closing_line_cut_by_the_cap_does_not_close_the_frontmatter() {
+        // `----` straddling the cap: only `---` is inside it, which must not be
+        // read as the closing line.
+        let mut prefix = String::from("---\nname: cut\nx: ");
+        prefix.push_str(&"y".repeat(SKILL_READ_CAP - 3 - prefix.len() - 1));
+        prefix.push('\n');
+        assert_eq!(prefix.len(), SKILL_READ_CAP - 3);
+        prefix.push_str("----\nmore: 1\n---\nbody\n");
+        let mut reader = GenReader::new(&prefix, "z", prefix.len());
+        assert_eq!(parse_from_reader(&mut reader), ("dir".to_string(), "name: cut".to_string()));
+        // Read whole (below the cap), `----` is not a closing line either: the
+        // block runs to the later `---` and is rejected as invalid YAML.
+        let small = prefix.replacen(&"y".repeat(1000), "", 1);
+        assert_eq!(parse_meta(&small, "dir"), ("dir".to_string(), "body".to_string()));
+    }
+
+    #[test]
+    fn read_skill_head_handles_utf8_at_the_cap() {
+        // A 3-byte character straddling the cap is dropped, not fatal.
+        let mut prefix = String::from("---\nname: utf\n---\n");
+        prefix.push_str(&"a".repeat(SKILL_READ_CAP - 1 - prefix.len()));
+        prefix.push('€');
+        let mut reader = GenReader::new(&prefix, "b", prefix.len() + 10);
+        let head = read_skill_head(&mut reader).unwrap().expect("utf-8 prefix");
+        assert!(head.truncated);
+        assert_eq!(head.text.len(), SKILL_READ_CAP - 1);
+        // Invalid UTF-8 inside the cap still skips the file, like
+        // read_to_string did; a small valid file is read whole.
+        let bad: &[u8] = b"---\nname: \xff\n---\n";
+        assert!(read_skill_head(bad).unwrap().is_none());
+        let ok: &[u8] = b"---\nname: ok\n---\nbody";
+        let head = read_skill_head(ok).unwrap().unwrap();
+        assert!(!head.truncated);
+        assert_eq!(parse_meta_head(&head.text, false, "dir"), ("ok".to_string(), "body".to_string()));
+    }
+
+    /// `levels` nested maps under `m`, the deepest filled with `key` lines up
+    /// to about `bytes` of frontmatter.
+    fn nested_frontmatter(levels: usize, key: impl Fn(usize) -> String, bytes: usize) -> String {
+        let mut raw = String::from("---\nname: n\nm:\n");
+        for d in 1..levels {
+            raw.push_str(&" ".repeat(d));
+            raw.push_str("a:\n");
+        }
+        let mut i = 0;
+        loop {
+            raw.push_str(&" ".repeat(levels));
+            raw.push_str(&key(i));
+            raw.push('\n');
+            i += 1;
+            if raw.len() >= bytes {
+                break;
+            }
+        }
+        raw.push_str("---\nbody");
+        raw
+    }
+
+    #[test]
+    fn nested_maps_are_accepted_up_to_max_depth() {
+        let distinct = |i: usize| format!("k{i}: v");
+        let at_limit = nested_frontmatter(MAX_DEPTH, distinct, 0);
+        assert_eq!(parse_meta(&at_limit, "dir"), ("n".to_string(), "body".to_string()));
+        let too_deep = nested_frontmatter(MAX_DEPTH + 1, distinct, 0);
+        assert_eq!(parse_meta(&too_deep, "dir"), ("dir".to_string(), "body".to_string()));
+        // Lists count one level per nesting too.
+        let list = |n: usize| format!("---\nname: n\nx:\n{}a\n---\nbody", "- ".repeat(n));
+        assert_eq!(parse_meta(&list(MAX_DEPTH), "dir").0, "n");
+        assert_eq!(parse_meta(&list(MAX_DEPTH + 1), "dir").0, "dir");
+    }
+
+    fn timed(label: &str, raw: &str, want_name: &str) {
+        assert!(raw.len() <= SKILL_READ_CAP, "{label}: {} bytes", raw.len());
+        let start = std::time::Instant::now();
+        let got = parse_meta(raw, "dir");
+        let elapsed = start.elapsed();
+        eprintln!("{label}: {} bytes in {elapsed:?}", raw.len());
+        assert_eq!(got.0, want_name, "{label}");
+        assert!(elapsed < std::time::Duration::from_secs(3), "{label} took {elapsed:?}");
+    }
+
+    #[test]
+    fn cap_sized_adversarial_nesting_stays_fast() {
+        // The worst shapes a re-validator found (time ∝ depth × block size),
+        // at the largest size the cap lets through. Bounds are for debug builds.
+        let size = SKILL_READ_CAP - 256;
+        let dup = |_| "a: 1".to_string();
+        let distinct = |i: usize| format!("k{i}: 1");
+        timed("depth 30, duplicate keys", &nested_frontmatter(30, dup, size), "dir");
+        timed("depth 60, duplicate keys", &nested_frontmatter(60, dup, size), "dir");
+        timed("depth 60, distinct keys", &nested_frontmatter(60, distinct, size), "n");
+        timed("depth 64, distinct keys", &nested_frontmatter(64, distinct, size), "n");
+        // Indentation growing by one every line (depth runs past the limit).
+        let mut raw = String::from("---\nname: n\nm:\n");
+        let mut d = 1;
+        while raw.len() + d + 8 < size {
+            raw.push_str(&" ".repeat(d));
+            raw.push_str("a:\n");
+            d += 1;
+        }
+        raw.push_str("---\nbody");
+        timed("indent grows every line", &raw, "dir");
     }
 
     #[test]

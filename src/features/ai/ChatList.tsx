@@ -158,23 +158,28 @@ function ChatListMenu({
     switch (e.key) {
       case "ArrowDown":
         e.preventDefault()
+        e.stopPropagation()
         setHighlight((current + 1) % n)
         return
       case "ArrowUp":
         e.preventDefault()
+        e.stopPropagation()
         setHighlight((current - 1 + n) % n)
         return
       case "Home":
         e.preventDefault()
+        e.stopPropagation()
         setHighlight(0)
         return
       case "End":
         e.preventDefault()
+        e.stopPropagation()
         setHighlight(n - 1)
         return
       case "Enter":
       case " ":
         e.preventDefault()
+        e.stopPropagation()
         activate(current)
         return
       case "Escape":
@@ -186,13 +191,21 @@ function ChatListMenu({
         close(false)
         return
       case "Delete": {
+        // Never let Delete reach the tree's document-level shortcut, even on
+        // the "New chat" row: it would queue "Move <open note> to Trash"
+        // (RTC-1).
+        e.preventDefault()
+        e.stopPropagation()
         const key = keys[current]
-        if (key && key !== NEW_CHAT) {
-          e.preventDefault()
-          void onDeleteKey(key)
-        }
+        if (key && key !== NEW_CHAT) void onDeleteKey(key)
         return
       }
+      case "Backspace":
+        // Deliberately not a delete shortcut here, but it must not bubble to
+        // the tree's Delete/Backspace → trash shortcut either (RTC-1).
+        e.preventDefault()
+        e.stopPropagation()
+        return
     }
   }
 

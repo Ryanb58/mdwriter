@@ -1,10 +1,9 @@
 // @vitest-environment jsdom
-import { readFileSync } from "node:fs"
-import { resolve } from "node:path"
 import { act, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { Toasts } from "../Toasts"
 import { MAX_TOASTS, clearToasts, showToast } from "../../lib/toast"
+import appSource from "../../App.tsx?raw"
 
 beforeEach(() => vi.useFakeTimers())
 afterEach(() => {
@@ -42,7 +41,7 @@ describe("Toasts", () => {
   })
 
   it("is mounted once in App, outside the vault/no-vault branches", () => {
-    const src = readFileSync(resolve(process.cwd(), "src/App.tsx"), "utf8")
+    const src = appSource
     expect(src.match(/<Toasts \/>/g)).toHaveLength(1)
     expect(src).toMatch(/<AppBody \/>\s*<Toasts \/>/)
   })

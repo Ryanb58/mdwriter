@@ -99,7 +99,10 @@ export function EditorPane() {
           </Suspense>
         ) : (
           <Suspense fallback={<div className="p-4 text-text-subtle text-sm">Loading raw editor…</div>}>
-            <RawEditorHost key={docRev} />
+            {/* Not keyed on docRev (4.S17): RawEditor keeps its CodeMirror
+                view and swaps in a fresh state (fresh undo history) when
+                docRev changes, so a reload doesn't flash a blank frame. */}
+            <RawEditorHost docRev={docRev} />
           </Suspense>
         )}
       </div>
@@ -162,10 +165,10 @@ function BlockEditorHost({ docRev }: { docRev: number }) {
 }
 
 /** Feeds the raw editor the live text; `editOpenDoc` is a stable store action. */
-function RawEditorHost() {
+function RawEditorHost({ docRev }: { docRev: number }) {
   const text = useStore((s) => s.openDoc?.text ?? "")
   const editOpenDoc = useStore((s) => s.editOpenDoc)
-  return <RawEditor value={text} onChange={editOpenDoc} />
+  return <RawEditor value={text} onChange={editOpenDoc} docRev={docRev} />
 }
 
 function EmptyEditorState() {

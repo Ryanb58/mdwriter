@@ -1,8 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react"
-import { EditorState } from "@codemirror/state"
-import { EditorView, keymap, lineNumbers } from "@codemirror/view"
+import { Annotation, EditorState, type Extension } from "@codemirror/state"
+import {
+  EditorView,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  keymap,
+  lineNumbers,
+} from "@codemirror/view"
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands"
 import { markdown } from "@codemirror/lang-markdown"
+import { defaultHighlightStyle, HighlightStyle, syntaxHighlighting } from "@codemirror/language"
 import { useRawImagePaste } from "./useRawImagePaste"
 import { useLinkActivation } from "./useLinkActivation"
 import { useLoadedVaultNotes, useOnDemandVaultNotes } from "../../lib/vaultNotes"
@@ -22,12 +29,80 @@ import {
 } from "./wikilinkCM"
 import { RawWikilinkPopup } from "./RawWikilinkPopup"
 
+/**
+ * Raw-mode syntax colours (5.3-c). Built from `defaultHighlightStyle`'s own
+ * tag list (its `specs` are public API) so no direct `@lezer/highlight`
+ * dependency is needed, but every colour is swapped for an app theme
+ * variable. Those variables are redefined per palette in App.css (`html.dark`,
+ * `html.light`, and the prefers-color-scheme fallback), so one style is
+ * readable in both themes:
+ *   - headings / strong: bold, normal text colour (no underline — the
+ *     default's underlined headings read as links in prose);
+ *   - emphasis / strikethrough: font-style only, no colour change;
+ *   - links: accent colour with an underline;
+ *   - URLs, link labels, `---` rules, fenced-code info: accent colour;
+ *   - link titles / quoted strings, escapes, HTML comments, meta and every
+ *     other coloured token: muted text colour, so markup recedes behind
+ *     prose instead of competing with it. Estimated from the palette's
+ *     oklch lightness (Y ≈ L³), accent and muted are ≈4.6:1 or better
+ *     against `--color-bg` in both palettes (light accent is the floor).
+ */
+const ACCENT_TAG_COLOR = "#219" // url / contentSeparator / labelName in defaultHighlightStyle
+const rawHighlightStyle = HighlightStyle.define(
+  defaultHighlightStyle.specs.map((spec) => {
+    const next = { ...spec }
+    if (next.textDecoration === "underline" && next.fontWeight === "bold") {
+      // heading
+      delete next.textDecoration
+    } else if (next.textDecoration === "underline") {
+      // link
+      next.color = "var(--color-accent)"
+    }
+    if (typeof next.color === "string" && !next.color.startsWith("var(")) {
+      next.color = next.color === ACCENT_TAG_COLOR
+        ? "var(--color-accent)"
+        : "var(--color-text-muted)"
+    }
+    return next
+  }),
+)
+
+/**
+ * The editor may take focus on mount / buffer swap only when no other
+ * focus owner is active (4.S2). A watcher reload or AI "apply" bumps the
+ * buffer while the user is typing in the AI composer, the Properties pane,
+ * the find bar or a modal; stealing focus there loses their keystrokes.
+ * Plain buttons (e.g. a tree row that just opened this note) don't count.
+ */
+export function editorMayTakeFocus(host: HTMLElement | null): boolean {
+  const active = document.activeElement
+  if (!active || active === document.body) return true
+  if (host?.contains(active)) return true
+  if (active.closest("[data-find-bar], [aria-modal='true'], [role='dialog']")) return false
+  if (active instanceof HTMLElement && active.isContentEditable) return false
+  return !(
+    active instanceof HTMLInputElement ||
+    active instanceof HTMLTextAreaElement ||
+    active instanceof HTMLSelectElement
+  )
+}
+
+/** Marks the full-buffer replacement that mirrors an external `value`. */
+const externalSync = Annotation.define<boolean>()
+
 export function RawEditor({
   value,
   onChange,
+  docRev = 0,
 }: {
   value: string
   onChange: (next: string) => void
+  /**
+   * Buffer identity. A change means "this is a different buffer" (file
+   * switch, accepted external reload): the view is kept but its state is
+   * replaced, which resets undo history without a remount (4.S17).
+   */
+  docRev?: number
 }) {
   const hostRef = useRef<HTMLDivElement>(null)
   const viewRef = useRef<EditorView | null>(null)
@@ -39,6 +114,22 @@ export function RawEditor({
   // always reach the current vault when resolving links.
   const notesRef = useRef(loadedNotes)
   notesRef.current = loadedNotes
+  // The note list the decorations were last built against; lets the
+  // rebuild effect skip the mount run (the view just built them) (1B8).
+  const decoratedNotesRef = useRef(loadedNotes)
+  // Latest onChange, read by the CM listener so a new callback identity
+  // never requires rebuilding the editor (1B7).
+  const onChangeRef = useRef(onChange)
+  onChangeRef.current = onChange
+  // The last text this editor emitted or was synced to. When `value`
+  // comes back equal to it, the view already holds that text and the
+  // O(n) `doc.toString()` comparison can be skipped (1B7).
+  const lastSyncedRef = useRef(value)
+  const docRevRef = useRef(docRev)
+  const extensionsRef = useRef<Extension[] | null>(null)
+  // Path of the note the current buffer belongs to (tracks renames too).
+  const openPath = useStore((s) => s.openDoc?.path ?? null)
+  const lastPathRef = useRef(openPath)
 
   // `wikilinkCompletion` returns both the extension and a `dismiss()`
   // entrypoint the popup calls on Esc; build them once per editor mount.
@@ -49,46 +140,100 @@ export function RawEditor({
 
   useEffect(() => {
     if (!hostRef.current) return
+    const extensions: Extension[] = [
+      history(),
+      keymap.of([...defaultKeymap, ...historyKeymap]),
+      lineNumbers(),
+      highlightActiveLine(),
+      highlightActiveLineGutter(),
+      markdown(),
+      syntaxHighlighting(rawHighlightStyle),
+      EditorView.lineWrapping,
+      decorateLinks(() => notesRef.current),
+      completion.extension,
+      rawFindHighlightField,
+      rawFindHighlightTheme,
+      EditorView.theme({ "&": { height: "100%" } }),
+      EditorView.updateListener.of((u) => {
+        if (u.docChanged) {
+          const fromSync = u.transactions.some((tr) => tr.annotation(externalSync))
+          if (!fromSync) {
+            const next = u.state.doc.toString()
+            lastSyncedRef.current = next
+            onChangeRef.current(next)
+          }
+        }
+        if (u.selectionSet || u.docChanged) reportSelection(u.view)
+      }),
+    ]
+    extensionsRef.current = extensions
     const view = new EditorView({
       parent: hostRef.current,
-      state: EditorState.create({
-        doc: value,
-        extensions: [
-          history(),
-          keymap.of([...defaultKeymap, ...historyKeymap]),
-          lineNumbers(),
-          markdown(),
-          EditorView.lineWrapping,
-          decorateLinks(() => notesRef.current),
-          completion.extension,
-          rawFindHighlightField,
-          rawFindHighlightTheme,
-          EditorView.theme({ "&": { height: "100%" } }),
-          EditorView.updateListener.of((u) => {
-            if (u.docChanged) onChange(u.state.doc.toString())
-            if (u.selectionSet || u.docChanged) reportSelection(u.view)
-          }),
-        ],
-      }),
+      state: EditorState.create({ doc: value, extensions }),
     })
     viewRef.current = view
+    const host = hostRef.current
     const focusFrame = requestAnimationFrame(() => {
-      if (!document.activeElement?.closest("[data-find-bar]")) view.focus()
+      if (editorMayTakeFocus(host)) view.focus()
     })
     return () => {
       cancelAnimationFrame(focusFrame)
       view.destroy()
       viewRef.current = null
+      extensionsRef.current = null
       useStore.getState().setEditorSelection(null)
     }
   }, [])
 
-  // sync external value changes (e.g. file switch)
+  // A new buffer (file switch / accepted external reload): swap the state
+  // on the existing view instead of remounting. Fresh state = fresh undo
+  // history, so ⌘Z can never cross into the previous buffer. Plugins are
+  // destroyed and rebuilt by `setState`; listeners live in the extension
+  // list, so nothing is added to the view.
+  useEffect(() => {
+    if (docRevRef.current === docRev) return
+    docRevRef.current = docRev
+    const view = viewRef.current
+    const extensions = extensionsRef.current
+    if (!view || !extensions) return
+    const prevPath = lastPathRef.current
+    const nextPath = openPath
+    const scrollTop = view.scrollDOM.scrollTop
+    view.setState(EditorState.create({ doc: value, extensions }))
+    lastSyncedRef.current = value
+    decoratedNotesRef.current = notesRef.current
+    // Same note reloaded from disk → keep the reading position; a
+    // different note starts at the top like a fresh open.
+    view.scrollDOM.scrollTop = prevPath === nextPath ? scrollTop : 0
+    useStore.getState().setEditorSelection(null)
+    const host = hostRef.current
+    const frame = requestAnimationFrame(() => {
+      if (viewRef.current === view && editorMayTakeFocus(host)) view.focus()
+    })
+    return () => cancelAnimationFrame(frame)
+    // `value` is read at the moment the buffer identity changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [docRev])
+
+  // Declared after the docRev effect on purpose: effects run in order, so
+  // the reset above still sees the path the old buffer belonged to.
+  useEffect(() => {
+    lastPathRef.current = openPath
+  }, [openPath])
+
+  // Sync external value changes that keep the same buffer identity.
   useEffect(() => {
     const v = viewRef.current
     if (!v) return
+    // Our own keystroke echoing back through the store: nothing to do,
+    // and no second O(n) flatten of the document.
+    if (value === lastSyncedRef.current) return
+    lastSyncedRef.current = value
     if (v.state.doc.toString() !== value) {
-      v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: value } })
+      v.dispatch({
+        changes: { from: 0, to: v.state.doc.length, insert: value },
+        annotations: externalSync.of(true),
+      })
     }
   }, [value])
 
@@ -98,13 +243,15 @@ export function RawEditor({
   useEffect(() => {
     const v = viewRef.current
     if (!v) return
+    if (decoratedNotesRef.current === loadedNotes) return
+    decoratedNotesRef.current = loadedNotes
     v.dispatch({ effects: rebuildLinkDecorations.of() })
   }, [loadedNotes])
 
   useRawImagePaste(viewRef)
   useLinkActivation(hostRef)
   usePendingScroll(viewRef)
-  useConsumePendingCursorAtEnd(viewRef, value)
+  useConsumePendingCursorAtEnd(viewRef, value, hostRef)
 
   return (
     <>
@@ -142,7 +289,11 @@ function findLineElement(view: EditorView, pos: number): HTMLElement | null {
  * caret to the end of the buffer and focus, so the user's first
  * keystroke types into the seeded `# ` heading instead of in front of it.
  */
-function useConsumePendingCursorAtEnd(viewRef: React.RefObject<EditorView | null>, value: string) {
+function useConsumePendingCursorAtEnd(
+  viewRef: React.RefObject<EditorView | null>,
+  value: string,
+  hostRef: React.RefObject<HTMLDivElement | null>,
+) {
   const pending = useStore((s) => s.pendingCursorAtEnd)
   const openPath = useStore((s) => s.openDoc?.path ?? null)
   const clear = useStore((s) => s.setPendingCursorAtEnd)
@@ -157,11 +308,11 @@ function useConsumePendingCursorAtEnd(viewRef: React.RefObject<EditorView | null
       if (!view) return
       const len = view.state.doc.length
       view.dispatch({ selection: { anchor: len } })
-      if (!document.activeElement?.closest("[data-find-bar]")) view.focus()
+      if (editorMayTakeFocus(hostRef.current)) view.focus()
       clear(null)
     })
     return () => cancelAnimationFrame(raf)
-  }, [pending, openPath, value, viewRef, clear])
+  }, [pending, openPath, value, viewRef, clear, hostRef])
 }
 
 const FIND_HIGHLIGHT_MS = 1700

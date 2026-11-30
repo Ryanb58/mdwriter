@@ -15,15 +15,15 @@ import { openPalette } from "../palette/openPalette"
 import { createNewFile } from "../tree/useTreeActions"
 import { targetParentDir } from "../tree/targetDir"
 import { FindBar } from "./FindBar"
-import { MarkdownCompatibilityBanner } from "./MarkdownCompatibilityBanner"
+import { MarkdownCompatibilityBanner, notifyBlockViewBlocked } from "./MarkdownCompatibilityBanner"
 import { DocumentLoadState } from "./DocumentLoadState"
 import { documentRenderKey } from "./documentRenderKey"
 
-// The block editor pulls the multi-megabyte editor-vendor chunk (BlockNote +
-// ProseMirror + Shiki grammars). Loading it lazily keeps that chunk out of
-// the first-paint critical path — the app shell renders in the small main
-// chunk, then App warms this import up immediately after mount so the editor
-// is ready by the time a document opens.
+// The block editor pulls in BlockNote + ProseMirror (its own vendor chunks),
+// and the raw editor pulls in CodeMirror. Both load lazily so they stay out
+// of the first-paint critical path. `useEditorPreload` (called from App)
+// warms the *preferred* editor's chunk when the browser is idle once a vault
+// is open; the other editor still loads on demand when the user switches.
 //
 // Memoized (1B5): the editors only need to re-render when their own props
 // change, not whenever the pane does. Their callbacks below are stable.
@@ -31,7 +31,6 @@ const BlockEditor = lazy(() =>
   import("./BlockEditor").then((m) => ({ default: memo(m.BlockEditor) })),
 )
 
-// CodeMirror only loads when the user enters raw mode.
 const RawEditor = lazy(() =>
   import("./RawEditor").then((m) => ({ default: memo(m.RawEditor) })),
 )
@@ -68,7 +67,9 @@ export function EditorPane() {
   // Switch to a target mode without toggling. Both modes are pure views
   // over the same `doc.text` — toggling is just a renderer swap, no
   // parse/serialize round-trip happens here.
-  function setBlock() { requestMode("block") }
+  function setBlock() {
+    if (requestMode("block") === "blocked") notifyBlockViewBlocked()
+  }
   function setRaw() { requestMode("raw") }
 
   return (

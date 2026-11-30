@@ -1,5 +1,6 @@
 import { useCallback, useEffect } from "react"
 import { useStore, type EditorMode } from "../../lib/store"
+import { notifyBlockViewBlocked } from "./MarkdownCompatibilityBanner"
 
 export function useEditorMode() {
   const mode = useStore((s) => s.editorMode)
@@ -18,7 +19,10 @@ export function useEditorMode() {
   const toggle = useCallback(() => {
     const state = useStore.getState()
     if (!state.openDoc) return "changed" as const
-    return requestEditorMode(state.editorMode === "block" ? "raw" : "block")
+    const next = state.editorMode === "block" ? "raw" : "block"
+    const result = requestEditorMode(next)
+    if (next === "block" && result === "blocked") notifyBlockViewBlocked()
+    return result
   }, [requestEditorMode])
 
   useEffect(() => {

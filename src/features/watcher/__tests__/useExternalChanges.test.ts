@@ -50,6 +50,7 @@ vi.mock("../../../lib/writeDoc", () => ({
 import { handleVaultChange, noteSelfWrite } from "../useExternalChanges"
 import { useStore } from "../../../lib/store"
 import * as ipcMod from "../../../lib/ipc"
+import { registerPendingExportFlush } from "../../editor/blockEditorHydration"
 import { analyzeDocument } from "../../../lib/documentAnalysis"
 
 /** Mirrors the digest the mocked `readFile` above hands back. */
@@ -352,5 +353,58 @@ describe("handleVaultChange — tree refresh", () => {
     // No openClean — rootPath remains null from beforeEach
     await handleVaultChange(["/vault/a.md"])
     expect(fs().listDirectoryCalls).toEqual([])
+  })
+})
+
+describe("handleVaultChange — pending block export flush (1B2)", () => {
+  it("flushes a pending export before the clean check, keeping local edits", async () => {
+    openClean("/vault/a.md", "old body")
+    setFile("/vault/a.md", "external body")
+    const unregister = registerPendingExportFlush(() => {
+      useStore.getState().editOpenDoc("typed locally")
+    })
+    try {
+      await handleVaultChange(["/vault/a.md"])
+    } finally {
+      unregister()
+    }
+    const doc = useStore.getState().openDoc
+    expect(doc?.text).toBe("typed locally")
+    expect(doc?.dirty).toBe(true)
+    expect(ipcMod.ipc.readFile).not.toHaveBeenCalled()
+  })
+
+  it("catches a flush that becomes pending during the readFile await", async () => {
+    openClean("/vault/a.md", "old body")
+    setFile("/vault/a.md", "external body")
+    let calls = 0
+    const unregister = registerPendingExportFlush(() => {
+      calls++
+      if (calls === 2) useStore.getState().editOpenDoc("typed during read")
+    })
+    try {
+      await handleVaultChange(["/vault/a.md"])
+    } finally {
+      unregister()
+    }
+    const doc = useStore.getState().openDoc
+    expect(ipcMod.ipc.readFile).toHaveBeenCalledTimes(1)
+    expect(doc?.text).toBe("typed during read")
+    expect(doc?.dirty).toBe(true)
+  })
+
+  it("with nothing pending, a clean doc still reloads", async () => {
+    openClean("/vault/a.md", "old body")
+    setFile("/vault/a.md", "external body")
+    const flush = vi.fn()
+    const unregister = registerPendingExportFlush(flush)
+    try {
+      await handleVaultChange(["/vault/a.md"])
+    } finally {
+      unregister()
+    }
+    expect(flush).toHaveBeenCalledTimes(2)
+    expect(useStore.getState().openDoc?.text).toBe("external body")
+    expect(useStore.getState().openDoc?.dirty).toBe(false)
   })
 })

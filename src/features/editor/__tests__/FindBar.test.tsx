@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { useStore } from "../../../lib/store"
 import { documentRenderKey } from "../documentRenderKey"
 import { FindBar } from "../FindBar"
+import { findTargetShouldScroll, useFindState } from "../findState"
 
 function openFind() {
   fireEvent.keyDown(document, { key: "f", ctrlKey: true })
@@ -17,6 +18,7 @@ function runDebounce() {
 describe("FindBar exact editor targets", () => {
   beforeEach(() => {
     vi.useFakeTimers()
+    useFindState.setState({ open: false, lastTarget: null })
     useStore.setState({
       rootPath: "/vault",
       openDoc: null,
@@ -256,5 +258,85 @@ describe("FindBar exact editor targets", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close find" }))
     expect(useStore.getState().pendingScroll).toBeNull()
     expect(screen.queryByRole("textbox", { name: "Find in note" })).toBeNull()
+  })
+
+  describe("scroll intent (4.C3)", () => {
+    function requestIdOf(target: unknown): number | undefined {
+      const t = target as { kind?: string; requestId?: number } | null
+      return t?.kind === "find-raw" || t?.kind === "find-block" ? t.requestId : undefined
+    }
+
+    it("raw: navigation scrolls, an edit-driven refresh does not", () => {
+      useStore.getState().openAnalyzedDocument("/vault/a.md", "hit hit hit", "disk")
+      useStore.setState({ editorMode: "raw" })
+      render(<FindBar />)
+      const input = openFind()
+      fireEvent.change(input, { target: { value: "hit" } })
+      runDebounce()
+      expect(findTargetShouldScroll(requestIdOf(useStore.getState().pendingScroll))).toBe(true)
+
+      fireEvent.keyDown(input, { key: "Enter" })
+      fireEvent.keyDown(input, { key: "Enter" })
+      expect(findTargetShouldScroll()).toBe(true)
+
+      // Typing in the editor shifts the active match: redraw, never scroll.
+      act(() => useStore.getState().editOpenDoc("xx hit hit hit"))
+      const refreshed = useStore.getState().pendingScroll
+      expect(refreshed).toMatchObject({ kind: "find-raw", from: 11, to: 14 })
+      expect(findTargetShouldScroll(requestIdOf(refreshed))).toBe(false)
+      expect(findTargetShouldScroll()).toBe(false)
+
+      fireEvent.keyDown(input, { key: "ArrowUp" })
+      expect(findTargetShouldScroll(requestIdOf(useStore.getState().pendingScroll))).toBe(true)
+      fireEvent.click(screen.getByRole("button", { name: "Next match" }))
+      expect(findTargetShouldScroll(requestIdOf(useStore.getState().pendingScroll))).toBe(true)
+    })
+
+    it("block: a republished index after an edit refreshes without scrolling", () => {
+      useStore.getState().openAnalyzedDocument("/vault/block.md", "Match", "disk")
+      useStore.setState({ editorMode: "block" })
+      const { docRev, setBlockTextIndex } = useStore.getState()
+      const index = {
+        path: "/vault/block.md",
+        docKey: documentRenderKey(docRev),
+        blocks: [{ blockId: "match", text: "Match" }],
+      }
+      setBlockTextIndex(index)
+      render(<FindBar />)
+      const input = openFind()
+      fireEvent.change(input, { target: { value: "match" } })
+      runDebounce()
+      const first = useStore.getState().pendingScroll
+      expect(findTargetShouldScroll(requestIdOf(first))).toBe(true)
+
+      act(() => setBlockTextIndex({ ...index, blocks: [{ blockId: "match", text: "A Match" }] }))
+      const refreshed = useStore.getState().pendingScroll
+      expect(refreshed).toMatchObject({ kind: "find-block", from: 2, to: 7 })
+      expect(findTargetShouldScroll(requestIdOf(refreshed))).toBe(false)
+
+      fireEvent.keyDown(input, { key: "Enter", shiftKey: true })
+      expect(findTargetShouldScroll(requestIdOf(useStore.getState().pendingScroll))).toBe(true)
+    })
+  })
+
+  it("publishes the open flag and keeps the query across close/reopen (1B6)", () => {
+    useStore.getState().openAnalyzedDocument("/vault/a.md", "find me", "disk")
+    useStore.setState({ editorMode: "raw" })
+    render(<FindBar />)
+    expect(useFindState.getState().open).toBe(false)
+    const input = openFind()
+    expect(useFindState.getState().open).toBe(true)
+    fireEvent.change(input, { target: { value: "find" } })
+    fireEvent.keyDown(input, { key: "Escape" })
+    expect(useFindState.getState().open).toBe(false)
+
+    // Edits while closed never publish a Find target.
+    act(() => useStore.getState().editOpenDoc("find find find"))
+    expect(useStore.getState().pendingScroll).toBeNull()
+
+    const reopened = openFind()
+    expect(reopened.value).toBe("find")
+    runDebounce()
+    expect(screen.getByText("1/3")).toBeInTheDocument()
   })
 })

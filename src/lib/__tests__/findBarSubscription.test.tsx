@@ -1,16 +1,20 @@
 // @vitest-environment jsdom
 import { Profiler } from "react"
-import { act, render } from "@testing-library/react"
-import { beforeEach, describe, expect, it } from "vitest"
+import { act, cleanup, fireEvent, render } from "@testing-library/react"
+import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { useStore } from "../store"
 import { FindBar } from "../../features/editor/FindBar"
+import { useFindState } from "../../features/editor/findState"
 
 /** 1B5: the closed find bar must not re-render for block-mode typing. */
 describe("FindBar openDoc subscription", () => {
   beforeEach(() => {
     useStore.setState({ openDoc: null, editorMode: "block", loadError: null, docRev: 0 })
     useStore.getState().openAnalyzedDocument("/vault/note.md", "Body", "disk")
+    useFindState.setState({ open: false, lastTarget: null })
   })
+
+  afterEach(() => cleanup())
 
   function commits() {
     const counter = { count: 0 }
@@ -31,9 +35,20 @@ describe("FindBar openDoc subscription", () => {
     expect(counter.count).toBe(before)
   })
 
-  it("still tracks the text in raw mode, where its matches come from", () => {
+  // 1B6: match computation (and its text subscription) only exists while the
+  // bar is open, so a closed bar ignores raw-mode typing too.
+  it("does not re-render for raw-mode keystrokes while closed", () => {
     useStore.setState({ editorMode: "raw" })
     const counter = commits()
+    const before = counter.count
+    act(() => useStore.getState().editOpenDoc("Body changed"))
+    expect(counter.count).toBe(before)
+  })
+
+  it("still tracks the text in raw mode while open, where its matches come from", () => {
+    useStore.setState({ editorMode: "raw" })
+    const counter = commits()
+    fireEvent.keyDown(document, { key: "f", ctrlKey: true })
     const before = counter.count
     act(() => useStore.getState().editOpenDoc("Body changed"))
     expect(counter.count).toBeGreaterThan(before)

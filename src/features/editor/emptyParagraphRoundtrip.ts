@@ -42,13 +42,36 @@ function isEmptyParagraphMarker(block: BlockWithChildren): boolean {
 export function prepareBlocksForMarkdownExport(
   blocks: readonly BlockWithChildren[],
 ): PartialBlock[] {
-  return blocks.map((block) => ({
+  return prepareList(blocks) as unknown as PartialBlock[]
+}
+
+// Structural sharing (1B2): a subtree without any empty paragraph is returned
+// by reference, so typing in a large note no longer clones every block. Only
+// the path from the root to each rewritten paragraph gets fresh objects.
+function prepareList(
+  blocks: readonly BlockWithChildren[],
+): readonly BlockWithChildren[] {
+  let out: BlockWithChildren[] | null = null
+  for (let index = 0; index < blocks.length; index += 1) {
+    const block = blocks[index]
+    const next = prepareBlock(block)
+    if (next !== block && out === null) out = blocks.slice(0, index)
+    if (out !== null) out.push(next)
+  }
+  return out ?? blocks
+}
+
+function prepareBlock(block: BlockWithChildren): BlockWithChildren {
+  const empty = isEmptyParagraph(block)
+  const children = block.children ? prepareList(block.children) : undefined
+  if (!empty && children === block.children) return block
+  return {
     ...block,
-    ...(isEmptyParagraph(block) ? { content: EMPTY_PARAGRAPH_CHARACTER } : {}),
-    ...(block.children
-      ? { children: prepareBlocksForMarkdownExport(block.children) }
+    ...(empty ? { content: EMPTY_PARAGRAPH_CHARACTER } : {}),
+    ...(children !== block.children
+      ? { children: children as BlockWithChildren[] }
       : {}),
-  })) as unknown as PartialBlock[]
+  }
 }
 
 /**

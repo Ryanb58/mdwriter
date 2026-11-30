@@ -1,23 +1,23 @@
 {
-  "version": "2026.10.1",
-  "notes": "See https://github.com/Ryanb58/mdwriter/releases/tag/v2026.10.1 for the full changelog.",
-  "pub_date": "2026-10-22T22:06:27Z",
+  "version": "2026.11.1",
+  "notes": "See https://github.com/Ryanb58/mdwriter/releases/tag/v2026.11.1 for the full changelog.",
+  "pub_date": "2026-11-30T17:29:16Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTZkZpU3JuYWpjQlZwUlNDdFNmeUJERGE1V2J5dkZYTlJMN0Y3am80UDV0VmJiUW1Ydy9Td3BYMXIvbU0xekFYa1pOVEtGcVJUaTVhQmdqWWhpY1psTWcwN0JwVXRMWGdzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzkyNzA1MjgzCWZpbGU6bWR3cml0ZXIuYXBwLnRhci5negpRbnY2QUVCQkZEWUNJRzRJamhHRUJWRUVKUDdzc3JDNlNGUndWanpESEZGQmhrcFh1d3k3QWV6bE1QTmdyalpwZlFjT1VOQTFOV0dZeGlQMEF6MElDUT09Cg==",
-      "url": "https://github.com/Ryanb58/mdwriter/releases/download/v2026.10.1/mdwriter_2026.10.1_macOS_Silicon.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTZkZpU3JuYWpjQlM3NWFNVjNaOUV3SmhjaXhQcHZUbmh4LzdkdEMySWlIZnRVT1duTG5WUExEczBiNkVBdXBOcVMxdjFzdjhwT0MzOGdSQ2lWYzN3aitqWk9wTGFBZlFFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MDU5NjU0CWZpbGU6bWR3cml0ZXIuYXBwLnRhci5negp2b2JhZXlsV2VNZnUxdjV3VVlPaE05WithVXhSa3RpcTFLMVVxaURwNTVnTmJlQ3lzVFlBcU1IbW92OFVPUVBCUndGSllLc0RUODBNcFdxeXkzakhDQT09Cg==",
+      "url": "https://github.com/Ryanb58/mdwriter/releases/download/v2026.11.1/mdwriter_2026.11.1_macOS_Silicon.app.tar.gz"
     },
     "darwin-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTZkZpU3JuYWpjQmRvbmtxMDZBL0FNc0c2V05YN05qOWZiSGNpUURmL1pKMG9qb1NPRjRlNks2eDlPYUJHQjNoNmhpWDZVekFiQW5UOUpmakFtN2tBU2FjSDVTaEN4ZFFFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzkyNzA1MTg2CWZpbGU6bWR3cml0ZXIuYXBwLnRhci5negpaNGphdFNHNWo5a2FKMEpqV1orS01LZkZSdkZ5cWVXTGkzaXFoU1puRVBwWHk2em5FN3F3U2I3TCtYb1RiSzZjV3c1NGh5cHdDdnBCTEpFYUp3NThEZz09Cg==",
-      "url": "https://github.com/Ryanb58/mdwriter/releases/download/v2026.10.1/mdwriter_2026.10.1_macOS_Intel.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTZkZpU3JuYWpjQmN2azdzUkpBczgvVU92R3JIblFsQ2FkbW1tc1NHdGw3RUhXcWpEazRVeUo3QU1pQktqOGtrc0U5bEc0T2w1dm1lc25lVDk2UTlNaEFlQXdFSnFCYUFzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MDU5NDk5CWZpbGU6bWR3cml0ZXIuYXBwLnRhci5nego2SnkvWnMvUFhsTTBtZTJWWkgxYU1Ea2RoQVh6N3hVVkpodkF1cktIZlBQNURhZSs0Vk9CMzhGL2lOTUVVaEcwZjIwc3l2dlhFVjdvN3c3cDZ1a3hDQT09Cg==",
+      "url": "https://github.com/Ryanb58/mdwriter/releases/download/v2026.11.1/mdwriter_2026.11.1_macOS_Intel.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTZkZpU3JuYWpjQlI5a3AvYWlRUWVZd3Flamk1Z3dNUkprLzJtV1d4Z3o2SkZPQlo1azVBY3EyZlkxRUZQR2l0SnNPcFBQSktiNUFTZnNGcGRMdnFUckJTK01mRlIycmc4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzkyNzA1NDE5CWZpbGU6bWR3cml0ZXJfMjAyNi4xMC4xX3g2NC1zZXR1cC5leGUKdCt1TitxNUwwdHFLZ2tENG9naWZTTFdWeG84SVBRR2RNdFppbGNQNTNhRUhleE5CZjhLalFudC83em9HWlF3MmtpRC80R2RTc3pYdk5DcXRYY3pXRHc9PQo=",
-      "url": "https://github.com/Ryanb58/mdwriter/releases/download/v2026.10.1/mdwriter_2026.10.1_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTZkZpU3JuYWpjQllqQUdIRGVKcjM2eDlRb0RmSzNWaXFheVRKQWhYeWxJWWdzY2NYa1Z1bE5HK0NpbnFyVnUzbHpuM3RVdC9GNG1ZaVNiV1dvd1RGZUNRb2thVVNON1EwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MDU5NTYwCWZpbGU6bWR3cml0ZXJfMjAyNi4xMS4xX3g2NC1zZXR1cC5leGUKTkkxYy9FQlFHVkwxaGU5S09SMHhvbmtMYzhWSmx0bDk3NDMwMG1INzQ3dnphOGJmNEVyWGZ3WWhmVk9VTG5qU2hUdGFHNU01WVhKcHFyK2NITHpQQ2c9PQo=",
+      "url": "https://github.com/Ryanb58/mdwriter/releases/download/v2026.11.1/mdwriter_2026.11.1_x64-setup.exe"
     },
     "linux-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTZkZpU3JuYWpjQlUvdXJXeXNFSW9EM0ZHV0NuSjYvekRhTi9yb2pHOWV6L3I0K1F2ektiTWxMWHVnNy80TWUzM2dRZ2lqSFRmMUtITlJ1WmowckU3c1BQVVR0OUcrRmdBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzkyNzA2NzUwCWZpbGU6bWR3cml0ZXJfMjAyNi4xMC4xX2FtZDY0LkFwcEltYWdlCmdYelVqYlFaT3JtaVMxTEo5aHF2S3ZaeGx0b3pKczVjcjMxNlJtV1BUSTl3RTBpOHVYbkkzQlAwcmwxSTg0STdmYUUxRDBVY0JkNUFrSEtpMTNxakJ3PT0K",
-      "url": "https://github.com/Ryanb58/mdwriter/releases/download/v2026.10.1/mdwriter_2026.10.1_amd64.AppImage"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTZkZpU3JuYWpjQmRRNEZ4Z2tQcExJNWdsUE9HdE9GQSs4K3JGSi92S2swelQ2S3FGR2l0dlpNa0pXdVR1a3NDZzQwQlRYYU5hYzFIRnhCNUZzWDI2NE0vT1NHRGo3NlFJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MDU5NTQ2CWZpbGU6bWR3cml0ZXJfMjAyNi4xMS4xX2FtZDY0LkFwcEltYWdlCjJ6S0RZVzI3QWd6NHhTR1JLbkVjWXl4U2s2SVMxd3lpakp6T1E2anBxd1B0TVN3ZkdoMGhINVpzN0hoRW4vTGdLYUxtKzVtNGIyRktGZEduTzMya0RBPT0K",
+      "url": "https://github.com/Ryanb58/mdwriter/releases/download/v2026.11.1/mdwriter_2026.11.1_amd64.AppImage"
     }
   }
 }

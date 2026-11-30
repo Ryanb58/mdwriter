@@ -164,6 +164,61 @@ export const SHIKI_MAX_LINE_LENGTH = 1_500
 export const SHIKI_LIGHT_THEME = "github-light"
 
 /**
+ * Whole-block budget. Per-line capping alone isn't enough: 40 lines of 1,499
+ * chars each stay under `SHIKI_MAX_LINE_LENGTH` but froze the editor ~7 s.
+ * Lines of `SHIKI_LONG_LINE_LENGTH`+ chars (that are still tokenized, i.e. not
+ * over the per-line cap) share an aggregate budget of `SHIKI_MAX_LONG_LINE_CHARS`.
+ */
+export const SHIKI_LONG_LINE_LENGTH = 500
+export const SHIKI_MAX_LONG_LINE_CHARS = 6_000
+/** Total-size cap for `codeToTokens` (editor code blocks). */
+export const SHIKI_MAX_TOTAL_CHARS = 60_000
+
+export interface TokenizeBudget {
+  /** Over this many chars → over budget. */
+  maxChars: number
+  /** Over this many lines → over budget (default: unlimited). */
+  maxLines?: number
+  /**
+   * Any line longer than this → over budget (default: unlimited — such lines
+   * are emitted plain by the per-line cap and are cheap, so they don't count
+   * toward the long-line budget either).
+   */
+  maxLineLength?: number
+}
+
+/**
+ * Would tokenizing `code` blow the budget? One indexOf pass over the
+ * newlines; no split, no per-line strings. Shared by the chat renderer and
+ * the `codeToTokens` wrapper so both apply the same long-line rule.
+ */
+export function exceedsTokenizeBudget(code: string, budget: TokenizeBudget): boolean {
+  if (code.length > budget.maxChars) return true
+  const maxLines = budget.maxLines ?? Infinity
+  const maxLineLength = budget.maxLineLength ?? Infinity
+  let lines = 0
+  let longChars = 0
+  for (let start = 0; ; ) {
+    const nl = code.indexOf("\n", start)
+    const end = nl === -1 ? code.length : nl
+    const len = end - start
+    if (++lines > maxLines || len > maxLineLength) return true
+    if (
+      len >= SHIKI_LONG_LINE_LENGTH &&
+      // Shiki skips lines of >= tokenizeMaxLineLength; only tokenized lines cost.
+      len < SHIKI_MAX_LINE_LENGTH &&
+      (longChars += len) > SHIKI_MAX_LONG_LINE_CHARS
+    ) {
+      return true
+    }
+    if (nl === -1) return false
+    start = nl + 1
+  }
+}
+
+const TOTAL_BUDGET: TokenizeBudget = { maxChars: SHIKI_MAX_TOTAL_CHARS }
+
+/**
  * A HighlighterCore whose `loadLanguage` also accepts language *names*
  * (BlockNote's lazy plugin calls `loadLanguage("python")`), and which treats
  * languages that failed to load as plain text instead of throwing.
@@ -264,7 +319,11 @@ async function createAppHighlighter(): Promise<AppHighlighter> {
     // map them to plain text in the tokenizers below.
     getLoadedLanguages: () => [...core.getLoadedLanguages(), ...failed],
     codeToTokens: ((code: string, opts: Parameters<HighlighterCore["codeToTokens"]>[1]) =>
-      core.codeToTokens(code, capLineLength(plainIfUnavailable(opts)))) as HighlighterCore["codeToTokens"],
+      // Over the whole-block budget: Shiki's plain-text path (one token per
+      // line, theme fg/bg) — same result shape, no grammar tokenization.
+      exceedsTokenizeBudget(code, TOTAL_BUDGET)
+        ? core.codeToTokens(code, { ...opts, lang: "text" })
+        : core.codeToTokens(code, capLineLength(plainIfUnavailable(opts)))) as HighlighterCore["codeToTokens"],
   }
 }
 

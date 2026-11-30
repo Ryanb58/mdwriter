@@ -12,6 +12,10 @@ import {
   __resetShikiHighlighterForTests,
   SUPPORTED_CODE_LANGUAGES,
   SHIKI_MAX_LINE_LENGTH,
+  SHIKI_MAX_TOTAL_CHARS,
+  SHIKI_LONG_LINE_LENGTH,
+  SHIKI_MAX_LONG_LINE_CHARS,
+  exceedsTokenizeBudget,
 } from "../shikiHighlighter"
 
 describe("resolveShikiLanguage", () => {
@@ -136,5 +140,82 @@ describe("getShikiHighlighter", () => {
       const { tokens } = hl.codeToTokens(long, { lang: "typescript", theme: "github-dark", tokenizeMaxLineLength })
       expect(tokens[0]).toEqual([expect.objectContaining({ content: long })])
     }
+  })
+})
+
+// PERF-MED-2: editor code blocks only had the per-line cap; 40 lines of
+// 1,499 chars (each just under it) froze the main thread ~7 s.
+describe("codeToTokens whole-block budget (PERF-MED-2)", () => {
+  const dual = {
+    lang: "typescript",
+    themes: { dark: "github-dark", light: "github-light" },
+    defaultColor: false,
+  } as const
+
+  beforeEach(() => {
+    __resetShikiHighlighterForTests()
+  })
+
+  it("exceedsTokenizeBudget: total chars, tokenized long-line aggregate, optional line limits", () => {
+    const budget = { maxChars: SHIKI_MAX_TOTAL_CHARS }
+    expect(exceedsTokenizeBudget("", budget)).toBe(false)
+    expect(exceedsTokenizeBudget("x".repeat(SHIKI_MAX_TOTAL_CHARS), budget)).toBe(false)
+    expect(exceedsTokenizeBudget("x".repeat(SHIKI_MAX_TOTAL_CHARS + 1), budget)).toBe(true)
+    const long = "b".repeat(SHIKI_LONG_LINE_LENGTH)
+    const n = Math.floor(SHIKI_MAX_LONG_LINE_CHARS / SHIKI_LONG_LINE_LENGTH)
+    expect(exceedsTokenizeBudget(Array(n).fill(long).join("\n"), budget)).toBe(false)
+    expect(exceedsTokenizeBudget(Array(n + 1).fill(long).join("\n"), budget)).toBe(true)
+    // Lines the per-line cap already emits plain don't count (they're cheap).
+    expect(exceedsTokenizeBudget(Array(10).fill("c".repeat(SHIKI_MAX_LINE_LENGTH)).join("\n"), budget)).toBe(false)
+    // Short lines never count toward the long-line budget.
+    expect(exceedsTokenizeBudget(Array(100).fill("d".repeat(SHIKI_LONG_LINE_LENGTH - 1)).join("\n"), budget)).toBe(false)
+    expect(exceedsTokenizeBudget("a\nb\nc", { maxChars: 100, maxLines: 2 })).toBe(true)
+    expect(exceedsTokenizeBudget("aaaa", { maxChars: 100, maxLineLength: 3 })).toBe(true)
+  })
+
+  it("normal blocks are still highlighted", async () => {
+    const hl = await getShikiHighlighter()
+    await hl.ensureLanguage("typescript")
+    const code = Array.from({ length: 100 }, (_, i) => `const v${i}: number = ${i} // note`).join("\n")
+    const { tokens } = hl.codeToTokens(code, dual)
+    expect(tokens).toHaveLength(100)
+    expect(tokens.every((line) => line.length > 1)).toBe(true)
+  })
+
+  it("40 lines just under the per-line cap return plain tokens fast", async () => {
+    const hl = await getShikiHighlighter()
+    await hl.ensureLanguage("typescript")
+    const lines = Array.from({ length: 40 }, (_, i) => (`const s${i} = "` + "a(b)[c]{d}".repeat(150)).slice(0, SHIKI_MAX_LINE_LENGTH - 1))
+    for (const l of lines) expect(l.length).toBeLessThan(SHIKI_MAX_LINE_LENGTH)
+    const code = lines.join("\n")
+    const t0 = performance.now()
+    const { tokens } = hl.codeToTokens(code, dual)
+    expect(performance.now() - t0).toBeLessThan(50)
+    expect(tokens).toHaveLength(40)
+    tokens.forEach((line, i) => {
+      expect(line).toHaveLength(1)
+      expect(line[0].content).toBe(lines[i])
+    })
+  })
+
+  it("a block over the total-size cap returns plain tokens fast", async () => {
+    const hl = await getShikiHighlighter()
+    await hl.ensureLanguage("typescript")
+    const line = "const value = compute(alpha, beta) + 1 // trailing comment"
+    const lines = Array.from({ length: Math.ceil(SHIKI_MAX_TOTAL_CHARS / line.length) + 5 }, () => line)
+    const code = lines.join("\n")
+    expect(code.length).toBeGreaterThan(SHIKI_MAX_TOTAL_CHARS)
+    const t0 = performance.now()
+    const { tokens } = hl.codeToTokens(code, { lang: "typescript", theme: "github-dark" })
+    expect(performance.now() - t0).toBeLessThan(50)
+    expect(tokens).toHaveLength(lines.length)
+    expect(tokens.every((l, i) => l.length === 1 && l[0].content === lines[i])).toBe(true)
+  })
+
+  it("the plain fallback has the same shape as Shiki's own plain-text output", async () => {
+    const hl = await getShikiHighlighter()
+    await hl.ensureLanguage("typescript")
+    const code = Array(13).fill("z".repeat(SHIKI_LONG_LINE_LENGTH)).join("\n")
+    expect(hl.codeToTokens(code, dual)).toEqual(hl.codeToTokens(code, { ...dual, lang: "text" }))
   })
 })

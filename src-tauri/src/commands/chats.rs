@@ -20,6 +20,9 @@
 //!   disk; anything else (a chat added, edited or replaced behind our back) is
 //!   re-parsed, and entries for files that are gone are dropped. A stale index
 //!   therefore costs a re-parse — it can never hide or resurrect a chat.
+//! - Only files that parse as chats are cached. A file that doesn't is
+//!   re-read on every list (they are rare): caching the negative would let an
+//!   in-place rewrite that keeps size, mtime and inode hide a now-valid chat.
 //! - A missing, unreadable, corrupt or wrong-version index is rebuilt lazily by
 //!   the next `list_chats`.
 //! - It is written atomically (temp file + rename). It is deliberately *not*
@@ -144,9 +147,9 @@ impl From<ChatFile> for CachedSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct IndexEntry {
     stamp: FileStamp,
-    /// `None` records "this exact file does not parse as a chat", so a broken
-    /// transcript is skipped without being re-read on every list.
-    summary: Option<CachedSummary>,
+    /// Only real chats get an entry; see the module docs for why "not a chat"
+    /// is never cached.
+    summary: CachedSummary,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -325,7 +328,9 @@ pub fn list_chats_impl(vault_path: String) -> Result<Vec<ChatSummary>> {
         // record is older than the content and the next list re-parses it.
         // `fs::metadata` follows symlinks, like the read below does.
         let stamp = std::fs::metadata(&p).ok().and_then(|m| FileStamp::of(&m));
-        let cached = match (stamp, stale.remove(&id)) {
+        let previous = stale.remove(&id);
+        let had_entry = previous.is_some();
+        let cached = match (stamp, previous) {
             (Some(stamp), Some(entry)) if entry.stamp == stamp => Some(entry),
             _ => None,
         };
@@ -333,13 +338,15 @@ pub fn list_chats_impl(vault_path: String) -> Result<Vec<ChatSummary>> {
             Some(entry) => {
                 let summary = entry.summary.clone();
                 fresh.insert(id.clone(), entry);
-                summary
+                Some(summary)
             }
             None => {
+                // An entry we drop (stale stamp) also changes the index.
+                dirty |= had_entry;
                 let Ok(summary) = read_summary(&p) else {
                     continue;
                 };
-                if let Some(stamp) = stamp {
+                if let (Some(stamp), Some(summary)) = (stamp, &summary) {
                     fresh.insert(
                         id.clone(),
                         IndexEntry {
@@ -347,8 +354,8 @@ pub fn list_chats_impl(vault_path: String) -> Result<Vec<ChatSummary>> {
                             summary: summary.clone(),
                         },
                     );
+                    dirty = true;
                 }
-                dirty = true;
                 summary
             }
         };
@@ -390,11 +397,11 @@ pub fn write_chat_impl(vault_path: String, id: String, data: serde_json::Value) 
     let path = chat_path(Path::new(&vault_path), &id)?;
     let stamp = write_json_atomic(&path, &data)?;
     let summary = ChatFile::deserialize(&data).ok().map(CachedSummary::from);
-    update_index(&dir, true, |index| match stamp {
-        Some(stamp) => {
+    update_index(&dir, true, |index| match (stamp, summary) {
+        (Some(stamp), Some(summary)) => {
             index.entries.insert(id, IndexEntry { stamp, summary });
         }
-        None => {
+        _ => {
             index.entries.remove(&id);
         }
     });
@@ -772,11 +779,11 @@ mod tests {
         let mut index = load_index(&dir).unwrap();
         let entry = index.entries.get_mut("a").unwrap();
         entry.stamp.len += 1;
-        entry.summary = Some(CachedSummary {
+        entry.summary = CachedSummary {
             title: "Lie".into(),
             created_at: 0,
             updated_at: 0,
-        });
+        };
         save_index(&dir, &index);
 
         assert_eq!(list_chats_impl(vault).unwrap()[0].title, "Real");
@@ -845,7 +852,7 @@ mod tests {
             entry.stamp, on_disk,
             "the write recorded a stamp that isn't the file's"
         );
-        assert_eq!(entry.summary.unwrap().title, "A");
+        assert_eq!(entry.summary.title, "A");
 
         delete_chat_impl(vault.clone(), "a".into()).unwrap();
         assert!(!load_index(&dir).unwrap().entries.contains_key("a"));
@@ -868,14 +875,58 @@ mod tests {
         write_external(&dir, "typed", serde_json::json!({ "title": 7 }));
 
         assert_eq!(ids(&list_chats_impl(vault.clone()).unwrap()), vec!["ok"]);
-        // Cached as "not a chat" — still not listed on the indexed path.
-        assert!(load_index(&dir).unwrap().entries["broken"]
-            .summary
-            .is_none());
+        // Never cached as "not a chat" — re-parsed (and still skipped) on the
+        // indexed path, without rewriting the index each time.
+        let index = load_index(&dir).unwrap();
+        assert!(!index.entries.contains_key("broken"));
+        assert!(!index.entries.contains_key("typed"));
+        let before = FileStamp::of(&std::fs::metadata(dir.join(INDEX_FILE)).unwrap());
         assert_eq!(ids(&list_chats_impl(vault.clone()).unwrap()), vec!["ok"]);
+        let after = FileStamp::of(&std::fs::metadata(dir.join(INDEX_FILE)).unwrap());
+        assert_eq!(
+            before, after,
+            "a broken transcript made every list rewrite the index"
+        );
 
         // Fixed externally: it shows up.
         write_external(&dir, "broken", serde_json::json!({ "title": "fixed now" }));
         assert_eq!(ids(&list_chats_impl(vault).unwrap()), vec!["broken", "ok"]);
+    }
+
+    /// Regression: an unparseable transcript fixed IN PLACE with the same
+    /// length and its mtime restored (`rsync --inplace -t` style) keeps its
+    /// whole stamp — a cached "not a chat" would hide it forever.
+    #[test]
+    fn a_same_stamp_in_place_fix_is_never_hidden() {
+        let tmp = tempdir().unwrap();
+        let vault = tmp.path().to_string_lossy().to_string();
+        let dir = chats_dir(tmp.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = br#"{"title":"Hidden!",,"updatedAt":1}"#;
+        let good = br#"{"title":"Hidden!", "updatedAt":1}"#;
+        assert_eq!(bad.len(), good.len());
+        let path = dir.join("h.json");
+        std::fs::write(&path, bad).unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        assert!(list_chats_impl(vault.clone()).unwrap().is_empty());
+
+        {
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.write_all(good).unwrap();
+            file.set_modified(before.modified().unwrap()).unwrap();
+        }
+        assert_eq!(
+            FileStamp::of(&before),
+            FileStamp::of(&std::fs::metadata(&path).unwrap()),
+            "precondition: the rewrite kept the file's stamp"
+        );
+
+        let list = list_chats_impl(vault).unwrap();
+        assert_eq!(
+            ids(&list),
+            vec!["h"],
+            "a valid chat was hidden by a cached negative"
+        );
+        assert_eq!(list[0].title, "Hidden!");
     }
 }

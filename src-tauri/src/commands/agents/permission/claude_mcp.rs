@@ -243,6 +243,7 @@ fn run_acceptor<R: tauri::Runtime>(
     // Blocks in `recv()` until a request arrives or `shutdown` unblocks it —
     // no periodic wake-ups for the length of the session (this used to poll
     // with a 50ms `recv_timeout`).
+    let rejecter = Rejecter::default();
     loop {
         if shutdown_flag.load(Ordering::SeqCst) {
             break;
@@ -254,12 +255,19 @@ fn run_acceptor<R: tauri::Runtime>(
         if shutdown_flag.load(Ordering::SeqCst) {
             break;
         }
-        // Probes with the wrong route or no valid token are answered right
-        // here: everything needed is already parsed, no body is read, and the
-        // tiny response can't block. Only authenticated requests — which may
-        // park for minutes waiting on the user — get a thread of their own.
+        // Probes with the wrong route or no valid token are rejected without
+        // ever reaching the pending map, but NOT on this thread: dropping a
+        // tiny_http `Request` drains its unread body (bodies > 1 KiB or
+        // `Expect: 100-continue`), so a client that declares a large
+        // Content-Length and then idles would park the acceptor — starving
+        // real approval prompts and making `shutdown` unable to close the
+        // port. Rejections go to a small capped worker pool instead.
         if let Some(rejection) = precheck(&request, &token) {
-            let _ = request.respond(rejection);
+            // `respond` writes the tiny response; dropping `request` when the
+            // job ends drains whatever body the client still owes.
+            rejecter.run(Box::new(move || {
+                let _ = request.respond(rejection);
+            }));
             continue;
         }
         let app = app.clone();
@@ -269,6 +277,71 @@ fn run_acceptor<R: tauri::Runtime>(
         thread::spawn(move || {
             handle_request(request, app, pending, allowlist, owner_label);
         });
+    }
+}
+
+/// Most rejection workers alive at once (per broker). A legitimate client
+/// never gets rejected, so this only bounds what a hostile/misconfigured
+/// local process can make us spawn. Beyond it, rejections queue and are
+/// served by the existing workers as they free up.
+const MAX_REJECT_WORKERS: usize = 4;
+
+type RejectJob = Box<dyn FnOnce() + Send>;
+
+/// Answers precheck failures off the acceptor thread.
+///
+/// Responding to / dropping a tiny_http `Request` can block for as long as
+/// the client stalls (the unread body is drained first, and tiny_http 0.12
+/// exposes no socket timeout), so each rejection runs on a detached worker.
+/// Nothing ever joins these workers — `shutdown` and process exit never wait
+/// on a stalled client; a stalled worker holds only that client's socket and
+/// ends when the client closes it. Workers are spawned on demand up to
+/// [`MAX_REJECT_WORKERS`]; past that, jobs wait in a queue that the live
+/// workers drain before exiting. Each queued job is an already-parsed request
+/// whose connection already pins one of tiny_http's own per-connection
+/// threads, so the queue adds no new unbounded resource.
+#[derive(Default, Clone)]
+struct Rejecter {
+    state: Arc<Mutex<RejecterState>>,
+}
+
+#[derive(Default)]
+struct RejecterState {
+    workers: usize,
+    queue: std::collections::VecDeque<RejectJob>,
+}
+
+impl Rejecter {
+    fn run(&self, job: RejectJob) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.workers >= MAX_REJECT_WORKERS {
+            state.queue.push_back(job);
+            return;
+        }
+        state.workers += 1;
+        drop(state);
+        let this = self.clone();
+        let spawned = thread::Builder::new()
+            .name("perm-reject".into())
+            .spawn(move || this.work(job));
+        if spawned.is_err() {
+            // Couldn't get a thread (resource exhaustion): un-count it. The
+            // job was dropped with the failed closure.
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.workers -= 1;
+        }
+    }
+
+    fn work(&self, job: RejectJob) {
+        let mut next = Some(job);
+        while let Some(job) = next.take() {
+            job();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            next = state.queue.pop_front();
+            if next.is_none() {
+                state.workers -= 1;
+            }
+        }
     }
 }
 
@@ -593,6 +666,10 @@ mod tests {
     fn http(port: u16, request: &str) -> String {
         use std::io::Write;
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        // A broker bug must fail the test, never hang it.
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(15)))
+            .unwrap();
         stream.write_all(request.as_bytes()).unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
@@ -682,6 +759,191 @@ mod tests {
             closed,
             "the broker's port was still accepting after shutdown"
         );
+    }
+
+    /// Open a connection that sends `head` (declaring a body it never
+    /// finishes) and then idles. tiny_http drains unread bodies > 1 KiB when a
+    /// request is dropped, so whoever answers this one blocks until the
+    /// returned stream is closed.
+    fn stalled_probe(port: u16, head: &str) -> std::net::TcpStream {
+        use std::io::Write;
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.write_all(head.as_bytes()).unwrap();
+        stream
+    }
+
+    fn wait_for_pending(broker: &ClaudeCodeMcpBroker, n: usize) -> bool {
+        (0..300).any(|_| {
+            if broker.pending.lock().unwrap().len() >= n {
+                return true;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+            false
+        })
+    }
+
+    fn authorized_request(token: &str) -> String {
+        format!(
+            "POST /permission HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{{\"tool\":\"Bash\"}}"
+        )
+    }
+
+    /// Regression: rejections used to be answered on the acceptor thread, so
+    /// one stalled unauthenticated probe starved every real approval prompt.
+    #[test]
+    fn a_stalled_unauthorized_probe_does_not_block_real_requests() {
+        let (_app, broker) = spawn_test_broker();
+        let port = broker.port;
+        let stalled = stalled_probe(
+            port,
+            "POST /permission HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n0123456789",
+        );
+        thread::sleep(std::time::Duration::from_millis(200));
+        let request = authorized_request(&broker.token);
+        let _client = thread::spawn(move || http(port, &request));
+        let reached = wait_for_pending(&broker, 1);
+        drop(stalled);
+        assert!(
+            reached,
+            "authorized request starved behind a stalled 401 probe"
+        );
+        broker.shutdown();
+    }
+
+    #[test]
+    fn a_stalled_wrong_route_probe_does_not_block_real_requests() {
+        let (_app, broker) = spawn_test_broker();
+        let port = broker.port;
+        let stalled = stalled_probe(
+            port,
+            "PUT /x HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\nabc",
+        );
+        thread::sleep(std::time::Duration::from_millis(200));
+        let request = authorized_request(&broker.token);
+        let _client = thread::spawn(move || http(port, &request));
+        let reached = wait_for_pending(&broker, 1);
+        drop(stalled);
+        assert!(
+            reached,
+            "authorized request starved behind a stalled 404 probe"
+        );
+        broker.shutdown();
+    }
+
+    #[test]
+    fn shutdown_with_a_stalled_probe_still_frees_the_port() {
+        let (_app, broker) = spawn_test_broker();
+        let port = broker.port;
+        let stalled = stalled_probe(
+            port,
+            "GET /x HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\nabc",
+        );
+        thread::sleep(std::time::Duration::from_millis(200));
+        broker.shutdown();
+        drop(broker);
+        let closed = (0..200).any(|_| {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+                return true;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+            false
+        });
+        drop(stalled);
+        assert!(
+            closed,
+            "port still open after shutdown while a probe stalls"
+        );
+    }
+
+    /// A flood of stalled probes never blocks real requests, and every queued
+    /// rejection is still answered once the stalled clients go away.
+    #[test]
+    fn a_flood_of_stalled_probes_does_not_block_real_requests() {
+        let (_app, broker) = spawn_test_broker();
+        let port = broker.port;
+        let mut stalled = Vec::new();
+        for _ in 0..MAX_REJECT_WORKERS + 4 {
+            stalled.push(stalled_probe(
+                port,
+                "PUT /x HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\nabc",
+            ));
+            // Spaced out: tiny_http 0.12's connection pool can park a
+            // connection that arrives in the same instant as another behind
+            // a busy (here: stalled) pool thread — its race, not the broker's.
+            thread::sleep(std::time::Duration::from_millis(30));
+        }
+        thread::sleep(std::time::Duration::from_millis(200));
+        let request = authorized_request(&broker.token);
+        let client = thread::spawn(move || http(port, &request));
+        let reached = wait_for_pending(&broker, 1);
+        // Released on every path (incl. a failed assert) so nothing outlives
+        // the test.
+        drop(stalled);
+        assert!(reached, "authorized request starved by a probe flood");
+
+        // Queued rejections are served once the stalled clients are gone.
+        let wrong_route = http(
+            port,
+            "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        );
+        assert!(wrong_route.starts_with("HTTP/1.1 404"), "{wrong_route}");
+
+        let id = broker
+            .pending
+            .lock()
+            .unwrap()
+            .keys()
+            .next()
+            .cloned()
+            .unwrap();
+        assert!(broker.respond(Decision::allow(id)));
+        assert!(client.join().unwrap().starts_with("HTTP/1.1 200"));
+        broker.shutdown();
+    }
+
+    #[test]
+    fn the_rejecter_caps_its_workers_and_drains_its_queue() {
+        // Socket-free and deterministic: jobs that block until released.
+        use std::sync::mpsc::channel;
+        let rejecter = Rejecter::default();
+        let total = MAX_REJECT_WORKERS + 3;
+        let (release_tx, release_rx) = channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let (done_tx, done_rx) = channel::<()>();
+        for _ in 0..total {
+            let release_rx = release_rx.clone();
+            let done_tx = done_tx.clone();
+            rejecter.run(Box::new(move || {
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(10));
+                let _ = done_tx.send(());
+            }));
+        }
+        {
+            let state = rejecter.state.lock().unwrap();
+            assert_eq!(state.workers, MAX_REJECT_WORKERS);
+            assert_eq!(state.queue.len(), total - MAX_REJECT_WORKERS);
+        }
+        for _ in 0..total {
+            release_tx.send(()).unwrap();
+        }
+        for i in 0..total {
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("job {i} never ran"));
+        }
+        let wound_down = (0..300).any(|_| {
+            let state = rejecter.state.lock().unwrap();
+            if state.workers == 0 && state.queue.is_empty() {
+                return true;
+            }
+            drop(state);
+            thread::sleep(std::time::Duration::from_millis(10));
+            false
+        });
+        assert!(wound_down, "rejection workers never wound down");
     }
 
     /// Allowlist short-circuit: when a rule matches, the broker resolves

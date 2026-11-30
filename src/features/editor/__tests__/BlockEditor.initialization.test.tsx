@@ -260,6 +260,51 @@ describe("BlockEditor initialization", () => {
     expect(onChangeMarkdown).toHaveBeenCalledWith("# Changed\n")
   })
 
+  it("skips the heading-commit publish unless auto-rename can use it (1B9)", async () => {
+    // onChange is gated until hydration commits, so wait for it before firing.
+    const renderEditor = () => {
+      harness.editor.replaceBlocks.mockClear()
+      const view = render(
+        <BlockEditor initialMarkdown="# Title" onChangeMarkdown={vi.fn()} docKey="k:1" />,
+      )
+      return view
+    }
+    const hydrated = () =>
+      waitFor(() => expect(harness.editor.replaceBlocks).toHaveBeenCalledTimes(1))
+    const settings = harness.storeState.settings as Record<string, unknown>
+    const publish = harness.storeState.setHeadingCommittedPath
+
+    // Setting off, untitled file: irrelevant.
+    settings.autoRenameFromH1 = false
+    harness.storeState.openDoc = { path: "/vault/untitled.md" }
+    let view = renderEditor()
+    await hydrated()
+    publish.mockClear()
+    await act(async () => harness.onChange?.())
+    expect(publish).not.toHaveBeenCalled()
+    view.unmount()
+
+    // Setting on, but a named file: irrelevant.
+    settings.autoRenameFromH1 = true
+    harness.storeState.openDoc = { path: "/vault/title.md" }
+    view = renderEditor()
+    await hydrated()
+    publish.mockClear()
+    await act(async () => harness.onChange?.())
+    expect(publish).not.toHaveBeenCalled()
+    view.unmount()
+
+    // Setting on + untitled file: published as before.
+    harness.storeState.openDoc = { path: "/vault/untitled 2.md" }
+    view = renderEditor()
+    await hydrated()
+    publish.mockClear()
+    await act(async () => harness.onChange?.())
+    expect(publish).toHaveBeenCalledWith(null)
+    view.unmount()
+    delete settings.autoRenameFromH1
+  })
+
   it("hydrates the note when Strict Mode replays mount effects", async () => {
     render(
       <StrictMode>

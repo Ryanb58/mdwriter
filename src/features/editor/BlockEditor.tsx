@@ -29,6 +29,7 @@ import { buildBlockTextIndex, findRenderedBlockMatches } from "./blockTextSearch
 import { flashHighlight } from "./flashHighlight"
 import { highlightBlockFindTarget } from "./blockFindHighlight"
 import { headingCommitted } from "./headingCommit"
+import { headingCommitRelevant } from "./useAutoRename"
 import { filterMarkdownSlashMenuItems } from "./markdownSlashMenu"
 import { MarkdownTableHandles } from "./markdownTables"
 import {
@@ -641,6 +642,9 @@ export function BlockEditor({
   const publishHeadingCommit = useCallback(() => {
     const path = useStore.getState().openDoc?.path ?? null
     if (!path) return
+    // 1B9: only auto-rename consumes this; skip the cursor lookup + scan
+    // for every note it can't act on.
+    if (!headingCommitRelevant(path)) return
     let cursorBlockId: string | undefined
     try {
       cursorBlockId = editor.getTextCursorPosition()?.block?.id

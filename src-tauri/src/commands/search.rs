@@ -1,6 +1,6 @@
 use crate::errors::{AppError, Result};
 use crate::state::{AppState, WindowState};
-use ignore::{DirEntry, WalkBuilder, WalkState};
+use ignore::{DirEntry, WalkBuilder};
 use memchr::memmem;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -27,6 +27,11 @@ pub struct SearchHit {
 pub struct SearchResult {
     pub hits: Vec<SearchHit>,
     pub truncated: bool,
+    /// Markdown files actually read. Exact (every searchable note) unless
+    /// `truncated`: once the hit cap is full the walk skips files and
+    /// directories that can't change the result, so for a truncated search
+    /// this depends on walk order — as it did when the old sequential walk
+    /// stopped at the cap. The UI only shows it when there are no hits.
     pub files_scanned: u32,
 }
 
@@ -133,7 +138,36 @@ fn search_vault_cancellable(
         return Ok(SearchResult::default());
     }
     let matcher = Matcher::new(trimmed, opts.case_sensitive);
+    let readers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let (result, _visited) = walk_and_search(root, &matcher, &opts, readers, cancelled);
+    Ok(result)
+}
 
+/// Files handed to a reader at a time (one queue operation per batch, not
+/// per file), and batches buffered between the walk and the readers. Small,
+/// so that once the hit cap fills the walk is at most `BATCH * QUEUE_DEPTH`
+/// files ahead of what is needed.
+const BATCH: usize = 32;
+const QUEUE_DEPTH: usize = 4;
+
+/// The walk itself. Also returns how many entries (files and directories)
+/// the walk yielded, so tests can assert that a full hit cap stops it.
+///
+/// One thread walks the vault *in path order* (name-sorted siblings, depth
+/// first — the same component-wise order as `Path`'s `Ord`, which ranks the
+/// hits) and queues markdown files in batches; `readers` threads stat, read
+/// and search them (with one reader the walking thread does it inline).
+/// Because entries arrive in increasing path order, the first one that can't
+/// beat the kept hits once the cap is full proves that nothing after it can
+/// either, and the walk stops there — the early exit the old sequential walk
+/// had, with an exact, deterministic top `MAX_HITS`.
+fn walk_and_search(
+    root: &Path,
+    matcher: &Matcher,
+    opts: &SearchOptions,
+    readers: usize,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> (SearchResult, u32) {
     let mut walker = WalkBuilder::new(root);
     walker
         .standard_filters(false)
@@ -148,67 +182,131 @@ fn search_vault_cancellable(
         // .gitignore rules. Vaults aren't always git repos — but if the user
         // ships a .gitignore, honor it regardless.
         .require_git(false)
+        .sort_by_file_name(|a, b| a.cmp(b))
         .filter_entry(|entry| !is_skipped_dir(entry));
 
     let collector = Collector::default();
     let files_scanned = AtomicU32::new(0);
     let aborted = AtomicBool::new(false);
+    let mut visited = 0u32;
 
-    walker.build_parallel().run(|| {
-        // Per-thread buffers, reused for every file this thread visits.
-        let mut scratch = Scratch::default();
-        let matcher = &matcher;
-        let collector = &collector;
-        let files_scanned = &files_scanned;
-        let aborted = &aborted;
-        Box::new(move |dent| {
+    // Reads one queued file. Returns false once the search is cancelled.
+    let read_one = |dent: DirEntry, scratch: &mut Scratch| -> bool {
+        if aborted.load(AtomicOrdering::Relaxed) {
+            return false;
+        }
+        if cancelled() {
+            aborted.store(true, AtomicOrdering::Relaxed);
+            return false;
+        }
+        let path = dent.path();
+        // The cap may have filled since this file was queued. Checked before
+        // the size `stat`, so a skipped file costs no syscall at all.
+        if collector.cannot_improve(path) {
+            return true;
+        }
+        // Skip oversized files before the read syscall — avoids slurping a
+        // 100 MB log accidentally named `.md`.
+        if dent
+            .metadata()
+            .map(|m| m.len() > MAX_FILE_BYTES)
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        files_scanned.fetch_add(1, AtomicOrdering::Relaxed);
+        let hits = search_file(path, matcher, scratch);
+        if !hits.is_empty() {
+            collector.offer(hits);
+        }
+        true
+    };
+
+    // Walks in path order, handing markdown files to `sink` (which returns
+    // false to stop), and stops at the first entry that can't improve the
+    // result: nothing later in the walk can either (`cannot_improve`).
+    let mut walk = |sink: &mut dyn FnMut(DirEntry) -> bool| {
+        for dent in walker.build() {
+            if aborted.load(AtomicOrdering::Relaxed) {
+                break;
+            }
             if cancelled() {
                 aborted.store(true, AtomicOrdering::Relaxed);
-                return WalkState::Quit;
+                break;
             }
-            let dent = match dent {
-                Ok(d) => d,
-                Err(_) => return WalkState::Continue,
+            let Ok(dent) = dent else {
+                continue;
             };
-            if !dent.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                return WalkState::Continue;
+            visited += 1;
+            if collector.cannot_improve(dent.path()) {
+                break;
             }
-            let path = dent.path();
-            if !is_markdown(path) {
-                return WalkState::Continue;
-            }
-            // Skip oversized files before the read syscall — avoids slurping a
-            // 100 MB log accidentally named `.md`.
-            if dent
-                .metadata()
-                .map(|m| m.len() > MAX_FILE_BYTES)
-                .unwrap_or(false)
+            if dent.file_type().is_some_and(|t| t.is_file())
+                && is_markdown(dent.path())
+                && !sink(dent)
             {
-                return WalkState::Continue;
+                break;
             }
-            files_scanned.fetch_add(1, AtomicOrdering::Relaxed);
-            // Once the hit cap is full, a file that sorts after every kept hit
-            // can't change the result: skip reading it.
-            if collector.cannot_improve(path) {
-                return WalkState::Continue;
+        }
+    };
+
+    if readers <= 1 {
+        // One CPU: handing files to another thread only adds switches.
+        let mut scratch = Scratch::default();
+        walk(&mut |dent| read_one(dent, &mut scratch));
+    } else {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<DirEntry>>(QUEUE_DEPTH);
+        let rx = Mutex::new(rx);
+        std::thread::scope(|scope| {
+            for _ in 0..readers {
+                scope.spawn(|| {
+                    // Per-thread buffers, reused for every file it reads.
+                    let mut scratch = Scratch::default();
+                    // Keep draining until the walk hangs up — even after an
+                    // abort — so the walk can never block on a full queue.
+                    loop {
+                        // Own statement: the queue lock is released before
+                        // the files are read (`while let` would hold it).
+                        let next = rx.lock().unwrap().recv();
+                        let Ok(batch) = next else {
+                            break;
+                        };
+                        for dent in batch {
+                            if !read_one(dent, &mut scratch) {
+                                break;
+                            }
+                        }
+                    }
+                });
             }
-            let hits = search_file(path, matcher, &mut scratch);
-            if !hits.is_empty() {
-                collector.offer(hits);
+            let mut batch = Vec::with_capacity(BATCH);
+            walk(&mut |dent| {
+                batch.push(dent);
+                if batch.len() < BATCH {
+                    return true;
+                }
+                let full = std::mem::replace(&mut batch, Vec::with_capacity(BATCH));
+                tx.send(full).is_ok()
+            });
+            // The files batched before a stop precede it: still read them.
+            if !batch.is_empty() {
+                let _ = tx.send(batch);
             }
-            WalkState::Continue
-        })
-    });
+            // Hang up so the readers finish the queue and exit.
+            drop(tx);
+        });
+    }
 
     if aborted.load(AtomicOrdering::Relaxed) || cancelled() {
-        return Ok(SearchResult::default());
+        return (SearchResult::default(), visited);
     }
     let (hits, truncated) = collector.finish();
-    Ok(SearchResult {
+    let result = SearchResult {
         hits,
         truncated,
         files_scanned: files_scanned.into_inner(),
-    })
+    };
+    (result, visited)
 }
 
 /// True for directories that vault walks never descend into.
@@ -274,6 +372,22 @@ struct CollectorInner {
 }
 
 impl Collector {
+    /// True once the cap is full and `path` sorts after the largest kept
+    /// hit's path `M`, under the same `Path` ordering the heap uses. Then no
+    /// hit in `path` can be kept, and since the kept maximum only shrinks
+    /// from here on, that stays true for the rest of the search.
+    ///
+    /// The walk yields entries in increasing `Path` order, so the first entry
+    /// for which this holds — file *or directory* — proves it for every
+    /// later entry too. For a directory `D` this agrees with what is below
+    /// it: `Path`'s `Ord` is component-wise and `M` is a file, so `D > M`
+    /// means either the first differing component of `D` is greater (shared
+    /// by every `D/...`), or `M` is a proper prefix of `D` (and so of every
+    /// `D/...`); `D` a prefix of `M` gives `D < M`.
+    ///
+    /// This is *not* byte-wise string order — `a/x.md` < `a-b` here although
+    /// `'/'` > `'-'` — so the walk's sibling sort must compare file *names*
+    /// (component by component, as it does), never whole path strings.
     fn cannot_improve(&self, path: &Path) -> bool {
         let inner = self.inner.lock().unwrap();
         inner.kept.len() >= MAX_HITS
@@ -304,8 +418,10 @@ impl Collector {
 
     /// Sorted hits and whether the cap was reached (same meaning as before
     /// the walk went parallel: `truncated` once `MAX_HITS` hits exist).
-    fn finish(self) -> (Vec<SearchHit>, bool) {
-        let inner = self.inner.into_inner().unwrap();
+    /// Pruning makes `total` a lower bound, but it only starts once
+    /// `MAX_HITS` hits were offered, so `truncated` stays exact.
+    fn finish(&self) -> (Vec<SearchHit>, bool) {
+        let inner = std::mem::take(&mut *self.inner.lock().unwrap());
         let truncated = inner.total >= MAX_HITS;
         let hits = inner
             .kept
@@ -424,7 +540,7 @@ fn search_file(path: &Path, matcher: &Matcher, scratch: &mut Scratch) -> Vec<Sea
         };
         search_bytes(text, haystack, matcher, &mut push);
     } else {
-        search_folded_lines(text, matcher, lowered, map, &mut push);
+        search_folded_lines(text, matcher, folded, lowered, map, &mut push);
     }
     hits
 }
@@ -496,39 +612,114 @@ fn search_bytes(
     }
 }
 
-/// Line-by-line Unicode-folded search. Each line is folded into `lowered`
-/// with a byte map back to the source line, so a match is always reported at
-/// char boundaries of the *original* line, however the fold changed lengths.
+/// Folds all of `text` into `out` (cleared first) exactly as `fold_str`
+/// would, with ASCII runs lowercased in bulk. No offset map: this is only the
+/// "can anything match?" filter. Every '\n' of `text` is kept, and no other
+/// char folds to '\n' (only `ASCII_FOLDING_NON_ASCII` fold to ASCII at all,
+/// and to letters), so line N of `out` is the fold of line N of `text`.
+fn fold_into(text: &str, out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let run_end = bytes[i..]
+            .iter()
+            .position(|b| !b.is_ascii())
+            .map_or(bytes.len(), |n| i + n);
+        if run_end > i {
+            let from = out.len();
+            out.extend_from_slice(&bytes[i..run_end]);
+            out[from..].make_ascii_lowercase();
+            i = run_end;
+        }
+        // `i` is now at a non-ASCII char (a char boundary) or the end.
+        let Some(c) = text[i..].chars().next() else {
+            break;
+        };
+        let mut buf = [0u8; 4];
+        for l in fold_char(c) {
+            out.extend_from_slice(l.encode_utf8(&mut buf).as_bytes());
+        }
+        i += c.len_utf8();
+    }
+}
+
+/// Unicode-folded search. The whole file is folded once without an offset
+/// map and searched with memmem; only a line that does match is re-folded
+/// with a byte map back to the source line (`locate_in_line`), so a match is
+/// always reported at char boundaries of the *original* line, however the
+/// fold changed lengths. Lines are delimited as `BufRead::lines` does.
 fn search_folded_lines(
     text: &str,
     matcher: &Matcher,
+    folded: &mut Vec<u8>,
     lowered: &mut String,
     map: &mut Vec<usize>,
     push: &mut dyn FnMut(usize, &str, usize, usize) -> bool,
 ) {
-    for (i, piece) in text.split_inclusive('\n').enumerate() {
-        let line = match piece.strip_suffix('\n') {
-            Some(l) => l.strip_suffix('\r').unwrap_or(l),
-            None => piece,
+    fold_into(text, folded);
+    let bytes = text.as_bytes();
+    let mut fpos = 0; // start of the current line in `folded`
+    let mut tpos = 0; // start of the same line in `text`
+    let mut line_no = 1;
+    while fpos < folded.len() {
+        let Some(found) = matcher.finder.find(&folded[fpos..]) else {
+            break;
         };
-        lowered.clear();
-        map.clear();
-        for (offset, c) in line.char_indices() {
-            for l in fold_char(c) {
-                lowered.push(l);
-                map.extend(std::iter::repeat_n(offset, l.len_utf8()));
+        let at = fpos + found;
+        // Move the `text` cursor to the start of the line holding the match.
+        let skipped = memchr::memchr_iter(b'\n', &folded[fpos..at]).count();
+        if skipped > 0 {
+            tpos += memchr::memchr_iter(b'\n', &bytes[tpos..])
+                .nth(skipped - 1)
+                .map_or(bytes.len() - tpos, |i| i + 1);
+            line_no += skipped;
+        }
+        let (line, next_tpos) = match memchr::memchr(b'\n', &bytes[tpos..]) {
+            Some(i) => {
+                let l = &text[tpos..tpos + i];
+                (l.strip_suffix('\r').unwrap_or(l), Some(tpos + i + 1))
+            }
+            None => (&text[tpos..], None),
+        };
+        // A needle has no '\n' and can't end in '\r' (it is trimmed), so the
+        // match lies inside `line` and is its first one.
+        if let Some((start, end)) = locate_in_line(line, matcher, lowered, map) {
+            if push(line_no, line, start, end) {
+                return;
             }
         }
-        let Some(found) = matcher.finder.find(lowered.as_bytes()) else {
-            continue;
-        };
-        let start = map[found];
-        let last = map[found + matcher.needle.len() - 1];
-        let end = last + line[last..].chars().next().map_or(0, char::len_utf8);
-        if push(i + 1, line, start, end) {
+        let (Some(next_t), Some(fnl)) = (next_tpos, memchr::memchr(b'\n', &folded[at..])) else {
             return;
+        };
+        tpos = next_t;
+        fpos = at + fnl + 1;
+        line_no += 1;
+    }
+}
+
+/// Byte range in `line` of the first folded match: `line` is folded into
+/// `lowered` with a byte map back to the source char.
+fn locate_in_line(
+    line: &str,
+    matcher: &Matcher,
+    lowered: &mut String,
+    map: &mut Vec<usize>,
+) -> Option<(usize, usize)> {
+    lowered.clear();
+    map.clear();
+    for (offset, c) in line.char_indices() {
+        for l in fold_char(c) {
+            lowered.push(l);
+            map.extend(std::iter::repeat_n(offset, l.len_utf8()));
         }
     }
+    let found = matcher.finder.find(lowered.as_bytes())?;
+    let start = map[found];
+    let last = map[found + matcher.needle.len() - 1];
+    let end = last + line[last..].chars().next().map_or(0, char::len_utf8);
+    Some((start, end))
 }
 
 fn utf16_len(s: &str) -> u32 {
@@ -952,7 +1143,14 @@ mod tests {
         let first = search_vault_impl(dir.path().to_path_buf(), "needle".into(), None).unwrap();
         assert!(first.truncated);
         assert_eq!(first.hits.len(), MAX_HITS);
-        assert_eq!(first.files_scanned, 30);
+        // A full cap prunes notes sorting after the kept hits, so for a
+        // truncated search the count depends on walk order: at least the 25
+        // notes holding the 500 kept hits, at most all 30.
+        assert!(
+            (25..=30).contains(&first.files_scanned),
+            "{}",
+            first.files_scanned
+        );
         let keys: Vec<(PathBuf, u32)> = first
             .hits
             .iter()
@@ -971,7 +1169,7 @@ mod tests {
         for _ in 0..5 {
             let again = search_vault_impl(dir.path().to_path_buf(), "needle".into(), None).unwrap();
             assert_eq!(again.hits, first.hits);
-            assert_eq!(again.files_scanned, first.files_scanned);
+            assert!(again.truncated);
         }
     }
 
@@ -1030,6 +1228,30 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_stops_every_reader_configuration() {
+        use std::sync::atomic::AtomicUsize;
+        let dir = many_file_vault(400);
+        let matcher = Matcher::new("needle", false);
+        for readers in [1, 2, 4] {
+            let polls = AtomicUsize::new(0);
+            let cancelled = || polls.fetch_add(1, AtomicOrdering::SeqCst) >= 5;
+            let (r, _) = walk_and_search(
+                dir.path(),
+                &matcher,
+                &SearchOptions::default(),
+                readers,
+                &cancelled,
+            );
+            assert!(r.hits.is_empty() && !r.truncated && r.files_scanned == 0);
+            let polls = polls.load(AtomicOrdering::SeqCst);
+            assert!(
+                polls < 100,
+                "readers={readers}: {polls} polls after cancellation"
+            );
+        }
+    }
+
+    #[test]
     fn a_newer_search_in_the_same_window_supersedes_the_older_one() {
         let dir = many_file_vault(50);
         let state = AppState::default();
@@ -1075,6 +1297,366 @@ mod tests {
             // Symlinks *inside* the vault aren't followed by the walk either.
             let r = search_in_window(&w, generation, vault.path(), "needle", None).unwrap();
             assert!(r.hits.is_empty());
+        }
+    }
+
+    // --- Cap pruning and the folded pre-filter (PERF-HIGH-1/2) --------------
+
+    /// Deterministic PRNG so failures reproduce.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// Byte range of the first folded match in `line`, derived independently
+    /// of the byte map: grow prefixes of `line` until their fold covers the
+    /// match start / end.
+    fn reference_locate(line: &str, needle: &str, case_sensitive: bool) -> Option<(usize, usize)> {
+        let fold = |s: &str| {
+            if case_sensitive {
+                s.to_string()
+            } else {
+                fold_str(s)
+            }
+        };
+        let ndl = fold(needle);
+        let found = fold(line).find(&ndl)?;
+        let bounds: Vec<usize> = line
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(line.len()))
+            .collect();
+        let start = *bounds
+            .iter()
+            .rev()
+            .find(|&&b| fold(&line[..b]).len() <= found)
+            .unwrap();
+        let end = *bounds
+            .iter()
+            .find(|&&b| fold(&line[..b]).len() >= found + ndl.len())
+            .unwrap();
+        Some((start, end))
+    }
+
+    /// Single-threaded brute force over the whole vault: every hit of every
+    /// searchable note, sorted, then capped — what the parallel, pruned walk
+    /// must reproduce exactly. Expects valid UTF-8, unignored, small notes.
+    fn reference_search(root: &Path, query: &str, case_sensitive: bool) -> (Vec<SearchHit>, bool) {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let ft = entry.file_type().unwrap();
+                if name.starts_with('.') {
+                    continue;
+                }
+                if ft.is_dir() {
+                    if !SKIPPED_DIRS.contains(&name.as_str()) {
+                        walk(&entry.path(), out);
+                    }
+                } else if ft.is_file() && is_markdown(&entry.path()) {
+                    out.push(entry.path());
+                }
+            }
+        }
+        let needle = query.trim();
+        let mut files = Vec::new();
+        walk(root, &mut files);
+        let mut all = Vec::new();
+        for path in files {
+            let text = fs::read_to_string(&path).unwrap();
+            let mut in_file = 0;
+            for (i, line) in text.lines().enumerate() {
+                if in_file == MAX_HITS_PER_FILE {
+                    break;
+                }
+                if let Some((start, end)) = reference_locate(line, needle, case_sensitive) {
+                    let (snippet, col_start, col_end) = make_snippet(line, start, end);
+                    all.push(SearchHit {
+                        path: path.clone(),
+                        line: i as u32 + 1,
+                        col_start,
+                        col_end,
+                        snippet,
+                    });
+                    in_file += 1;
+                }
+            }
+        }
+        all.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+        let truncated = all.len() >= MAX_HITS;
+        all.truncate(MAX_HITS);
+        (all, truncated)
+    }
+
+    fn assert_matches_reference(
+        root: &Path,
+        query: &str,
+        case_sensitive: bool,
+        ctx: &str,
+    ) -> SearchResult {
+        let opts = SearchOptions {
+            case_sensitive,
+            ..Default::default()
+        };
+        let (want, truncated) = reference_search(root, query, case_sensitive);
+        let check = |got: &SearchResult, how: &str| {
+            assert_eq!(got.truncated, truncated, "{ctx} {how}: truncated");
+            assert_eq!(got.hits.len(), want.len(), "{ctx} {how}: hit count");
+            for (g, w) in got.hits.iter().zip(&want) {
+                assert_eq!(g, w, "{ctx} {how}");
+            }
+        };
+        // The inline (single-reader) path and a many-reader one, whatever
+        // this machine's parallelism...
+        let matcher = Matcher::new(query.trim(), case_sensitive);
+        for readers in [1, 4] {
+            let (got, _) = walk_and_search(root, &matcher, &opts, readers, &|| false);
+            check(&got, &format!("readers={readers}"));
+        }
+        // ...and the production entry point.
+        let got = search_vault_impl(root.to_path_buf(), query.into(), Some(opts)).unwrap();
+        check(&got, "search_vault_impl");
+        got
+    }
+
+    #[test]
+    fn directory_pruning_uses_the_heaps_component_wise_path_order() {
+        // `Path` orders component-wise: `a/x.md` < `a b/…` < `a-b` < `a.md`,
+        // while byte-wise strings give `a b/…` < `a-b` < `a.md` < `a/x.md`
+        // ('/' is 0x2F, above ' ', '-' and '.'). A prune that compared bytes
+        // would skip `a/` once `a.md`'s hits were kept. 50 hits per note, so
+        // the cap fills after ten notes and the rest race to get in.
+        let dir = tempdir().unwrap();
+        let names = [
+            "a.md",
+            "a-b.md",
+            "a b/y.md",
+            "a/x.md",
+            "a/z/w.md",
+            "a-b/q.md",
+            "a0.md",
+            "a.md.d/k.md",
+            "a/b.md",
+            "a/b-c.md",
+            "a/b/c.md",
+            "a/b c.md",
+            "a\u{e9}/e.md",
+            "b.md",
+            "A/u.md",
+        ];
+        let body = "needle\n".repeat(MAX_HITS_PER_FILE);
+        for name in names {
+            let p = dir.path().join(name);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, &body).unwrap();
+        }
+        for round in 0..30 {
+            let r =
+                assert_matches_reference(dir.path(), "needle", false, &format!("round {round}"));
+            assert!(r.truncated);
+        }
+        // The pruning predicate itself, on the exact corner cases: a directory
+        // is pruned only when everything below it sorts after the kept max.
+        let c = Collector::default();
+        {
+            let mut inner = c.inner.lock().unwrap();
+            for line in 0..MAX_HITS as u32 {
+                inner.kept.push(Ranked(SearchHit {
+                    path: PathBuf::from("v/a.md"),
+                    line,
+                    col_start: 0,
+                    col_end: 0,
+                    snippet: String::new(),
+                }));
+            }
+        }
+        for keep in ["v", "v/a", "v/a b", "v/a-b", "v/a.md", "v/A"] {
+            assert!(
+                !c.cannot_improve(Path::new(keep)),
+                "{keep} must not be pruned"
+            );
+        }
+        for prune in ["v/a.md0", "v/a.mdx", "v/a.md/x", "v/b", "w", "v/\u{e9}"] {
+            assert!(
+                c.cannot_improve(Path::new(prune)),
+                "{prune} should be pruned"
+            );
+        }
+    }
+
+    #[test]
+    fn pruned_walk_matches_a_brute_force_reference_on_random_vaults() {
+        let segs = ["a", "a-b", "a b", "a.md", "a0", "ab", "b", "A", "é"];
+        let words = [
+            "the", "The", "needle", "x", "İ", "ẞ", "Σ", "ς", "\u{212A}", "é", "😀",
+        ];
+        let queries = ["the", "needle", "THE", "x", "ς", "İ", "straße", "k"];
+        let mut rng = Lcg(0x5eed);
+        let mut truncated_cases = 0;
+        for case in 0..200 {
+            let query = queries[rng.below(queries.len())];
+            let cs = rng.below(5) == 0;
+            let dir = tempdir().unwrap();
+            let files = 1 + rng.below(60);
+            for _ in 0..files {
+                let depth = rng.below(3);
+                let mut p = dir.path().to_path_buf();
+                for _ in 0..depth {
+                    p.push(segs[rng.below(segs.len())]);
+                }
+                p.push(format!("{}.md", segs[rng.below(segs.len())]));
+                // A segment name may already exist as a file or directory.
+                if p.exists() || fs::create_dir_all(p.parent().unwrap()).is_err() {
+                    continue;
+                }
+                let lines = rng.below(100);
+                let hit_pct = rng.below(100);
+                let mut body = String::new();
+                for _ in 0..lines {
+                    if rng.below(100) < hit_pct {
+                        for _ in 0..1 + rng.below(4) {
+                            // Often the query itself, so many cases hit the cap.
+                            body.push_str(if rng.below(2) == 0 {
+                                query
+                            } else {
+                                words[rng.below(words.len())]
+                            });
+                            body.push(' ');
+                        }
+                    } else {
+                        body.push_str("zz");
+                    }
+                    body.push_str(if rng.below(4) == 0 { "\r\n" } else { "\n" });
+                }
+                fs::write(p, body).unwrap();
+            }
+            let r = assert_matches_reference(
+                dir.path(),
+                query,
+                cs,
+                &format!("case {case} q={query:?} cs={cs}"),
+            );
+            truncated_cases += usize::from(r.truncated);
+        }
+        eprintln!("{truncated_cases} of 200 random vaults hit the cap");
+        // Pruning only happens on truncated searches: make sure both kinds
+        // are well covered.
+        assert!(
+            (30..=170).contains(&truncated_cases),
+            "{truncated_cases} of 200 cases truncated"
+        );
+    }
+
+    #[test]
+    fn a_full_cap_prunes_the_walk_for_common_queries() {
+        // PERF-HIGH-1: the cap used to only skip *reading* late files; every
+        // file was still listed and stat'ed, and read/visit counts grew with
+        // the vault. 20 dirs × 100 notes, each note 50 hits: ten notes fill
+        // the cap and everything sorting after them must be pruned.
+        let dir = tempdir().unwrap();
+        let body = "the quick fox\n".repeat(MAX_HITS_PER_FILE);
+        for d in 0..20 {
+            let sub = dir.path().join(format!("dir{d:02}"));
+            fs::create_dir(&sub).unwrap();
+            for f in 0..100 {
+                fs::write(sub.join(format!("note{f:03}.md")), &body).unwrap();
+            }
+        }
+        let matcher = Matcher::new("the", false);
+        let opts = SearchOptions::default();
+        for readers in [1, 2, 4] {
+            let (r, visited) = walk_and_search(dir.path(), &matcher, &opts, readers, &|| false);
+            eprintln!(
+                "readers={readers}: read {} notes, visited {visited} entries",
+                r.files_scanned
+            );
+            assert!(r.truncated);
+            assert_eq!(r.hits.len(), MAX_HITS);
+            assert!(r.hits[0].path.ends_with("dir00/note000.md"));
+            assert!(r.hits[MAX_HITS - 1].path.ends_with("dir00/note009.md"));
+            assert!(
+                r.files_scanned < 300,
+                "read {} of 2000 notes",
+                r.files_scanned
+            );
+            // The walk runs at most (QUEUE_DEPTH queued + `readers` being read
+            // + 1 being filled) batches ahead of the stop: < 300 for 4 readers.
+            assert!(visited < 300, "visited {visited} of 2020 entries");
+        }
+    }
+
+    #[test]
+    fn folded_prefilter_matches_reference_on_multiline_files() {
+        // PERF-HIGH-2: the Unicode path folds the whole file once and only
+        // re-maps matching lines. Line numbers, CRLF handling and UTF-16
+        // columns must equal a line-by-line reference across many lines.
+        let alphabet = [
+            "a", "b", "A", "İ", "ẞ", "ß", "\u{212A}", "k", "😀", "“", "—", "é", "É", "Σ", "σ", "ς",
+            " ", "\u{307}", "i", "I", "\r", "\n", "\r\n", "\n\n",
+        ];
+        let needles = [
+            "ab",
+            "k",
+            "İ",
+            "i\u{307}",
+            "ß",
+            "Σ",
+            "😀a",
+            "é",
+            "a b",
+            "\u{212A}a",
+            "b",
+        ];
+        let mut rng = Lcg(99);
+        let dir = tempdir().unwrap();
+        let mut hits = 0;
+        for case in 0..300 {
+            let len = rng.below(400);
+            let mut text: String = (0..len)
+                .map(|_| alphabet[rng.below(alphabet.len())])
+                .collect();
+            // Make sure the Unicode path is taken even for ASCII needles.
+            if rng.below(2) == 0 {
+                text.insert(0, 'İ');
+            }
+            fs::write(dir.path().join("a.md"), &text).unwrap();
+            let needle = needles[rng.below(needles.len())];
+            let cs = rng.below(6) == 0;
+            let r = assert_matches_reference(
+                dir.path(),
+                needle,
+                cs,
+                &format!("case {case} {text:?} {needle:?}"),
+            );
+            hits += r.hits.len();
+        }
+        assert!(hits > 300, "fixture produced only {hits} hits");
+    }
+
+    #[test]
+    fn fold_into_equals_fold_str() {
+        for s in [
+            "",
+            "abc",
+            "ÀBÇ",
+            "İstanbul\r\nKELVIN \u{212A}",
+            "ΟΔΟΣ ς",
+            "😀A\nẞ",
+            "a\u{307}Z",
+        ] {
+            let mut out = Vec::new();
+            fold_into(s, &mut out);
+            assert_eq!(String::from_utf8(out).unwrap(), fold_str(s), "{s:?}");
         }
     }
 }

@@ -12,13 +12,14 @@
 ///
 /// Frontmatter is optional — when absent, name falls back to the folder name
 /// and description to the first 80 chars of the body.
+use super::fs::run_blocking;
 use crate::errors::Result;
 use crate::state::AppState;
 use gray_matter::{engine::YAML, Matter};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use tauri::State;
+use tauri::Manager;
 
 #[derive(Serialize, Debug, Clone, Copy)]
 #[serde(rename_all = "kebab-case")]
@@ -39,13 +40,17 @@ pub struct SkillMeta {
     pub vault_rel_path: Option<String>,
 }
 
+/// Async + blocking pool: this canonicalizes, walks four skill folders and
+/// reads every SKILL.md — startup work that used to run on the main thread.
 #[tauri::command]
-pub fn list_skills<R: tauri::Runtime>(
+pub async fn list_skills<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
-    state: State<'_, AppState>,
     root_path: Option<String>,
 ) -> Result<Vec<SkillMeta>> {
-    list_skills_scoped(state.inner(), window.label(), root_path)
+    let app = window.app_handle().clone();
+    let label = window.label().to_string();
+    run_blocking(move || list_skills_scoped(app.state::<AppState>().inner(), &label, root_path))
+        .await
 }
 
 /// The vault half of the scan is validated against the vault the *calling
@@ -114,7 +119,7 @@ fn list_skills_impl(root_path: Option<&Path>) -> Vec<SkillMeta> {
         seen.insert(canonical)
     });
 
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_cached_key(|skill| skill.name.to_lowercase());
     out
 }
 

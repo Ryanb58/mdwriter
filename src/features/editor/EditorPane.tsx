@@ -346,16 +346,24 @@ export function SyncFileNameButton({ path, fileName }: { path: string; fileName:
   }
 
   return (
-    <button
-      type="button"
-      onClick={() => void sync()}
-      disabled={busy}
-      title={`Rename file to "${target}"`}
-      aria-label={`Rename file to ${target}`}
-      className="flex-none self-center text-text-subtle hover:text-text hover:bg-elevated rounded p-0.5 disabled:opacity-50"
-    >
-      <ArrowsClockwise size={13} />
-    </button>
+    <span className="group relative flex-none self-center">
+      <button
+        type="button"
+        onClick={() => void sync()}
+        disabled={busy}
+        aria-label={`Rename file to match the heading: ${target}`}
+        className="text-text-subtle hover:text-text hover:bg-elevated focus-visible:text-text rounded p-0.5 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent"
+      >
+        <ArrowsClockwise size={13} />
+      </button>
+      <span
+        role="tooltip"
+        className="pointer-events-none absolute left-0 top-full z-50 mt-1.5 hidden whitespace-nowrap rounded-md border border-border-strong bg-elevated px-2.5 py-1.5 text-[11px] leading-snug text-text shadow-lg group-hover:block group-focus-within:block"
+      >
+        <span className="block font-medium">Rename file to match the heading</span>
+        <span className="block font-mono text-text-subtle">{target}</span>
+      </span>
+    </span>
   )
 }
 

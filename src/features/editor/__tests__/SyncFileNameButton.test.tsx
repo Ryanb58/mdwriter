@@ -48,9 +48,17 @@ describe("SyncFileNameButton", () => {
     render(<SyncFileNameButton path="/v/old.md" fileName="old.md" />)
     expect(screen.queryByRole("button")).toBeNull()
     act(() => useStore.getState().editOpenDoc("# 2026-11-30\n"))
-    const btn = screen.getByRole("button", { name: 'Rename file to 2026-11-30.md' })
+    const btn = screen.getByRole("button", { name: /2026-11-30\.md/ })
     await act(async () => { fireEvent.click(btn) })
     expect(harness.renameOpenDoc).toHaveBeenCalledWith("2026-11-30.md")
+  })
+
+  it("explains what the button does in a tooltip", () => {
+    open("/v/old.md", "# New Title")
+    render(<SyncFileNameButton path="/v/old.md" fileName="old.md" />)
+    const tip = screen.getByRole("tooltip")
+    expect(tip).toHaveTextContent("Rename file to match the heading")
+    expect(tip).toHaveTextContent("new-title.md")
   })
 
   it("toasts (no silent suffix) when the target exists", async () => {

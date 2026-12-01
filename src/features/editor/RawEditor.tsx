@@ -14,6 +14,8 @@ import { useRawImagePaste } from "./useRawImagePaste"
 import { useLinkActivation } from "./useLinkActivation"
 import { useLoadedVaultNotes, useOnDemandVaultNotes } from "../../lib/vaultNotes"
 import { useStore } from "../../lib/store"
+import { headingCommitRelevant } from "./useAutoRename"
+import { rawHeadingCommitted } from "./headingSync"
 import { scrollViewToMatch } from "./scrollViewToMatch"
 import { flashHighlight } from "./flashHighlight"
 import {
@@ -163,7 +165,10 @@ export function RawEditor({
             onChangeRef.current(next)
           }
         }
-        if (u.selectionSet || u.docChanged) reportSelection(u.view)
+        if (u.selectionSet || u.docChanged) {
+          reportSelection(u.view)
+          publishRawHeadingCommit(u.view)
+        }
       }),
     ]
     extensionsRef.current = extensions
@@ -265,6 +270,18 @@ export function RawEditor({
       />
     </>
   )
+}
+
+/**
+ * Auto-rename "title is done" signal for raw mode: the cursor has moved past
+ * the first H1 line. Skipped (cheap) for every note auto-rename can't act on.
+ */
+function publishRawHeadingCommit(view: EditorView) {
+  const state = useStore.getState()
+  const path = state.openDoc?.path ?? null
+  if (!path || !headingCommitRelevant(path)) return
+  const committed = rawHeadingCommitted(view.state.doc.toString(), view.state.selection.main.head)
+  state.setHeadingCommittedPath(committed ? path : null)
 }
 
 function reportSelection(view: EditorView) {

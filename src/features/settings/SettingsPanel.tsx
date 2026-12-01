@@ -92,7 +92,7 @@ export function SettingsPanel() {
               on={settings.autoRenameFromH1}
               onChange={(v) => handle("autoRenameFromH1", v)}
               label="Auto-rename untitled notes from first H1"
-              description="When a new untitled note gets a top-level heading, mdwriter renames the file to match."
+              description="Names a new untitled note once, after you finish its top-level heading. Other notes can be synced from the filename button in the breadcrumb."
             />
             <Divider />
             <Toggle

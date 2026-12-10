@@ -287,7 +287,9 @@ export function BlockEditor({
     handledFindRequest.current = null
     const docBlocks = editor.document as unknown as SearchableEditorBlock[]
     const index = currentBlockIndex(openDoc.path)
-    const matches = findRenderedBlockMatches(index.blocks, pendingScroll.matchText)
+    const matches = findRenderedBlockMatches(index.blocks, pendingScroll.matchText, {
+      caseSensitive: pendingScroll.caseSensitive,
+    })
     const match = matches[Math.min(pendingScroll.occurrence, matches.length - 1)]
     // Fall back to the first block when the match isn't in any block — the
     // matchText may live in frontmatter (which BlockNote strips on parse)
@@ -684,10 +686,13 @@ export function BlockEditor({
     } catch {
       cursorBlockId = undefined
     }
-    useStore
-      .getState()
-      .setHeadingCommittedPath(headingCommitted(editor.document, cursorBlockId) ? path : null)
-  }, [editor])
+    const committed = headingCommitted(editor.document, cursorBlockId)
+    // The export is debounced: push the latest H1 text into the store (and
+    // mark the doc dirty) BEFORE publishing the commit, or auto-rename would
+    // see a clean doc whose text still lacks the user's latest keystrokes.
+    if (committed && exportPendingGeneration.current !== null) flushExport()
+    useStore.getState().setHeadingCommittedPath(committed ? path : null)
+  }, [editor, flushExport])
 
   // Push the current selection text into the store so the AI composer can
   // surface it as a context chip. Empty selections clear the chip; an unmount
@@ -725,12 +730,13 @@ export function BlockEditor({
           const generation = hydrationGate.current.generation
           if (!canEmitHydrationChange(hydrationGate.current, generation)) return
           scheduleBlockTextIndex()
-          // Keep the auto-rename commitment signal fresh on structural edits
-          // too (e.g. the Enter that adds the block after the heading).
-          publishHeadingCommit()
           // Serializing the whole document per transaction is the hot path
           // (1B2): debounce it, flushing on blur / navigation / unmount.
           scheduleExport(generation)
+          // Keep the auto-rename commitment signal fresh on structural edits
+          // too (e.g. the Enter that adds the block after the heading). Runs
+          // after scheduleExport so a commit can flush the pending export.
+          publishHeadingCommit()
         }}
       >
         <MarkdownFormattingToolbar />

@@ -1,9 +1,9 @@
 import { EditorView } from "@codemirror/view"
 import { scrollViewToLine } from "./scrollViewToLine"
-import { findRanges } from "./findInText"
+import { findRanges, type TextMatchOptions } from "./findInText"
 
 /**
- * Walk the CM doc for the `occurrence`-th case-insensitive match of `needle`,
+ * Walk the CM doc for the `occurrence`-th match of `needle`,
  * scroll it into view (centered), place the caret at its start, and return
  * the match's document range. The range is suitable for `view.coordsAtPos`
  * if the caller wants to draw a transient highlight.
@@ -16,6 +16,7 @@ export function scrollViewToMatch(
   needle: string,
   occurrence: number,
   fallbackLine: number,
+  options?: TextMatchOptions,
 ): { from: number; to: number } | null {
   if (!needle) {
     scrollViewToLine(view, fallbackLine)
@@ -25,7 +26,7 @@ export function scrollViewToMatch(
   // Same matcher as in-note Find (4.C4): ranges are in original-document
   // UTF-16 offsets even when lower-casing changes a character's length
   // (e.g. "İ" → "i̇"), so the caret/flash never lands shifted.
-  const ranges = findRanges(view.state.doc.toString(), needle)
+  const ranges = findRanges(view.state.doc.toString(), needle, options)
   const hit = ranges[target]
   if (hit) {
     jumpTo(view, hit.from)

@@ -25,7 +25,13 @@ describe("SearchMode", () => {
   beforeEach(() => {
     vi.useFakeTimers()
     h.searchVault.mockReset()
-    useStore.setState({ rootPath: "/vault", settings: { ...useStore.getState().settings, hideGitignored: false } })
+    useStore.setState({
+      rootPath: "/vault",
+      selectedPath: null,
+      selectedPaths: new Set(),
+      pendingScroll: null,
+      settings: { ...useStore.getState().settings, hideGitignored: false },
+    })
   })
   afterEach(() => {
     cleanup()
@@ -37,7 +43,64 @@ describe("SearchMode", () => {
     h.searchVault.mockResolvedValue({ hits: [], truncated: false, filesScanned: 0 })
     render(<SearchMode initialQuery="abc" onQueryChange={vi.fn()} close={vi.fn()} />)
     await flush(200)
-    expect(h.searchVault).toHaveBeenCalledWith("/vault", "abc", { hideGitignored: true })
+    expect(h.searchVault).toHaveBeenCalledWith("/vault", "abc", {
+      hideGitignored: true,
+      caseSensitive: false,
+    })
+  })
+
+  it("reruns the current search when Match case is toggled", async () => {
+    h.searchVault.mockResolvedValue({ hits: [hit("/vault/a.md", 1)], truncated: false, filesScanned: 1 })
+    render(<SearchMode initialQuery=" Abc " onQueryChange={vi.fn()} close={vi.fn()} />)
+    const toggle = screen.getByRole("button", { name: "Match case" })
+    expect(toggle).toHaveTextContent("Aa")
+    expect(toggle).toHaveAttribute("aria-pressed", "false")
+    await flush(200)
+    expect(fireEvent.keyDown(screen.getByPlaceholderText("Search the vault…"), { key: "Tab" })).toBe(true)
+
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute("aria-pressed", "true")
+    expect(h.searchVault).toHaveBeenNthCalledWith(2, "/vault", "Abc", {
+      hideGitignored: false,
+      caseSensitive: true,
+    })
+    await flush()
+  })
+
+  it("reveals the first exact-case match when Match case is enabled", async () => {
+    const path = "/vault/case.md"
+    h.searchVault.mockResolvedValue({
+      hits: [{ path, line: 1, colStart: 4, colEnd: 7, snippet: "foo Foo" }],
+      truncated: false,
+      filesScanned: 1,
+    })
+    render(<SearchMode initialQuery="Foo" onQueryChange={vi.fn()} close={vi.fn()} />)
+
+    fireEvent.click(screen.getByRole("button", { name: "Match case" }))
+    await flush()
+    fireEvent.keyDown(screen.getByPlaceholderText("Search the vault…"), { key: "Enter" })
+
+    expect(useStore.getState().pendingScroll).toEqual({
+      kind: "vault-reveal",
+      path,
+      line: 1,
+      matchText: "Foo",
+      occurrence: 0,
+      caseSensitive: true,
+    })
+  })
+
+  it("keeps the search input focused when clicking Match case", () => {
+    render(<SearchMode initialQuery="" onQueryChange={vi.fn()} close={vi.fn()} />)
+    const input = screen.getByPlaceholderText("Search the vault…")
+    const toggle = screen.getByRole("button", { name: "Match case" })
+    expect(input).toHaveFocus()
+
+    expect(fireEvent.mouseDown(toggle)).toBe(false)
+    fireEvent.click(toggle)
+
+    expect(toggle).toHaveAttribute("aria-pressed", "true")
+    expect(input).toHaveFocus()
   })
 
   it("clearing the box invalidates an in-flight search so its late result is dropped", async () => {

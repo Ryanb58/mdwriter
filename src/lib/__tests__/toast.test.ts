@@ -90,6 +90,46 @@ describe("toast store", () => {
   })
 })
 
+describe("toast actions", () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    clearToasts()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it("stores the action on the toast", () => {
+    let latest: Toast[] = []
+    const unsub = subscribeToasts((t) => (latest = t))
+    const onClick = vi.fn()
+    showToast("renamed", { action: { label: "Undo", onClick } })
+    expect(latest[0].action?.label).toBe("Undo")
+    latest[0].action?.onClick()
+    expect(onClick).toHaveBeenCalledTimes(1)
+    unsub()
+  })
+
+  it("omits the action when none is given", () => {
+    let latest: Toast[] = []
+    const unsub = subscribeToasts((t) => (latest = t))
+    showToast("plain")
+    expect(latest[0].action).toBeUndefined()
+    unsub()
+  })
+
+  it("keeps the action toast until its custom duration elapses", () => {
+    let latest: Toast[] = []
+    const unsub = subscribeToasts((t) => (latest = t))
+    showToast("renamed", { duration: 6000, action: { label: "Undo", onClick: () => {} } })
+    vi.advanceTimersByTime(5999)
+    expect(latest).toHaveLength(1)
+    vi.advanceTimersByTime(1)
+    expect(latest).toHaveLength(0)
+    unsub()
+  })
+})
+
 describe("errorText", () => {
   it("uses Error.message", () => {
     expect(errorText(new Error("nope"))).toBe("nope")

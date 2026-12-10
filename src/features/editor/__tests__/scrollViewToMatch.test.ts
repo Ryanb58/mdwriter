@@ -26,6 +26,12 @@ describe("scrollViewToMatch (4.C4 JS side)", () => {
     expect(view.state.selection.main.head).toBe(11)
   })
 
+  it("puts the caret at the first exact-case match when requested", () => {
+    const view = viewWith("foo Foo")
+    expect(scrollViewToMatch(view, "Foo", 0, 1, { caseSensitive: true })).toEqual({ from: 4, to: 7 })
+    expect(view.state.selection.main.head).toBe(4)
+  })
+
   it("uses original-document offsets when lower-casing changes length", () => {
     // "İ" lower-cases to two UTF-16 units ("i̇"); the old indexOf-on-folded
     // walk shifted every later match by one.

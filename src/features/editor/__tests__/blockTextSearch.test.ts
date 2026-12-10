@@ -189,6 +189,13 @@ describe("findRenderedBlockMatches", () => {
     ])
   })
 
+  it("skips a different case when matching rendered text case-sensitively", () => {
+    const block = { blockId: "a", text: "foo Foo" }
+    expect(findRenderedBlockMatches([block], "Foo", { caseSensitive: true })).toEqual([
+      { ...block, from: 4, to: 7 },
+    ])
+  })
+
   it("returns repeated non-overlapping matches within one block", () => {
     expect(findRenderedBlockMatches([{ blockId: "a", text: "aaaa" }], "aa")).toEqual([
       { blockId: "a", text: "aaaa", from: 0, to: 2 },

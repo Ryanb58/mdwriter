@@ -7,6 +7,7 @@ import { noteSelfWrite } from "../watcher/useExternalChanges"
 import { extractFirstH1, slugify } from "./headingSync"
 import { beginOpenDocPathMutation } from "../../lib/writeDoc"
 import { remapOpenDocumentPath } from "../../lib/openDocumentPaths"
+import { errorText, showToast } from "../../lib/toast"
 
 const UNTITLED_PATTERN = /^untitled(\s+\d+)?\.(md|markdown)$/i
 
@@ -25,6 +26,15 @@ export function headingCommitRelevant(
 }
 
 export { extractFirstH1, slugify }
+
+/**
+ * How long a committed heading must stay committed (and unedited) before the
+ * rename fires. Gives an accidental Enter time to be undone with Backspace or
+ * a click back into the title without the file being renamed under the user.
+ */
+export const AUTO_RENAME_SETTLE_MS = 1500
+
+const UNDO_TOAST_MS = 6000
 
 /**
  * True for the one retriable `rename_path` failure: the target name is already
@@ -50,8 +60,8 @@ async function performRename(
   ext: string,
   inFlight: Set<string>,
   renamedAway: Set<string>,
-): Promise<void> {
-  if (inFlight.has(fromPath)) return
+): Promise<string | null> {
+  if (inFlight.has(fromPath)) return null
   inFlight.add(fromPath)
   const parentDir = parent(fromPath)
   try {
@@ -60,18 +70,22 @@ async function performRename(
       // Find a non-colliding path; rename_path errors on collision, so loop.
       for (let n = 1; n <= 200; n++) {
         const target = joinPath(parentDir, n === 1 ? `${slug}${ext}` : `${slug}-${n}${ext}`)
-        if (target === fromPath) return
+        if (target === fromPath) return null
         try {
           noteSelfWrite(target)
           noteSelfWrite(fromPath)
           await ipc.renamePath(fromPath, target)
           // Record the move *before* the state change that re-renders, so the
           // leave-fallback effect doesn't try to rename the now-gone source.
-          renamedAway.add(fromPath)
+          // Only an open doc reaches the leave effect (Trigger 2 has already left
+          // it); a stale entry would swallow a future untitled note's leave-rename.
+          // Only an open doc reaches the leave effect (Trigger 2 has already left
+          // it); a stale entry would swallow a future untitled note's leave-rename.
+          if (useStore.getState().openDoc?.path === fromPath) renamedAway.add(fromPath)
           guard.remap(fromPath, target)
           remapOpenDocumentPath(fromPath, target)
           await refreshDirectories([parentDir])
-          return
+          return target
         } catch (e) {
           // Only a name collision is retriable — try the next suffix. Any other
           // error (permissions, missing source, …) must surface, not spin 200×.
@@ -79,12 +93,72 @@ async function performRename(
           throw e
         }
       }
+      return null
     } finally {
       guard.release()
     }
   } finally {
     inFlight.delete(fromPath)
   }
+}
+
+/**
+ * Moves `target` back to `fromPath` (the toast's Undo). Because `fromPath`
+ * is an `untitled*.md` again, the commit signal is cleared so the settle
+ * timer can't immediately re-rename it; the baseline effect re-snapshots the
+ * current H1 once the open doc's path changes, so only a further H1 edit (or
+ * the breadcrumb sync button) renames it again.
+ */
+async function undoRename(
+  target: string,
+  fromPath: string,
+  inFlight: Set<string>,
+  renamedAway: Set<string>,
+): Promise<void> {
+  if (inFlight.has(target)) return
+  inFlight.add(target)
+  try {
+    const guard = await beginOpenDocPathMutation([target])
+    try {
+      noteSelfWrite(target)
+      noteSelfWrite(fromPath)
+      await ipc.renamePath(target, fromPath)
+      // Only an open doc reaches the leave effect; don't leave stale entries.
+      if (useStore.getState().openDoc?.path === target) renamedAway.add(target)
+      guard.remap(target, fromPath)
+      remapOpenDocumentPath(target, fromPath)
+      if (useStore.getState().headingCommittedPath === fromPath) {
+        useStore.getState().setHeadingCommittedPath(null)
+      }
+      await refreshDirectories([parent(fromPath)])
+    } finally {
+      guard.release()
+    }
+  } catch (e) {
+    showToast(`Couldn't undo rename: ${errorText(e)}`, { kind: "error" })
+  } finally {
+    inFlight.delete(target)
+  }
+}
+
+/** Rename, then offer a one-click Undo. */
+async function renameAndNotify(
+  fromPath: string,
+  slug: string,
+  ext: string,
+  inFlight: Set<string>,
+  renamedAway: Set<string>,
+): Promise<void> {
+  const target = await performRename(fromPath, slug, ext, inFlight, renamedAway)
+  if (!target) return
+  showToast(`Renamed to "${basename(target)}"`, {
+    kind: "info",
+    duration: UNDO_TOAST_MS,
+    action: {
+      label: "Undo",
+      onClick: () => undoRename(target, fromPath, inFlight, renamedAway),
+    },
+  })
 }
 
 function extOf(path: string): string {
@@ -104,7 +178,8 @@ type Baseline = { path: string; rev: number; h1: string | null }
  *
  * 1. **Committed heading** - once an auto-save settles and the editor reports
  *    the cursor has moved past the heading (`headingCommittedPath`, published
- *    by both the block and raw editors). Text alone is never a commit signal:
+ *    by both the block and raw editors), and it stays that way for
+ *    `AUTO_RENAME_SETTLE_MS`. Text alone is never a commit signal:
  *    a blank paragraph below the heading must not let a half-typed "2026-06"
  *    be grabbed while the cursor is still on it.
  *
@@ -162,12 +237,29 @@ export function useAutoRename() {
     if (!doc.savedAt) return // never saved -> not eligible
     if (!UNTITLED_PATTERN.test(basename(doc.path))) return
     if (headingCommittedPath !== doc.path) return
-    const target = editedSlug(doc.text, baseline.current, doc.path)
-    if (!target) return
+    if (!editedSlug(doc.text, baseline.current, doc.path)) return
 
-    performRename(doc.path, target, extOf(doc.path), inFlight.current, renamedAway.current).catch((e) =>
-      console.error("auto-rename failed", e),
-    )
+    // Settle first: if the user keeps typing, steps back into the title, or
+    // the doc otherwise changes, this effect re-runs and the timer is dropped.
+    const scheduledPath = doc.path
+    const timer = window.setTimeout(() => {
+      const live = useStore.getState()
+      const openDoc = live.openDoc
+      if (!live.settings.autoRenameFromH1) return
+      if (!openDoc || openDoc.path !== scheduledPath) return
+      if (openDoc.dirty || !openDoc.savedAt) return
+      if (live.headingCommittedPath !== scheduledPath) return
+      const slug = editedSlug(openDoc.text, baseline.current, openDoc.path)
+      if (!slug) return
+      renameAndNotify(
+        openDoc.path,
+        slug,
+        extOf(openDoc.path),
+        inFlight.current,
+        renamedAway.current,
+      ).catch((e) => console.error("auto-rename failed", e))
+    }, AUTO_RENAME_SETTLE_MS)
+    return () => window.clearTimeout(timer)
   }, [doc?.path, doc?.dirty, doc?.savedAt, doc?.text, headingCommittedPath, settings.autoRenameFromH1])
 
   // On unmount, treat the last-open note as left.
@@ -203,7 +295,7 @@ function maybeRenameOnLeave(
   const slug = editedSlug(prev.text, baseline, prev.path)
   if (!slug) return
 
-  performRename(prev.path, slug, extOf(prev.path), inFlight, renamedAway).catch((e) =>
+  renameAndNotify(prev.path, slug, extOf(prev.path), inFlight, renamedAway).catch((e) =>
     console.error("auto-rename (on leave) failed", e),
   )
 }

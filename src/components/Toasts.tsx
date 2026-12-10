@@ -44,7 +44,11 @@ function ToastCard({ toast }: { toast: Toast }) {
       onMouseEnter={() => pauseToast(toast.id)}
       onMouseLeave={() => resumeToast(toast.id)}
       onFocus={() => pauseToast(toast.id)}
-      onBlur={() => resumeToast(toast.id)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          resumeToast(toast.id)
+        }
+      }}
       className={[
         "pointer-events-auto flex items-start gap-2 rounded-md border bg-elevated px-3 py-2 text-[12.5px] shadow-lg",
         "transition-all duration-200 ease-out",
@@ -61,6 +65,23 @@ function ToastCard({ toast }: { toast: Toast }) {
         {isError && <span className="sr-only">Error: </span>}
         {toast.message}
       </div>
+      {toast.action && (
+        <button
+          type="button"
+          onClick={() => {
+            const action = toast.action
+            dismissToast(toast.id)
+            if (action) {
+              void Promise.resolve(action.onClick()).catch((err) => {
+                console.error("toast action failed", err)
+              })
+            }
+          }}
+          className="flex-none rounded border border-border px-1.5 py-0.5 text-[11px] font-medium text-text hover:bg-surface transition-colors"
+        >
+          {toast.action.label}
+        </button>
+      )}
       <button
         type="button"
         onClick={() => dismissToast(toast.id)}

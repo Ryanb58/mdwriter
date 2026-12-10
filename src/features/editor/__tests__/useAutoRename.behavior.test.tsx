@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, vi } from "vitest"
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest"
 import { renderHook, act } from "@testing-library/react"
 import { useStore, type OpenDoc } from "../../../lib/store"
 import { analyzeDocument } from "../../../lib/documentAnalysis"
@@ -21,7 +21,8 @@ vi.mock("../../../lib/writeDoc", () => ({
   beginOpenDocPathMutation: saveHarness.begin,
 }))
 
-import { useAutoRename } from "../useAutoRename"
+import { useAutoRename, AUTO_RENAME_SETTLE_MS } from "../useAutoRename"
+import { subscribeToasts, clearToasts, type Toast } from "../../../lib/toast"
 
 const VAULT = "/vault"
 const UNTITLED = `${VAULT}/untitled.md`
@@ -46,6 +47,8 @@ function setDoc(d: Partial<OpenDoc> & { path: string }) {
 
 describe("useAutoRename — keystroke sequence", () => {
   beforeEach(() => {
+    vi.useFakeTimers()
+    clearToasts()
     renamePath.mockClear()
     renamePath.mockResolvedValue(undefined)
     saveHarness.begin.mockReset()
@@ -65,6 +68,17 @@ describe("useAutoRename — keystroke sequence", () => {
       settings: { ...useStore.getState().settings, autoRenameFromH1: true },
     })
   })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  // Let the Trigger 1 settle timer (and the async rename it starts) run.
+  async function settle(ms = AUTO_RENAME_SETTLE_MS) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms)
+    })
+  }
 
   // New note as createNewFile seeds it, then the user's edit lands as a new
   // text with the same path (the baseline is taken at open).
@@ -100,6 +114,8 @@ describe("useAutoRename — keystroke sequence", () => {
     await act(async () => {
       useStore.getState().setHeadingCommittedPath(UNTITLED)
     })
+    expect(renamePath).not.toHaveBeenCalled()
+    await settle()
     expect(renamePath).toHaveBeenCalledWith(UNTITLED, `${VAULT}/2026-06-06.md`)
     expect(useStore.getState().headingCommittedPath).toBe(`${VAULT}/2026-06-06.md`)
   })
@@ -110,6 +126,7 @@ describe("useAutoRename — keystroke sequence", () => {
       setDoc({ path: UNTITLED, text: "# Existing\n\nbody", dirty: false, savedAt: 1 })
       useStore.getState().setHeadingCommittedPath(UNTITLED)
     })
+    await settle()
     expect(renamePath).not.toHaveBeenCalled()
   })
 
@@ -132,6 +149,7 @@ describe("useAutoRename — keystroke sequence", () => {
       setDoc({ path: UNTITLED, text: "# First\n", dirty: false, savedAt: 2 })
       useStore.getState().setHeadingCommittedPath(UNTITLED)
     })
+    await settle()
     expect(renamePath).toHaveBeenCalledWith(UNTITLED, `${VAULT}/first.md`)
     renamePath.mockClear()
 
@@ -152,6 +170,7 @@ describe("useAutoRename — keystroke sequence", () => {
       useStore.getState().setHeadingCommittedPath(UNTITLED)
       setDoc({ path: UNTITLED, text: "# Doc\n\nbody", dirty: false, savedAt: 2 })
     })
+    await settle()
     expect(renamePath).toHaveBeenCalledTimes(1)
   })
 
@@ -163,6 +182,7 @@ describe("useAutoRename — keystroke sequence", () => {
       useStore.getState().setHeadingCommittedPath(UNTITLED)
       setDoc({ path: UNTITLED, text: "# Doc\n\nbody", dirty: false, savedAt: 2 })
     })
+    await settle()
     expect(renamePath).toHaveBeenNthCalledWith(1, UNTITLED, `${VAULT}/doc.md`)
     expect(renamePath).toHaveBeenNthCalledWith(2, UNTITLED, `${VAULT}/doc-2.md`)
     expect(saveHarness.remap).toHaveBeenCalledWith(UNTITLED, `${VAULT}/doc-2.md`)
@@ -179,6 +199,7 @@ describe("useAutoRename — keystroke sequence", () => {
       useStore.getState().setHeadingCommittedPath(P)
       setDoc({ path: P, text: "# Notes\n\nx", dirty: false, savedAt: 2 })
     })
+    await settle()
     expect(renamePath).toHaveBeenCalledWith(P, `${VAULT}/notes.markdown`)
   })
 
@@ -221,6 +242,7 @@ describe("useAutoRename — keystroke sequence", () => {
       useStore.getState().setHeadingCommittedPath(UNTITLED)
       setDoc({ path: UNTITLED, text: "# Title\n\nbody", dirty: true, savedAt: 1 })
     })
+    await settle()
     expect(renamePath).not.toHaveBeenCalled()
   })
 
@@ -232,7 +254,223 @@ describe("useAutoRename — keystroke sequence", () => {
       useStore.getState().setHeadingCommittedPath(UNTITLED)
       setDoc({ path: UNTITLED, text: "# Title\n\nbody", dirty: false, savedAt: 2 })
     })
+    await settle()
     expect(saveHarness.begin).toHaveBeenCalledWith([UNTITLED])
     expect(renamePath).not.toHaveBeenCalled()
+  })
+  describe("settle grace period", () => {
+    async function commitTitle(text: string) {
+      await openFresh()
+      await act(async () => {
+        setDoc({ path: UNTITLED, text, dirty: false, savedAt: 2 })
+        useStore.getState().setHeadingCommittedPath(UNTITLED)
+      })
+    }
+
+    it("waits AUTO_RENAME_SETTLE_MS before renaming", async () => {
+      renderHook(() => useAutoRename())
+      await commitTitle("# Meeting Notes\n")
+      await settle(AUTO_RENAME_SETTLE_MS - 1)
+      expect(renamePath).not.toHaveBeenCalled()
+      await settle(1)
+      expect(renamePath).toHaveBeenCalledWith(UNTITLED, `${VAULT}/meeting-notes.md`)
+    })
+
+    it("cancels when the cursor returns to the H1 before the timer fires", async () => {
+      renderHook(() => useAutoRename())
+      await commitTitle("# Meeting\n")
+      await settle(AUTO_RENAME_SETTLE_MS - 100)
+      await act(async () => {
+        useStore.getState().setHeadingCommittedPath(null)
+      })
+      await settle(AUTO_RENAME_SETTLE_MS * 2)
+      expect(renamePath).not.toHaveBeenCalled()
+    })
+
+    it("resets the timer on a further H1 edit and uses the final text", async () => {
+      renderHook(() => useAutoRename())
+      await commitTitle("# Meeting\n")
+      await settle(AUTO_RENAME_SETTLE_MS - 100)
+      await act(async () => {
+        setDoc({ path: UNTITLED, text: "# Meeting Notes\n", dirty: false, savedAt: 3 })
+      })
+      await settle(AUTO_RENAME_SETTLE_MS - 100)
+      expect(renamePath).not.toHaveBeenCalled()
+      await settle(100)
+      expect(renamePath).toHaveBeenCalledTimes(1)
+      expect(renamePath).toHaveBeenCalledWith(UNTITLED, `${VAULT}/meeting-notes.md`)
+    })
+
+    it("does not rename if the doc goes dirty before the timer fires", async () => {
+      renderHook(() => useAutoRename())
+      await commitTitle("# Meeting\n")
+      await act(async () => {
+        setDoc({ path: UNTITLED, text: "# Meeting N\n", dirty: true, savedAt: 2 })
+      })
+      await settle(AUTO_RENAME_SETTLE_MS * 2)
+      expect(renamePath).not.toHaveBeenCalled()
+    })
+
+    it("still renames immediately on leave, without waiting for the timer", async () => {
+      const OTHER = `${VAULT}/other.md`
+      const { rerender } = renderHook(() => useAutoRename())
+      await openFresh()
+      await act(async () => {
+        setDoc({ path: UNTITLED, text: "# Grocery list\n", dirty: false, savedAt: 2 })
+      })
+      rerender()
+      await act(async () => {
+        setDoc({ path: OTHER, text: "x\n", dirty: false, savedAt: 5 })
+      })
+      rerender()
+      expect(renamePath).toHaveBeenCalledWith(UNTITLED, `${VAULT}/grocery-list.md`)
+    })
+  })
+
+  describe("leave-rename does not leak renamedAway entries", () => {
+    const OTHER = `${VAULT}/other.md`
+    const OTHER_2 = `${VAULT}/other-2.md`
+    let toasts: Toast[] = []
+    let unsub: () => void
+    beforeEach(() => {
+      unsub = subscribeToasts((t) => (toasts = t))
+    })
+    afterEach(() => unsub())
+
+    // Edit an untitled note's H1 and leave it for OTHER (Trigger 2 renames it).
+    async function editAndLeave(rerender: () => void, h1: string) {
+      await act(async () => {
+        setDoc({ path: UNTITLED, text: "# ", dirty: false, savedAt: 1 })
+      })
+      rerender()
+      await act(async () => {
+        setDoc({ path: UNTITLED, text: `# ${h1}\n`, dirty: true, savedAt: null })
+      })
+      rerender()
+      await act(async () => {
+        setDoc({ path: OTHER, text: "named\n", dirty: false, savedAt: 5 })
+      })
+      rerender()
+    }
+
+    // Open untitled.md, edit its H1 and leave for OTHER_2.
+    async function editAndLeaveAgain(rerender: () => void) {
+      await act(async () => {
+        setDoc({ path: UNTITLED, text: "# ", dirty: false, savedAt: 1 })
+      })
+      rerender()
+      await act(async () => {
+        setDoc({ path: UNTITLED, text: "# Second\n", dirty: true, savedAt: null })
+      })
+      rerender()
+      await act(async () => {
+        setDoc({ path: OTHER_2, text: "named\n", dirty: false, savedAt: 5 })
+      })
+      rerender()
+    }
+
+    it("renames a later untitled note after Undo is clicked from another file", async () => {
+      const { rerender } = renderHook(() => useAutoRename())
+      await editAndLeave(rerender, "First")
+      expect(renamePath).toHaveBeenCalledTimes(1)
+      expect(renamePath).toHaveBeenLastCalledWith(UNTITLED, `${VAULT}/first.md`)
+      expect(useStore.getState().openDoc?.path).toBe(OTHER)
+
+      // Undo while still on other.md: the file returns to untitled.md.
+      await act(async () => {
+        await toasts[0].action?.onClick()
+      })
+      expect(renamePath).toHaveBeenLastCalledWith(`${VAULT}/first.md`, UNTITLED)
+      rerender()
+      renamePath.mockClear()
+
+      await editAndLeaveAgain(rerender)
+      expect(renamePath).toHaveBeenCalledWith(UNTITLED, `${VAULT}/second.md`)
+    })
+
+    it("renames a fresh untitled.md created after an earlier leave-rename", async () => {
+      const { rerender } = renderHook(() => useAutoRename())
+      await editAndLeave(rerender, "First")
+      expect(renamePath).toHaveBeenLastCalledWith(UNTITLED, `${VAULT}/first.md`)
+      renamePath.mockClear()
+
+      // A brand-new untitled.md (the name is free again), edited and left.
+      await editAndLeaveAgain(rerender)
+      expect(renamePath).toHaveBeenCalledWith(UNTITLED, `${VAULT}/second.md`)
+    })
+  })
+
+  describe("rename toast + undo", () => {
+    let toasts: Toast[] = []
+    let unsub: () => void
+    beforeEach(() => {
+      unsub = subscribeToasts((t) => (toasts = t))
+    })
+    afterEach(() => unsub())
+
+    async function renameMeeting() {
+      await openFresh()
+      await act(async () => {
+        setDoc({ path: UNTITLED, text: "# Meeting\n", dirty: false, savedAt: 2 })
+        useStore.getState().setHeadingCommittedPath(UNTITLED)
+      })
+      await settle()
+    }
+
+    it("shows an info toast with an Undo action after renaming", async () => {
+      renderHook(() => useAutoRename())
+      await renameMeeting()
+      expect(toasts).toHaveLength(1)
+      expect(toasts[0]).toMatchObject({ kind: "info", message: 'Renamed to "meeting.md"' })
+      expect(toasts[0].action?.label).toBe("Undo")
+    })
+
+    it("Undo renames back and does not immediately re-trigger auto-rename", async () => {
+      renderHook(() => useAutoRename())
+      await renameMeeting()
+      expect(renamePath).toHaveBeenCalledTimes(1)
+      expect(useStore.getState().openDoc?.path).toBe(`${VAULT}/meeting.md`)
+
+      await act(async () => {
+        await toasts[0].action?.onClick()
+      })
+      expect(renamePath).toHaveBeenLastCalledWith(`${VAULT}/meeting.md`, UNTITLED)
+      expect(saveHarness.begin).toHaveBeenLastCalledWith([`${VAULT}/meeting.md`])
+      expect(saveHarness.remap).toHaveBeenLastCalledWith(`${VAULT}/meeting.md`, UNTITLED)
+      expect(useStore.getState().openDoc?.path).toBe(UNTITLED)
+      expect(useStore.getState().headingCommittedPath).toBeNull()
+
+      renamePath.mockClear()
+      await settle(AUTO_RENAME_SETTLE_MS * 3)
+      expect(renamePath).not.toHaveBeenCalled()
+      expect(useStore.getState().openDoc?.path).toBe(UNTITLED)
+    })
+
+    it("renames again after Undo once the H1 is edited and committed", async () => {
+      renderHook(() => useAutoRename())
+      await renameMeeting()
+      await act(async () => {
+        await toasts[0].action?.onClick()
+      })
+      renamePath.mockClear()
+      await act(async () => {
+        setDoc({ path: UNTITLED, text: "# Standup\n", dirty: false, savedAt: 9 })
+        useStore.getState().setHeadingCommittedPath(UNTITLED)
+      })
+      await settle()
+      expect(renamePath).toHaveBeenCalledWith(UNTITLED, `${VAULT}/standup.md`)
+    })
+
+    it("surfaces an error toast when Undo fails", async () => {
+      renderHook(() => useAutoRename())
+      await renameMeeting()
+      renamePath.mockRejectedValueOnce({ kind: "Io", message: "destination exists: /vault/untitled.md" })
+      await act(async () => {
+        await toasts[0].action?.onClick()
+      })
+      const err = toasts.find((t) => t.kind === "error")
+      expect(err?.message).toBe("Couldn't undo rename: destination exists: /vault/untitled.md")
+      expect(useStore.getState().openDoc?.path).toBe(`${VAULT}/meeting.md`)
+    })
   })
 })

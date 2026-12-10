@@ -3,7 +3,7 @@ import type {
   RenderedBlockEntry,
   RenderedBlockMatch,
 } from "../../lib/store"
-import { findRanges } from "./findInText"
+import { findRanges, type TextMatchOptions } from "./findInText"
 
 // BlockNote's Block type carries schema-dependent generics that make a small,
 // read-only text walker needlessly hard to reuse. Keep this boundary narrow
@@ -42,18 +42,19 @@ export function buildBlockTextIndex(
   return { path, docKey, blocks: entries }
 }
 
-/** Find exact, case-insensitive, non-overlapping ranges in rendered block text. */
+/** Find exact, non-overlapping ranges in rendered block text. */
 export function findRenderedBlockMatches(
   blocks: readonly RenderedBlockEntry[] | null | undefined,
   query: string,
+  { caseSensitive = false }: TextMatchOptions = {},
 ): RenderedBlockMatch[] {
   if (!blocks || !query) return []
   const matches: RenderedBlockMatch[] = []
   // Fold the query once for the whole scan (4.C3/1B6), not once per block.
-  const foldedQuery = query.toLowerCase()
+  const foldedQuery = caseSensitive ? query : query.toLowerCase()
 
   for (const block of blocks) {
-    const foldedText = block.text.toLowerCase()
+    const foldedText = caseSensitive ? block.text : block.text.toLowerCase()
     let from = foldedText.indexOf(foldedQuery)
     if (from < 0) continue
     if (foldedText.length !== block.text.length) {

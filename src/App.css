@@ -258,8 +258,7 @@ html[data-theme="dark"] .prosemark-editor .cm-editor .cm-content {
   }
 }
 
-/* Prose surface. `!important` mirrors the raw-mode rules, which would
-   otherwise also match these elements at equal-or-higher weight. */
+/* Prose surface. `!important` overrides the shared raw-mode rules. */
 .prosemark-editor .cm-editor {
   background: transparent !important;
   color: var(--color-text) !important;
@@ -269,57 +268,57 @@ html[data-theme="dark"] .prosemark-editor .cm-editor .cm-content {
 .prosemark-editor .cm-editor.cm-focused { outline: none !important; }
 .prosemark-editor .cm-scroller {
   font-family: var(--font-prose) !important;
-  line-height: 1.7 !important;
+  line-height: 1.65 !important;
 }
-.prosemark-editor .cm-content {
-  font-family: var(--font-prose) !important;
-  font-size: 16px !important;
-  line-height: 1.7;
+.prosemark-editor .cm-editor .cm-content {
+  font-family: var(--font-prose);
+  font-size: 16px;
   padding: 24px 48px !important;
   color: var(--color-text);
   background: transparent;
   /* Body's Inter stylistic sets are no-ops on iA Writer Quattro. */
   font-feature-settings: normal;
 }
-.prosemark-editor .cm-line { padding: 0 !important; }
+/* Leave padding overridable by ProseMark's inline hanging-indent styles. */
+.prosemark-editor .cm-line { padding: 0; }
+.prosemark-editor .cm-line:has(> br:only-child):not(.cm-fenced-code-line) {
+  line-height: 0.8;
+}
 .prosemark-editor .cm-activeLine { background: transparent !important; }
-.prosemark-editor .cm-gutters { display: none !important; }
+.prosemark-editor .cm-gutters {
+  display: none !important;
+  border: 0 !important;
+}
 
-/* Headings. ProseMark sizes them with highlight spans (1.6em / 1.4em /
-   1.2em of the 16px base) and gives no stable per-level class, so these
-   rules apply to `.cm-heading-N` hooks if a line decoration adds them; the
-   UI sans keeps the caret flush on large text (see git history for why). */
-.prosemark-editor .cm-heading-1,
-.prosemark-editor .cm-heading-2,
-.prosemark-editor .cm-heading-3,
-.prosemark-editor .cm-heading-4,
-.prosemark-editor .cm-heading-5,
-.prosemark-editor .cm-heading-6 {
+/* Size the heading line itself so ProseMark can collapse hidden tokens. */
+.prosemark-editor .cm-line:is(
+  .cm-heading-1, .cm-heading-2, .cm-heading-3,
+  .cm-heading-4, .cm-heading-5, .cm-heading-6
+) {
   font-family: var(--font-ui);
   font-weight: 600;
   line-height: 1.25;
-  padding-top: 1.2rem !important;
-  padding-bottom: 0.3rem !important;
+  padding-block: 0.45rem 0.15rem;
 }
-.prosemark-editor .cm-heading-1 { font-size: 28px; padding-top: 0.6rem !important; padding-bottom: 0.5rem !important; }
-.prosemark-editor .cm-heading-2 { font-size: 22px; padding-top: 1.6rem !important; }
+.prosemark-editor .cm-heading-1 { font-size: 28px; }
+.prosemark-editor .cm-heading-2 { font-size: 22px; }
 .prosemark-editor .cm-heading-3 { font-size: 18px; }
 .prosemark-editor .cm-heading-4,
 .prosemark-editor .cm-heading-5,
 .prosemark-editor .cm-heading-6 { font-size: 16px; }
 
 /* Inline + fenced code */
-.prosemark-editor .cm-inline-code,
-.prosemark-editor .cm-fenced-code-line {
-  font-family: var(--font-mono);
+.prosemark-editor .cm-editor .cm-inline-code:not(.cm-hidden-token),
+.prosemark-editor .cm-editor .cm-fenced-code-line {
+  font-family: var(--pm-code-font);
   font-size: 13.5px;
 }
-.prosemark-editor .cm-inline-code {
+.prosemark-editor .cm-editor .cm-inline-code {
   border: 1px solid var(--color-border);
   border-radius: var(--radius-sm);
   padding: 0 4px;
 }
-.prosemark-editor .cm-fenced-code-line {
+.prosemark-editor .cm-editor .cm-fenced-code-line {
   margin-left: 0;
   padding: 0 12px !important;
   line-height: 1.55;
@@ -362,7 +361,10 @@ html[data-theme="dark"] .prosemark-editor .cm-editor .cm-content {
 /* Task checkboxes */
 .prosemark-editor .cm-checkbox {
   accent-color: var(--color-accent);
-  margin: 0 0.4em 0 0;
+  font: inherit;
+  inline-size: 0.9em;
+  block-size: 0.9em;
+  margin: 0 0.15em;
   vertical-align: middle;
   cursor: pointer;
 }
@@ -443,7 +445,7 @@ html[data-theme="dark"] .prosemark-editor .cm-editor .cm-content {
 .cm-content .wikilink {
   padding: 0;
 }
-.cm-line { padding: 0 8px; }
+.cm-line:not(:where(.prosemark-editor .cm-soft-indent-line)) { padding: 0 8px; }
 
 /* Assistant chat composer (contenteditable). Placeholder is a pseudo-element
    keyed on the data-empty attribute the component writes whenever the

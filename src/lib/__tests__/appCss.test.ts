@@ -15,7 +15,7 @@ describe("App.css guards", () => {
   })
 
   it("styles level-one headings in the editing preview", () => {
-    expect(compact).toMatch(/\.prosemark-editor \.cm-heading-1 \{[^}]*padding-top: 0\.6rem/)
+    expect(compact).toMatch(/\.prosemark-editor \.cm-heading-1 \{[^}]*font-size: 28px/)
   })
 
   it("scrollbar hover avoids the universal selector (5.3-k-a)", () => {

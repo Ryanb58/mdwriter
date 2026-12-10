@@ -13,6 +13,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 }))
 
 import {
+  legacyBlankExtension,
   liveWikilinkExtension,
   prosemarkExtensions,
   resolveVaultImageSrc,
@@ -131,6 +132,65 @@ describe("liveWikilinkExtension", () => {
     const view = mount(doc, 0)
     expect(view.contentDOM.querySelectorAll(".wikilink")).toHaveLength(0)
     expect(lineText(view)).toContain("[[Alpha]]")
+    view.destroy()
+  })
+})
+
+describe("legacyBlankExtension", () => {
+  function mountFull(doc: string, anchor = 0) {
+    const parent = document.createElement("div")
+    document.body.appendChild(parent)
+    const view = new EditorView({
+      parent,
+      state: EditorState.create({
+        doc,
+        selection: { anchor },
+        extensions: [markdown({ extensions: [GFM] }), legacyBlankExtension],
+      }),
+    })
+    ensureSyntaxTree(view.state, view.state.doc.length, 5000)
+    view.dispatch({ selection: { anchor } })
+    return view
+  }
+  const visible = (v: EditorView) => (v.contentDOM.textContent ?? "").replace(/​/g, "")
+
+  it("hides a lone &#8203; line until the caret touches it, without editing the doc", () => {
+    const doc = "hello\n\n&#8203;\n\nworld"
+    const view = mountFull(doc, 0)
+    expect(visible(view)).not.toContain("&#8203;")
+    expect(view.contentDOM.querySelectorAll(".cm-line")).toHaveLength(5)
+    view.dispatch({ selection: { anchor: doc.indexOf("&#8203;") + 3 } })
+    expect(visible(view)).toContain("&#8203;")
+    view.dispatch({ selection: { anchor: 0 } })
+    expect(visible(view)).not.toContain("&#8203;")
+    expect(view.state.doc.toString()).toBe(doc)
+    view.destroy()
+  })
+
+  it("hides inline entities and U+200B characters", () => {
+    const view = mountFull("a\n\nfoo&#8203;bar​baz", 0)
+    expect(visible(view)).toContain("foobarbaz")
+    expect(visible(view)).not.toContain("&#8203;")
+    view.destroy()
+  })
+
+  it("leaves &#8203; inside code visible", () => {
+    const view = mountFull("a\n\n`&#8203;`\n\n```\n&#8203;\n```\n", 0)
+    expect(visible(view).match(/&#8203;/g)).toHaveLength(2)
+    view.destroy()
+  })
+})
+
+describe("hidden-token collapse", () => {
+  it("forces font-size 0 on descendants of hidden marks (heading # regression)", () => {
+    const view = new EditorView({
+      parent: document.body,
+      state: EditorState.create({ doc: "x\n\n## Title", extensions: prosemarkExtensions(() => notes) }),
+    })
+    const css = Array.from(document.querySelectorAll("style"))
+      .map((s) => s.textContent ?? "")
+      .join("\n")
+    expect(css).toMatch(/\.cm-hidden-token \*[^{]*\{[^}]*font-size: 0px !important/)
     view.destroy()
   })
 })

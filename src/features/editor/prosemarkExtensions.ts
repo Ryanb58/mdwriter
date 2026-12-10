@@ -391,6 +391,99 @@ const headingHighlightOverride: Extension = Prec.high(
   ),
 )
 
+/**
+ * ProseMark hides syntax marks with `.cm-hidden-token { font-size: 0 }`, but
+ * the heading highlight span (which sets its own `font-size`) is nested
+ * *inside* that hide span for `HeaderMark`, so the mark's glyphs get their
+ * size back. Force the collapse onto every descendant too.
+ */
+const hiddenTokenCollapse: Extension = EditorView.theme({
+  ".cm-hidden-token, .cm-hidden-token *": {
+    fontSize: "0px !important",
+    letterSpacing: "0 !important",
+  },
+})
+
+// ---------- legacy zero-width-space lines --------------------------------
+
+/** BlockNote saved blank paragraphs as this entity on its own line. */
+const ZWSP_RE = /&#8203;|​/g
+
+class BlankLineWidget extends WidgetType {
+  eq(other: BlankLineWidget) {
+    return other instanceof BlankLineWidget
+  }
+  toDOM() {
+    // Keeps the line's height while showing nothing.
+    const span = document.createElement("span")
+    span.className = "cm-legacy-blank"
+    span.textContent = "​"
+    return span
+  }
+}
+const blankLineWidget = Decoration.replace({ widget: new BlankLineWidget() })
+
+/**
+ * Hides legacy `&#8203;` / U+200B filler (whole-line or inline) while the
+ * selection is away from it; the document text is never modified.
+ */
+export const legacyBlankExtension: Extension = (() => {
+  function build(view: EditorView) {
+    const { state } = view
+    const ranges: Range<Decoration>[] = []
+    const seen = new Set<number>()
+    for (const vr of view.visibleRanges) {
+      const start = state.doc.lineAt(vr.from).number
+      const end = state.doc.lineAt(vr.to).number
+      for (let n = start; n <= end; n++) {
+        const line = state.doc.line(n)
+        if (!line.text.includes("&#8203;") && !line.text.includes("​")) continue
+        const trimmed = line.text.trim()
+        const touching = selectionTouches(state, line.from, line.to)
+        if (trimmed === "&#8203;" || /^​+$/.test(trimmed)) {
+          if (touching || seen.has(line.from) || insideCode(state, line.from)) continue
+          seen.add(line.from)
+          const lead = line.text.length - line.text.trimStart().length
+          ranges.push(blankLineWidget.range(line.from + lead, line.from + lead + trimmed.length))
+          continue
+        }
+        ZWSP_RE.lastIndex = 0
+        for (let m = ZWSP_RE.exec(line.text); m; m = ZWSP_RE.exec(line.text)) {
+          const from = line.from + m.index
+          const to = from + m[0].length
+          if (selectionTouches(state, from, to) || insideCode(state, from)) continue
+          ranges.push(hideMark.range(from, to))
+        }
+      }
+    }
+    return Decoration.set(ranges, true)
+  }
+  const plugin = ViewPlugin.fromClass(
+    class {
+      decorations: DecorationSet
+      constructor(view: EditorView) {
+        this.decorations = build(view)
+      }
+      update(u: ViewUpdate) {
+        if (
+          u.docChanged ||
+          u.viewportChanged ||
+          u.selectionSet ||
+          syntaxTree(u.startState) !== syntaxTree(u.state)
+        ) {
+          this.decorations = build(u.view)
+        }
+      }
+    },
+    {
+      decorations: (v) => v.decorations,
+      provide: (p) =>
+        EditorView.atomicRanges.of((view) => view.plugin(p)?.decorations ?? Decoration.none),
+    },
+  )
+  return plugin
+})()
+
 // ---------- assembly -----------------------------------------------------
 
 /** ProseMark's formatting shortcuts minus Mod-k (owned by the command palette). */
@@ -421,6 +514,8 @@ export function prosemarkExtensions(getNotes: () => VaultNote[]): Extension[] {
     codeBlockDecorationsExtension,
     prosemarkBaseThemeSetup(),
     headingHighlightOverride,
+    hiddenTokenCollapse,
+    legacyBlankExtension,
     history(),
     dropCursor(),
     closeBrackets(),

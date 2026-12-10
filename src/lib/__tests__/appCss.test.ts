@@ -14,14 +14,8 @@ describe("App.css guards", () => {
     expect(compact).not.toMatch(/::selection \{[^}]*color: var\(--color-accent-fg\)/)
   })
 
-  it("H1 is matched via :not([data-level]), not the dead data-level=1 content rule (5.3-d)", () => {
-    expect(compact).toContain(
-      '.bn-block-content[data-content-type="heading"]:not([data-level]) { padding-top: 0.6rem;',
-    )
-    expect(compact).not.toContain('.bn-block-content[data-content-type="heading"][data-level="1"]')
-    // Side menu height follows 2 * 0.6rem.
-    expect(compact).toContain("height: calc(33.6px + 1.2rem)")
-    expect(compact).toContain("height: calc(1cap + 1.2rem)")
+  it("styles level-one headings in the editing preview", () => {
+    expect(compact).toMatch(/\.prosemark-editor \.cm-heading-1 \{[^}]*padding-top: 0\.6rem/)
   })
 
   it("scrollbar hover avoids the universal selector (5.3-k-a)", () => {

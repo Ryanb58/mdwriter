@@ -10,7 +10,6 @@ describe("useEditorMode", () => {
       openDoc: null,
       editorMode: "block",
       preferredEditorMode: "block",
-      blockModeOverrides: {},
     })
   })
 
@@ -19,7 +18,8 @@ describe("useEditorMode", () => {
     document.body.innerHTML = ""
   })
 
-  it("routes direct mode requests through the compatibility guard", () => {
+  it("switches from raw to block without changing the source", () => {
+    useStore.setState({ preferredEditorMode: "raw" })
     useStore.getState().openAnalyzedDocument(
       "/vault/risky.md",
       "A footnote[^one].",
@@ -27,13 +27,12 @@ describe("useEditorMode", () => {
     )
     const { result } = renderHook(() => useEditorMode())
 
-    let outcome: "changed" | "blocked" | undefined
     act(() => {
-      outcome = result.current.requestMode("block")
+      result.current.requestMode("block")
     })
 
-    expect(outcome).toBe("blocked")
-    expect(useStore.getState().editorMode).toBe("raw")
+    expect(useStore.getState().openDoc?.text).toBe("A footnote[^one].")
+    expect(useStore.getState().editorMode).toBe("block")
     expect(useStore.getState().preferredEditorMode).toBe("block")
   })
 
@@ -48,7 +47,7 @@ describe("useEditorMode", () => {
     expect(useStore.getState().editorMode).toBe("raw")
   })
 
-  it("guards the Cmd/Ctrl+E shortcut instead of bypassing it", () => {
+  it("updates the preferred mode when toggled with a shortcut", () => {
     setPlatform("MacIntel")
     useStore.getState().openAnalyzedDocument(
       "/vault/risky.md",
@@ -66,7 +65,7 @@ describe("useEditorMode", () => {
 
     expect(event.defaultPrevented).toBe(true)
     expect(useStore.getState().editorMode).toBe("raw")
-    expect(useStore.getState().preferredEditorMode).toBe("block")
+    expect(useStore.getState().preferredEditorMode).toBe("raw")
   })
 
   describe("shortcut gating (4.S1)", () => {

@@ -66,11 +66,10 @@ describe("useOpenFile", () => {
       editorMode: "block",
       preferredEditorMode: "block",
       loadError: null,
-      blockModeOverrides: {},
     })
   })
 
-  it("opens a risky read directly in raw mode", async () => {
+  it("opens a note containing a footnote in the preferred editor mode", async () => {
     readFile.mockResolvedValue(snapshot("A note with a footnote[^one]."))
     useStore.setState({
       selectedPath: "/vault/risky.md",
@@ -80,7 +79,8 @@ describe("useOpenFile", () => {
     render(<Harness />)
 
     await waitFor(() => expect(useStore.getState().openDoc?.path).toBe("/vault/risky.md"))
-    expect(useStore.getState().editorMode).toBe("raw")
+    expect(useStore.getState().editorMode).toBe("block")
+    expect(useStore.getState().openDoc?.text).toBe("A note with a footnote[^one].")
     expect(useStore.getState().loadError).toBeNull()
   })
 

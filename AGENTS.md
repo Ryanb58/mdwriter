@@ -29,7 +29,7 @@ Releases are cut via the manual `Release` GitHub Actions workflow — see `docs/
 
 ### Two-process model
 
-- **Frontend** (`src/`) — React 19 + TypeScript + Tailwind v4 + Vite + Zustand. BlockNote for the block editor, CodeMirror for raw markdown (lazy-loaded in `EditorPane`).
+- **Frontend** (`src/`) — React 19 + TypeScript + Tailwind v4 + Vite + Zustand. `@prosemark/core` (CodeMirror 6 Live Preview) for the default WYSIWYG-style editor, and plain CodeMirror 6 for raw markdown source (both lazy-loaded in `EditorPane`).
 - **Backend** (`src-tauri/`) — Tauri 2 + Rust. Filesystem ops, file watching, vault search, chat persistence, skills discovery, window management, recent-folders persistence, AI agent subprocess management.
 
 All cross-process calls funnel through **`src/lib/ipc.ts`**. It is the single facade — no other frontend code should call `invoke()` directly. Commands are registered in `src-tauri/src/lib.rs` under `tauri::generate_handler!` and live in `src-tauri/src/commands/{fs,notes,search,recent,watch,chats,skills,windows,agents}`.
@@ -38,10 +38,10 @@ All cross-process calls funnel through **`src/lib/ipc.ts`**. It is the single fa
 
 `src/features/<feature>/` is the unit of organization. Each folder owns its UI components and the hooks that wire it to the store. Composition happens in `src/App.tsx`. Notable features:
 
-- `editor/` — `BlockEditor` (BlockNote) and `RawEditor` (CodeMirror, lazy) share a single `openDoc` in the store; `useEditorMode` handles the YAML round-trip when toggling. `useAutoSave` debounces 500ms.
+- `editor/` — `ProsemarkEditor` (`@prosemark/core` Live Preview on CodeMirror 6) and `RawEditor` (CodeMirror 6 raw source), both lazy, share a single `openDoc` in the store; `useEditorMode` handles the YAML round-trip when toggling. `useAutoSave` debounces 500ms.
 - `tree/` — file tree + context menu + keyboard shortcuts.
 - `properties/` — frontmatter editor; `fields/` has one component per inferred YAML type.
-- `palette/` — Cmd+P fuzzy file palette, Cmd+K agent ask, Cmd+Shift+F vault content search (uses `cmdk`). `SearchMode.tsx` calls `ipc.searchVault` (Rust `commands/search.rs`) with a 180ms debounce. Search results set `pendingScroll: { path, line, matchText, occurrence }` in the store before selecting the file. Whichever editor mode is active walks matches in document order and stops at `occurrence`: `RawEditor` uses `scrollViewToMatch` (CM doc walk); `BlockEditor` uses `findNthBlockMatch` against `editor.document`. Both call `flashHighlight` which briefly outlines + tints the target line/block (~2s) by setting inline styles. The user's editor mode is respected — search never auto-flips.
+- `palette/` — Cmd+P fuzzy file palette, Cmd+K agent ask, Cmd+Shift+F vault content search (uses `cmdk`). `SearchMode.tsx` calls `ipc.searchVault` (Rust `commands/search.rs`) with a 180ms debounce. Search results set `pendingScroll: { path, line, matchText, occurrence }` in the store before selecting the file. Whichever editor mode is active walks matches in document order and stops at `occurrence`: both editors are CodeMirror views and use `scrollViewToMatch` (CM doc walk). Both call `flashHighlight` which briefly outlines + tints the target line/block (~2s) by setting inline styles. The user's editor mode is respected — search never auto-flips.
 - `watcher/` — listens for `vault-changed` events from Rust and refreshes the tree / reloads the open doc when clean.
 - `ai/` — chat panel that drives a Claude Code subprocess via the agents adapter.
 - `updates/` — Tauri updater UI; checks ~10s after launch, banner in bottom-right.
@@ -67,7 +67,7 @@ Image filename collisions are handled by retrying with `-1`, `-2`, ... suffixes 
 
 ### Image paste pipeline
 
-WKWebView on macOS reports `types: ["Files"]` for clipboard images but leaves `items`/`files` empty, so BlockNote's normal paste plugin can't see the bytes. The workaround in `src/lib/imagePaste.ts`:
+WKWebView on macOS reports `types: ["Files"]` for clipboard images but leaves `items`/`files` empty, so the editor's normal paste handling can't see the bytes. The workaround in `src/lib/imagePaste.ts`:
 
 1. `readClipboardImageAsPng()` reads native RGBA via `@tauri-apps/plugin-clipboard-manager`, draws it into a canvas, and re-encodes as PNG.
 2. `ipc.writeImage` base64-encodes via `FileReader.readAsDataURL` and sends as a string — a raw `Uint8Array` over Tauri's JSON IPC stalls on multi-megabyte pastes.
@@ -99,4 +99,4 @@ Playwright (`e2e/`) drives `pnpm dev` (browser-only — no Tauri runtime). Anyth
 
 ### Vite chunking
 
-`vite.config.ts` uses `manualChunks` to split dependencies by when they are needed: `react-vendor` / `vendor` (startup, static from the entry), `blocknote-vendor` (block editor: BlockNote, ProseMirror, tiptap, Mantine), `codemirror-vendor` (raw editor: CodeMirror, Lezer), `markdown-vendor` (remark/rehype, used by the AI chat renderer and the block editor), and `shiki-vendor` (Shiki core + JS regex engine). Shiki's precompiled language grammars and themes are deliberately *not* in a vendor chunk: `src/lib/shikiHighlighter.ts` loads each language lazily on demand. Keep the dependency direction one-way (nothing static may import a lazy vendor chunk) — see the comment at the top of the `manualChunks` block. `chunkSizeWarningLimit` is currently 2500 (KB); the largest chunk is `blocknote-vendor`, so don't raise it to hide growth.
+`vite.config.ts` uses `manualChunks` to split dependencies by when they are needed: `react-vendor` / `vendor` (startup, static from the entry), `codemirror-vendor` (both editors: CodeMirror, Lezer, `@prosemark/*` and its `ajv` / `node-emoji` deps), `markdown-vendor` (remark/rehype, used by the AI chat renderer), and `shiki-vendor` (Shiki core + JS regex engine). Shiki's precompiled language grammars and themes are deliberately *not* in a vendor chunk: `src/lib/shikiHighlighter.ts` loads each language lazily on demand. Keep the dependency direction one-way (nothing static may import a lazy vendor chunk) — see the comment at the top of the `manualChunks` block. `chunkSizeWarningLimit` is currently 1200 (KB); don't raise it to hide growth.

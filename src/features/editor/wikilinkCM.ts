@@ -80,10 +80,8 @@ function wikilinkDecoration(text: string, notes: VaultNote[]) {
 }
 
 function mdInternalDecoration(href: string, notes: VaultNote[]) {
-  // We carry the raw href through `data-target` so the same click handler
-  // used by BlockNote (`.wikilink[data-target]`) resolves it. The handler
-  // runs decodeURIComponent before passing to the resolver, so storing the
-  // raw href (`Three%20laws%20of%20motion.md`) is correct.
+  // Keep the raw href in `data-target` for the shared wikilink click handler.
+  // The resolver decodes encoded paths such as `Three%20laws%20of%20motion.md`.
   const presentation = linkDecorationPresentation(href, notes, "cm-md-link")
   return Decoration.mark({
     class: presentation.className,

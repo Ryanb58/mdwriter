@@ -50,7 +50,6 @@ vi.mock("../../../lib/writeDoc", () => ({
 import { handleVaultChange, noteSelfWrite } from "../useExternalChanges"
 import { useStore } from "../../../lib/store"
 import * as ipcMod from "../../../lib/ipc"
-import { registerPendingExportFlush } from "../../editor/blockEditorHydration"
 import { analyzeDocument } from "../../../lib/documentAnalysis"
 
 /** Mirrors the digest the mocked `readFile` above hands back. */
@@ -96,7 +95,7 @@ function openClean(path: string, body: string, frontmatter: Record<string, unkno
       text,
       dirty: false,
       savedAt: Date.now(),
-      ...analyzeDocument(path, text),
+      ...analyzeDocument(text),
       saveStatus: "clean",
       saveError: null,
       diskDigest: digestOf(text),
@@ -131,7 +130,7 @@ describe("handleVaultChange — open-doc reload", () => {
     expect(s.openDoc?.dirty).toBe(false)
   })
 
-  it("bumps docRev so the BlockEditor re-initialises from the new content", async () => {
+  it("bumps docRev so the editor replaces its buffer with the new content", async () => {
     openClean("/vault/a.md", "old")
     setFile("/vault/a.md", "new")
 
@@ -239,32 +238,19 @@ describe("handleVaultChange — open-doc reload", () => {
     expect(useStore.getState().docRev).toBe(1)
   })
 
-  it("routes an external replacement through compatibility analysis", async () => {
-    openClean("/vault/a.md", "safe body")
-    setFile("/vault/a.md", "external footnote[^one]")
+  it("reanalyzes frontmatter errors on an external replacement in the preferred mode", async () => {
+    openClean("/vault/a.md", "before")
+    useStore.setState({ preferredEditorMode: "block" })
+    const text = '---\ntitle: "bad\\q"\n---\n\nBody'
+    fs().files.set("/vault/a.md", text)
 
     await handleVaultChange(["/vault/a.md"])
 
-    expect(useStore.getState().openDoc?.markdownRisks.map((risk) => risk.code)).toEqual([
-      "footnote",
-    ])
-    expect(useStore.getState().editorMode).toBe("raw")
-  })
-
-  it("invalidates an override when external bytes no longer match it", async () => {
-    useStore.setState({ rootPath: "/vault" })
-    useStore.getState().openAnalyzedDocument(
-      "/vault/a.md",
-      "initial footnote[^one]",
-      "disk",
-    )
-    useStore.getState().overrideBlockModeForCurrentDoc()
-    fs().files.set("/vault/a.md", "different footnote[^two]")
-
-    await handleVaultChange(["/vault/a.md"])
-
-    expect(useStore.getState().blockModeOverrides["/vault/a.md"]).toBeUndefined()
-    expect(useStore.getState().editorMode).toBe("raw")
+    expect(useStore.getState().openDoc).toMatchObject({
+      text,
+      parseError: expect.stringMatching(/escape/i),
+    })
+    expect(useStore.getState().editorMode).toBe("block")
   })
 
   it("ignores events whose paths don't include the open doc", async () => {
@@ -353,58 +339,5 @@ describe("handleVaultChange — tree refresh", () => {
     // No openClean — rootPath remains null from beforeEach
     await handleVaultChange(["/vault/a.md"])
     expect(fs().listDirectoryCalls).toEqual([])
-  })
-})
-
-describe("handleVaultChange — pending block export flush (1B2)", () => {
-  it("flushes a pending export before the clean check, keeping local edits", async () => {
-    openClean("/vault/a.md", "old body")
-    setFile("/vault/a.md", "external body")
-    const unregister = registerPendingExportFlush(() => {
-      useStore.getState().editOpenDoc("typed locally")
-    })
-    try {
-      await handleVaultChange(["/vault/a.md"])
-    } finally {
-      unregister()
-    }
-    const doc = useStore.getState().openDoc
-    expect(doc?.text).toBe("typed locally")
-    expect(doc?.dirty).toBe(true)
-    expect(ipcMod.ipc.readFile).not.toHaveBeenCalled()
-  })
-
-  it("catches a flush that becomes pending during the readFile await", async () => {
-    openClean("/vault/a.md", "old body")
-    setFile("/vault/a.md", "external body")
-    let calls = 0
-    const unregister = registerPendingExportFlush(() => {
-      calls++
-      if (calls === 2) useStore.getState().editOpenDoc("typed during read")
-    })
-    try {
-      await handleVaultChange(["/vault/a.md"])
-    } finally {
-      unregister()
-    }
-    const doc = useStore.getState().openDoc
-    expect(ipcMod.ipc.readFile).toHaveBeenCalledTimes(1)
-    expect(doc?.text).toBe("typed during read")
-    expect(doc?.dirty).toBe(true)
-  })
-
-  it("with nothing pending, a clean doc still reloads", async () => {
-    openClean("/vault/a.md", "old body")
-    setFile("/vault/a.md", "external body")
-    const flush = vi.fn()
-    const unregister = registerPendingExportFlush(flush)
-    try {
-      await handleVaultChange(["/vault/a.md"])
-    } finally {
-      unregister()
-    }
-    expect(flush).toHaveBeenCalledTimes(2)
-    expect(useStore.getState().openDoc?.text).toBe("external body")
-    expect(useStore.getState().openDoc?.dirty).toBe(false)
   })
 })

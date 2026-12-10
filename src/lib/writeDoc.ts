@@ -3,7 +3,6 @@ import { useStore } from "./store"
 import { basename, pathIsWithin, remapPath } from "./paths"
 import { showToast } from "./toast"
 import { noteSelfWrite } from "../features/watcher/useExternalChanges"
-import { flushPendingBlockExports } from "../features/editor/blockEditorHydration"
 
 const SAVE_DELAY_MS = 500
 const MAX_ERROR_LENGTH = 160
@@ -281,11 +280,6 @@ export function scheduleOpenDocSave(snapshot: SaveSnapshot): void {
 }
 
 function captureCurrentDirtySnapshot(path?: string): void {
-  // The block editor debounces its markdown export (1B2), so `openDoc.text`
-  // can trail the last keystrokes by up to 200ms. Every snapshot of the
-  // current buffer emits that export first — synchronously, so the store is
-  // already dirty with the final bytes by the time it is read below.
-  flushPendingBlockExports()
   const current = useStore.getState().openDoc
   if (!current?.dirty || !pathMatches(current.path, path)) return
   const latest = { path: current.path, text: current.text }
@@ -297,8 +291,6 @@ async function flushInternal(
   path: string | undefined,
   { captureCurrent, ignorePause }: { captureCurrent: boolean; ignorePause: boolean },
 ): Promise<void> {
-  // Emit any debounced block-editor export before judging "newer bytes".
-  if (captureCurrent) flushPendingBlockExports()
   const existingFailure = matchingFailure(path)
   if (existingFailure) {
     const current = useStore.getState().openDoc
@@ -347,9 +339,6 @@ async function flushInternal(
 
 /** Flush queued bytes and wait behind any open path-mutation barrier. */
 export async function flushOpenDocSave(path?: string): Promise<void> {
-  // Synchronously, before anything awaits: the window-close handler and
-  // navigation guards rely on the final keystrokes being in `openDoc.text`.
-  flushPendingBlockExports()
   let currentPath = path
   while (true) {
     await flushInternal(currentPath, {
@@ -369,7 +358,6 @@ export async function flushOpenDocSave(path?: string): Promise<void> {
 
 /** Retry immediately with the latest in-memory snapshot. */
 export async function retryOpenDocSave(): Promise<void> {
-  flushPendingBlockExports()
   const current = useStore.getState().openDoc
   const snapshot = current?.dirty
     ? { path: current.path, text: current.text }
@@ -420,7 +408,6 @@ export async function overwriteWithLocalVersion(): Promise<void> {
   const conflict = useStore.getState().saveConflict
   if (!conflict) return
   const { path } = conflict
-  flushPendingBlockExports()
   const text = localVersionText(path)
   clearConflict(path)
   if (text === null) return
@@ -530,9 +517,6 @@ export type OpenDocPathMutation = {
 export async function beginOpenDocPathMutation(
   affectedRoots: readonly string[],
 ): Promise<OpenDocPathMutation> {
-  // Get the block editor's debounced keystrokes into the store before the
-  // affected-path scan below decides whether the open document is dirty.
-  flushPendingBlockExports()
   // Path mutations are exclusive. A later guard must never use its privileged
   // flush to bypass an earlier guard while that operation is deciding whether
   // queued bytes should be remapped or discarded.
@@ -544,7 +528,6 @@ export async function beginOpenDocPathMutation(
     // coordinator as well as the current store document so an affected active
     // write always settles before the filesystem path is changed.
     while (true) {
-      flushPendingBlockExports()
       const current = useStore.getState().openDoc
       const affectedPath =
         (active && underAny(active.snapshot.path, affectedRoots)

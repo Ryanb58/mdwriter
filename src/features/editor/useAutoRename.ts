@@ -12,7 +12,7 @@ import { errorText, showToast } from "../../lib/toast"
 const UNTITLED_PATTERN = /^untitled(\s+\d+)?\.(md|markdown)$/i
 
 /**
- * Whether the block editor's "heading committed" signal can matter for
+ * Whether the editor's "heading committed" signal can matter for
  * `path` (1B9). It is only consumed by auto-rename, which only acts on
  * `untitled*.md` files with `autoRenameFromH1` on — for every other note
  * the editor can skip the cursor lookup + document scan entirely.

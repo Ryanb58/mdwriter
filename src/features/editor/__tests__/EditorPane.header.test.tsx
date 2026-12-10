@@ -12,7 +12,7 @@ const harness = vi.hoisted(() => ({
 vi.mock("../useOpenFile", () => ({ useOpenFile: () => ({ retry: vi.fn() }) }))
 vi.mock("../useAutoSave", () => ({ useAutoSave: () => {} }))
 vi.mock("../useAutoRename", () => ({ useAutoRename: () => {} }))
-vi.mock("../BlockEditor", () => ({ BlockEditor: () => <div data-testid="block-editor" /> }))
+vi.mock("../ProsemarkEditor", () => ({ ProsemarkEditor: () => <div data-testid="block-editor" /> }))
 vi.mock("../RawEditor", () => ({ RawEditor: () => <div data-testid="raw-editor" /> }))
 vi.mock("../FindBar", () => ({ FindBar: () => null }))
 vi.mock("../renameOpenDoc", async (importOriginal) => {
@@ -68,7 +68,6 @@ describe("EditorPane header", () => {
       editorMode: "block",
       preferredEditorMode: "block",
       loadError: null,
-      blockModeOverrides: {},
       docRev: 0,
       focusMode: false,
     })

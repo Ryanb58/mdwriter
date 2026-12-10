@@ -71,7 +71,7 @@ function AppBody() {
   const startupRestoring = useStore((s) => s.startupRestoring)
 
   // Warm the preferred editor's lazy chunk once a vault is open and the
-  // browser is idle (BlockEditor, or RawEditor for raw-mode users).
+  // browser is idle (ProsemarkEditor, or RawEditor for raw-mode users).
   useEditorPreload()
 
   if (!rootPath) {

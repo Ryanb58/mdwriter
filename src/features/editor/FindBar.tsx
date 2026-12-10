@@ -1,10 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { CaretDown, CaretUp, X } from "@phosphor-icons/react"
 import { useShallow } from "zustand/react/shallow"
-import { useStore, type PendingScroll } from "../../lib/store"
+import { getBody } from "../../lib/doc"
+import { useStore, type PendingScroll, type RawFindTarget } from "../../lib/store"
 import { findRanges, wrapIndex } from "./findInText"
-import { findRenderedBlockMatches } from "./blockTextSearch"
-import { documentRenderKey } from "./documentRenderKey"
 import { markFindTarget, useFindState } from "./findState"
 
 const QUERY_DEBOUNCE_MS = 150
@@ -54,8 +53,8 @@ export function FindBar() {
     useFindState.getState().setOpen(false)
   }, [])
 
-  // Match computation (and its store subscriptions to text / the block
-  // index) only exists while the bar is visible (1B6).
+  // Match computation and its subscription to the text only exist while
+  // the bar is visible.
   if (!open || !hasDoc) return null
 
   return (
@@ -86,59 +85,23 @@ function OpenFindBar({
   const rootRef = useRef<HTMLDivElement>(null)
   const hasJumped = useRef(false)
 
-  // Narrow (1B5): path always, text only while raw matches need it, so block-
-  // mode typing doesn't re-render the bar on every keystroke.
   const doc = useStore(useShallow((state) => state.openDoc
-    ? { path: state.openDoc.path, text: state.editorMode === "raw" ? state.openDoc.text : "" }
+    ? { path: state.openDoc.path, text: state.openDoc.text }
     : null))
   const docRev = useStore((state) => state.docRev)
   const editorMode = useStore((state) => state.editorMode)
-  const blockTextIndex = useStore((state) => state.blockTextIndex)
   const setPendingScroll = useStore((state) => state.setPendingScroll)
 
-  const expectedDocKey = documentRenderKey(docRev)
-  const activeBlockIndex =
-    doc &&
-    blockTextIndex?.path === doc.path &&
-    blockTextIndex.docKey === expectedDocKey
-      ? blockTextIndex
-      : null
-
-  const rawMatches = useMemo(
-    () => editorMode === "raw" && doc ? findRanges(doc.text, query) : [],
-    [doc?.text, editorMode, query],
-  )
-  const blockMatches = useMemo(
-    () => editorMode === "block"
-      ? findRenderedBlockMatches(activeBlockIndex?.blocks, query)
-      : [],
-    [activeBlockIndex?.blocks, editorMode, query],
-  )
-  const total = editorMode === "raw" ? rawMatches.length : blockMatches.length
+  const text = doc?.text ?? ""
+  const searchText = editorMode === "raw" ? text : getBody(text)
+  const matches = useMemo(() => findRanges(searchText, query), [searchText, query])
+  const total = matches.length
   const displayIdx = Math.min(idx, Math.max(0, total - 1))
-  const domainKey = editorMode === "raw"
-    ? `raw:${expectedDocKey}`
-    : `block:${expectedDocKey}:${activeBlockIndex?.docKey ?? "pending"}`
 
-  function targetAt(index: number): PendingScroll | null {
-    if (!doc) return null
-    const nextRequestId = ++requestId.current
-    if (editorMode === "raw") {
-      const match = rawMatches[index]
-      return match
-        ? { kind: "find-raw", path: doc.path, ...match, requestId: nextRequestId }
-        : null
-    }
-    const match = blockMatches[index]
-    return match
-      ? {
-          kind: "find-block",
-          path: doc.path,
-          blockId: match.blockId,
-          from: match.from,
-          to: match.to,
-          requestId: nextRequestId,
-        }
+  function targetAt(index: number): RawFindTarget | null {
+    const match = matches[index]
+    return doc && match
+      ? { kind: "find-raw", path: doc.path, ...match, requestId: ++requestId.current }
       : null
   }
 
@@ -155,17 +118,15 @@ function OpenFindBar({
   // match into view; a geometry refresh after a document edit must not yank
   // the viewport back to it (4.C3). Intent is recorded before publishing so
   // the editor reading the target sees the matching flag.
-  function publishTarget(target: PendingScroll, scroll: boolean) {
-    if (target.kind === "find-raw" || target.kind === "find-block") {
-      markFindTarget(target.requestId, scroll)
-    }
+  function publishTarget(target: RawFindTarget, scroll: boolean) {
+    markFindTarget(target.requestId, scroll)
     setPendingScroll(target)
   }
   const jumpRef = useRef(jump)
   jumpRef.current = jump
 
-  // A new query, note, mode, or freshly-published BlockNote index starts at
-  // the first match. The short delay keeps typing responsive.
+  // A new query, document revision, or mode starts at the first match.
+  // The short delay keeps typing responsive.
   useEffect(() => {
     setIdx(0)
     hasJumped.current = false
@@ -175,7 +136,7 @@ function OpenFindBar({
       if (!hasJumped.current) jumpRef.current(0)
     }, QUERY_DEBOUNCE_MS)
     return () => window.clearTimeout(timer)
-  }, [query, domainKey])
+  }, [query, docRev, editorMode])
 
   // Local edits can remove earlier matches or shift the active exact range.
   // Clamp derived state and refresh only after this query has already jumped.
@@ -191,13 +152,10 @@ function OpenFindBar({
     const desired = targetAt(next)
     if (!desired) return
     const current = useStore.getState().pendingScroll
-    // CodeMirror maps its decoration through document edits. BlockNote uses
-    // host-owned geometry overlays, so every newly-published rendered index
-    // must redraw even when the semantic block/range is unchanged.
-    if (editorMode === "block" || !sameExactTarget(current, desired)) {
+    if (!sameExactTarget(current, desired)) {
       publishTarget(desired, false)
     }
-  }, [blockMatches, rawMatches, total, idx, query, editorMode])
+  }, [matches, total, idx, query, doc?.path])
 
   function close() {
     const pane = rootRef.current?.parentElement
@@ -283,18 +241,12 @@ function OpenFindBar({
 
 function clearExactFindTarget() {
   const pending = useStore.getState().pendingScroll
-  if (pending?.kind === "find-raw" || pending?.kind === "find-block") {
+  if (pending?.kind === "find-raw") {
     useStore.getState().setPendingScroll(null)
   }
 }
 
-function sameExactTarget(left: PendingScroll | null, right: PendingScroll): boolean {
-  if (!left || left.kind !== right.kind || left.path !== right.path) return false
-  if (left.kind === "find-raw" && right.kind === "find-raw") {
-    return left.from === right.from && left.to === right.to
-  }
-  if (left.kind === "find-block" && right.kind === "find-block") {
-    return left.blockId === right.blockId && left.from === right.from && left.to === right.to
-  }
-  return false
+function sameExactTarget(left: PendingScroll | null, right: RawFindTarget): boolean {
+  return left?.kind === "find-raw" && left.path === right.path
+    && left.from === right.from && left.to === right.to
 }

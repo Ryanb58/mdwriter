@@ -3,14 +3,12 @@ import { createEvent, fireEvent, render, renderHook, screen } from "@testing-lib
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { useStore } from "../../../lib/store"
 import { flushOpenDocSave } from "../../../lib/writeDoc"
-import { flushPendingBlockExports } from "../blockEditorHydration"
 import { useAutoSave } from "../useAutoSave"
 
 vi.mock("../../../lib/writeDoc", () => ({
   flushOpenDocSave: vi.fn().mockResolvedValue(undefined),
   scheduleOpenDocSave: vi.fn(),
 }))
-vi.mock("../blockEditorHydration", () => ({ flushPendingBlockExports: vi.fn() }))
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({ onCloseRequested: async () => () => {} }),
 }))
@@ -32,14 +30,12 @@ describe("useAutoSave save-now shortcut", () => {
   it.each([
     ["Cmd+S", { metaKey: true, key: "s" }],
     ["Ctrl+S", { ctrlKey: true, key: "S" }],
-  ])("prevents default and flushes exports before saving on %s", (_label, options) => {
+  ])("prevents default and saves the open document on %s", (_label, options) => {
     useStore.getState().openAnalyzedDocument(path, "# Note", "disk")
     renderHook(useAutoSave)
 
     expect(pressKey(options).defaultPrevented).toBe(true)
-    expect(flushPendingBlockExports).toHaveBeenCalledOnce()
     expect(flushOpenDocSave).toHaveBeenCalledExactlyOnceWith(path)
-    expect(flushPendingBlockExports).toHaveBeenCalledBefore(vi.mocked(flushOpenDocSave))
   })
 
   it("ignores Cmd+S already handled by a focused element", () => {
@@ -48,7 +44,6 @@ describe("useAutoSave save-now shortcut", () => {
     render(<input onKeyDown={(e) => e.preventDefault()} />)
 
     expect(fireEvent.keyDown(screen.getByRole("textbox"), { metaKey: true, key: "s" })).toBe(false)
-    expect(flushPendingBlockExports).not.toHaveBeenCalled()
     expect(flushOpenDocSave).not.toHaveBeenCalled()
   })
 
@@ -58,7 +53,6 @@ describe("useAutoSave save-now shortcut", () => {
     render(<div role="dialog" aria-modal="true" />)
 
     expect(pressKey({ metaKey: true, key: "s" }).defaultPrevented).toBe(false)
-    expect(flushPendingBlockExports).not.toHaveBeenCalled()
     expect(flushOpenDocSave).not.toHaveBeenCalled()
   })
 
@@ -70,7 +64,6 @@ describe("useAutoSave save-now shortcut", () => {
     renderHook(useAutoSave)
 
     expect(pressKey(options).defaultPrevented).toBe(false)
-    expect(flushPendingBlockExports).not.toHaveBeenCalled()
     expect(flushOpenDocSave).not.toHaveBeenCalled()
   })
 
@@ -78,7 +71,6 @@ describe("useAutoSave save-now shortcut", () => {
     renderHook(useAutoSave)
 
     expect(pressKey({ ctrlKey: true, key: "s" }).defaultPrevented).toBe(false)
-    expect(flushPendingBlockExports).not.toHaveBeenCalled()
     expect(flushOpenDocSave).not.toHaveBeenCalled()
   })
 })

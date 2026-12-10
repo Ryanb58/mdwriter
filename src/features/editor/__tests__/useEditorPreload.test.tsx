@@ -45,7 +45,7 @@ describe("useEditorPreload", () => {
     expect(preloaders.raw).not.toHaveBeenCalled()
   })
 
-  it("preloads BlockEditor once a vault is restored, after an idle delay", () => {
+  it("preloads ProsemarkEditor once a vault is restored, after an idle delay", () => {
     renderHook(() => useEditorPreload(preloaders))
     act(() => useStore.setState({ rootPath: "/vault", startupRestoring: false }))
     expect(preloaders.block).not.toHaveBeenCalled() // not synchronously

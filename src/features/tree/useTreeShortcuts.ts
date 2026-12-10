@@ -29,7 +29,7 @@ export function useTreeShortcuts() {
       const tag = t.tagName
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true
       if (t.isContentEditable) return true
-      // BlockNote / CodeMirror render inside contenteditable, but a parent
+      // CodeMirror renders inside contenteditable, but a parent
       // walk handles cases where focus is on a wrapping element.
       let el: HTMLElement | null = t
       while (el) {

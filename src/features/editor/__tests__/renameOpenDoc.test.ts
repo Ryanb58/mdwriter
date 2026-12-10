@@ -72,7 +72,6 @@ beforeEach(() => {
     selectedPath: null,
     selectedPaths: new Set(),
     openDoc: null,
-    blockModeOverrides: {},
   })
 })
 
@@ -87,7 +86,7 @@ function openAt(path: string, opts: { dirty?: boolean; body?: string } = {}) {
       text,
       dirty: opts.dirty ?? false,
       savedAt: opts.dirty ? null : Date.now(),
-      ...analyzeDocument(path, text),
+      ...analyzeDocument(text),
       saveStatus: opts.dirty ? "queued" : "clean",
       saveError: null,
       diskDigest: null,
@@ -156,18 +155,6 @@ describe("renameOpenDoc", () => {
     const s = useStore.getState()
     expect(s.openDoc?.path).toBe("/vault/old.md")
     expect(s.selectedPath).toBe("/vault/old.md")
-  })
-
-  it("remaps a compatibility override with the renamed document", async () => {
-    openAt("/vault/old.md", { body: "A footnote[^one]." })
-    useStore.getState().overrideBlockModeForCurrentDoc()
-    const fingerprint = useStore.getState().openDoc!.contentFingerprint
-
-    await renameOpenDoc("new")
-
-    expect(useStore.getState().blockModeOverrides).toEqual({
-      "/vault/new.md": fingerprint,
-    })
   })
 
   it("does not touch the filesystem when acquiring the guard fails", async () => {

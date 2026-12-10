@@ -241,10 +241,10 @@ export async function saveImage(input: SaveImageInput): Promise<SaveImageResult>
 }
 
 // WKWebView on macOS reports `types: ["Files"]` for pasted images but
-// keeps `items`/`files` empty, so BlockNote's paste plugin can't fire
+// keeps `items`/`files` empty, so the editor can't read the image bytes
 // uploadFile. Read the image natively through the clipboard-manager
 // plugin instead and encode RGBA → PNG via canvas so the rest of the
-// pipeline (saveImage / BlockNote) gets a normal PNG Blob.
+// pipeline gets a normal PNG Blob.
 //
 // Returns `null` only when the clipboard genuinely holds no image (nothing
 // to paste). Any *failure* to read or re-encode an image that is present is

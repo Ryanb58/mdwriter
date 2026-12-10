@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import React from "react"
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, fireEvent, render, screen } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 const retry = vi.fn()
@@ -13,22 +13,21 @@ const editorInstances = vi.hoisted(() => ({
 vi.mock("../useOpenFile", () => ({ useOpenFile: () => ({ retry }) }))
 vi.mock("../useAutoSave", () => ({ useAutoSave: () => {} }))
 vi.mock("../useAutoRename", () => ({ useAutoRename: () => {} }))
-vi.mock("../BlockEditor", () => ({
-  BlockEditor: ({
-    onChangeMarkdown,
-    docKey,
-  }: {
-    onChangeMarkdown: (body: string) => void
-    docKey: string
+vi.mock("../ProsemarkEditor", () => ({
+  ProsemarkEditor: ({ onChange, value, docRev, frontmatterLines }: {
+    onChange: (body: string) => void
+    value: string
+    docRev: number
+    frontmatterLines: number
   }) => {
-    const [instance] = React.useState(() => {
-      editorInstances.blockCallbacks.push(onChangeMarkdown)
-      return ++editorInstances.block
-    })
+    const [instance] = React.useState(() => ++editorInstances.block)
+    editorInstances.blockCallbacks.push(onChange)
     return (
       <div data-testid="block-editor">
         Block editor surface {instance}
-        <span data-testid="block-doc-key">{docKey}</span>
+        <span data-testid="block-doc-rev">{docRev}</span>
+        <span data-testid="block-value">{value}</span>
+        <span data-testid="frontmatter-lines">{frontmatterLines}</span>
       </div>
     )
   },
@@ -50,7 +49,7 @@ vi.mock("../FindBar", () => ({ FindBar: () => null }))
 import { useStore } from "../../../lib/store"
 import { EditorPane } from "../EditorPane"
 
-describe("EditorPane compatibility wiring", () => {
+describe("EditorPane buffer wiring", () => {
   beforeEach(() => {
     retry.mockClear()
     editorInstances.block = 0
@@ -65,16 +64,17 @@ describe("EditorPane compatibility wiring", () => {
       editorMode: "block",
       preferredEditorMode: "block",
       loadError: null,
-      blockModeOverrides: {},
       docRev: 0,
       focusMode: false,
     })
   })
 
-  it("keeps a risky note raw when the segmented Block button is pressed", async () => {
+  it("switches to the block editor and passes the body and frontmatter line count", async () => {
+    const frontmatter = "---\ntitle: Note\n---\n\n"
+    useStore.setState({ preferredEditorMode: "raw" })
     useStore.getState().openAnalyzedDocument(
-      "/vault/risky.md",
-      "A footnote[^one].",
+      "/vault/note.md",
+      `${frontmatter}A footnote[^one].`,
       "disk",
     )
     render(<EditorPane />)
@@ -82,22 +82,11 @@ describe("EditorPane compatibility wiring", () => {
 
     fireEvent.click(screen.getByTitle("Block view (⌘E)"))
 
-    expect(useStore.getState().editorMode).toBe("raw")
-    expect(screen.getByTestId("raw-editor")).toBeInTheDocument()
-  })
-
-  it("uses the compatibility banner as the explicit override path", async () => {
-    useStore.getState().openAnalyzedDocument(
-      "/vault/risky.md",
-      "A footnote[^one].",
-      "disk",
-    )
-    render(<EditorPane />)
-
-    fireEvent.click(await screen.findByRole("button", { name: "Edit in block mode anyway" }))
-
-    await waitFor(() => expect(useStore.getState().editorMode).toBe("block"))
-    expect(await screen.findByTestId("block-editor")).toBeInTheDocument()
+    expect(useStore.getState().editorMode).toBe("block")
+    expect(await screen.findByTestId("block-value")).toHaveTextContent("A footnote[^one].")
+    expect(screen.getByTestId("frontmatter-lines")).toHaveTextContent("4")
+    act(() => editorInstances.blockCallbacks.at(-1)!("Edited body"))
+    expect(useStore.getState().openDoc?.text).toBe(`${frontmatter}Edited body`)
   })
 
   it("shows the retry state without mounting an editor after an initial read failure", () => {
@@ -137,28 +126,30 @@ describe("EditorPane compatibility wiring", () => {
     })
   })
 
-  it("remounts BlockNote for same-body and populated-to-empty file loads but not renames", async () => {
+  it("keeps one block editor across file loads and preserves its revision on rename", async () => {
     useStore.getState().openAnalyzedDocument("/vault/a.md", "Same body", "disk")
     render(<EditorPane />)
-    expect(await screen.findByTestId("block-editor")).toHaveTextContent("1")
+    const editor = await screen.findByTestId("block-editor")
+    const initialRevision = useStore.getState().docRev
 
     act(() => {
       useStore.getState().openAnalyzedDocument("/vault/b.md", "Same body", "disk")
     })
-    expect(await screen.findByTestId("block-editor")).toHaveTextContent("2")
+    expect(screen.getByTestId("block-editor")).toBe(editor)
+    expect(screen.getByTestId("block-doc-rev")).toHaveTextContent(String(initialRevision + 1))
+    expect(screen.getByTestId("block-value")).toHaveTextContent("Same body")
 
     act(() => {
       useStore.getState().openAnalyzedDocument("/vault/empty.md", "", "disk")
     })
-    expect(await screen.findByTestId("block-editor")).toHaveTextContent("3")
+    expect(screen.getByTestId("block-editor")).toBe(editor)
+    expect(screen.getByTestId("block-doc-rev")).toHaveTextContent(String(initialRevision + 2))
+    expect(screen.getByTestId("block-value")).toBeEmptyDOMElement()
 
     const revision = useStore.getState().docRev
-    const identityBeforeRename = screen.getByTestId("block-doc-key").textContent
     act(() => useStore.getState().patchOpenDoc({ path: "/vault/renamed.md" }))
-    expect(await screen.findByTestId("block-editor")).toHaveTextContent("3")
-    expect(screen.getByTestId("block-doc-key")).toHaveTextContent(
-      identityBeforeRename ?? "",
-    )
+    expect(screen.getByTestId("block-editor")).toBe(editor)
+    expect(screen.getByTestId("block-doc-rev")).toHaveTextContent(String(revision))
     expect(useStore.getState().docRev).toBe(revision)
   })
 
@@ -182,10 +173,10 @@ describe("EditorPane compatibility wiring", () => {
     expect(screen.getByTestId("raw-doc-rev")).toHaveTextContent(String(firstRev + 1))
   })
 
-  it("remounts BlockNote exactly once for an accepted same-path external replacement", async () => {
+  it("passes an accepted external replacement to the mounted block editor", async () => {
     useStore.getState().openAnalyzedDocument("/vault/a.md", "Local body", "disk")
     render(<EditorPane />)
-    expect(await screen.findByTestId("block-editor")).toHaveTextContent("1")
+    const editor = await screen.findByTestId("block-editor")
     const before = useStore.getState().docRev
 
     act(() => {
@@ -197,22 +188,21 @@ describe("EditorPane compatibility wiring", () => {
     })
 
     expect(useStore.getState().docRev).toBe(before + 1)
-    expect(await screen.findByTestId("block-editor")).toHaveTextContent("2")
-    expect(useStore.getState().openDoc?.text).toBe("Accepted external body")
+    expect(screen.getByTestId("block-editor")).toBe(editor)
+    expect(screen.getByTestId("block-doc-rev")).toHaveTextContent(String(before + 1))
+    expect(screen.getByTestId("block-value")).toHaveTextContent("Accepted external body")
   })
 
-  it("ignores a markdown export finishing after its note was replaced", async () => {
+  it("ignores an edit callback from a previous document revision", async () => {
     useStore.getState().openAnalyzedDocument("/vault/a.md", "Old note", "disk")
     render(<EditorPane />)
-    expect(await screen.findByTestId("block-editor")).toHaveTextContent("1")
-    const staleExport = editorInstances.blockCallbacks[0]
+    await screen.findByTestId("block-editor")
+    const staleChange = editorInstances.blockCallbacks.at(-1)!
 
     act(() => {
       useStore.getState().openAnalyzedDocument("/vault/b.md", "Fresh note", "disk")
     })
-    expect(await screen.findByTestId("block-editor")).toHaveTextContent("2")
-
-    act(() => staleExport("Stale export"))
+    act(() => staleChange("Stale edit"))
 
     expect(useStore.getState().openDoc).toMatchObject({
       path: "/vault/b.md",

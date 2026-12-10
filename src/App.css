@@ -190,112 +190,191 @@ body {
   }
 }
 
-/* BlockNote — make it inherit the dark theme cleanly.
-   The Mantine theme provides its own dark, but we tune typography
-   so the editor body feels like the hero. */
-.bn-container {
-  background: transparent !important;
+/* ProseMark Live Preview (CodeMirror 6). Everything is scoped under
+   `.prosemark-editor` so RawEditor's monospace `.cm-editor` rules below stay
+   untouched. @prosemark/core reads `--pm-*` custom properties, but its
+   built-in light theme sets them on `.cm-content` (specificity 0,2,0), so we
+   redeclare them on `.prosemark-editor .cm-editor .cm-content` (0,3,0) to win
+   and to follow the app's dark/light/system palette. */
+.prosemark-editor .cm-editor .cm-content {
+  --pm-code-font: var(--font-mono);
+  --pm-cursor-color: var(--color-text);
+  --pm-header-mark-color: var(--color-text-subtle);
+  --pm-link-color: var(--color-accent);
+  --pm-muted-color: var(--color-text-muted);
+  --pm-code-background-color: var(--color-surface);
+  --pm-code-btn-background-color: var(--color-elevated);
+  --pm-code-btn-hover-background-color: var(--color-border);
+  --pm-blockquote-vertical-line-background-color: var(--color-border-strong);
+  /* Syntax tokens inside fenced code. Light palette (GitHub-light-ish). */
+  --pm-syntax-link: oklch(0.50 0.15 250);
+  --pm-syntax-keyword: oklch(0.50 0.20 25);
+  --pm-syntax-atom: oklch(0.45 0.16 255);
+  --pm-syntax-literal: oklch(0.45 0.16 255);
+  --pm-syntax-string: oklch(0.38 0.10 250);
+  --pm-syntax-regexp: oklch(0.45 0.13 150);
+  --pm-syntax-definition-variable: oklch(0.50 0.17 300);
+  --pm-syntax-local-variable: oklch(0.45 0.16 255);
+  --pm-syntax-type-namespace: oklch(0.50 0.17 300);
+  --pm-syntax-class-name: oklch(0.50 0.17 300);
+  --pm-syntax-special-variable-macro: oklch(0.45 0.16 255);
+  --pm-syntax-definition-property: oklch(0.45 0.16 255);
+  --pm-syntax-comment: oklch(0.55 0.01 250);
+  --pm-syntax-invalid: var(--color-danger);
 }
-.bn-editor {
+/* Dark palette (GitHub-dark-ish). Same specificity as above, later in source,
+   with an extra html.dark class so it wins when dark. */
+html.dark .prosemark-editor .cm-editor .cm-content,
+html[data-theme="dark"] .prosemark-editor .cm-editor .cm-content {
+  --pm-syntax-link: oklch(0.75 0.12 250);
+  --pm-syntax-keyword: oklch(0.70 0.17 20);
+  --pm-syntax-atom: oklch(0.76 0.11 250);
+  --pm-syntax-literal: oklch(0.76 0.11 250);
+  --pm-syntax-string: oklch(0.82 0.08 245);
+  --pm-syntax-regexp: oklch(0.80 0.15 150);
+  --pm-syntax-definition-variable: oklch(0.76 0.13 300);
+  --pm-syntax-local-variable: oklch(0.76 0.11 250);
+  --pm-syntax-type-namespace: oklch(0.76 0.13 300);
+  --pm-syntax-class-name: oklch(0.76 0.13 300);
+  --pm-syntax-special-variable-macro: oklch(0.76 0.11 250);
+  --pm-syntax-definition-property: oklch(0.76 0.11 250);
+  --pm-syntax-comment: oklch(0.60 0.01 250);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not(.light):not(.dark) .prosemark-editor .cm-editor .cm-content {
+    --pm-syntax-link: oklch(0.75 0.12 250);
+    --pm-syntax-keyword: oklch(0.70 0.17 20);
+    --pm-syntax-atom: oklch(0.76 0.11 250);
+    --pm-syntax-literal: oklch(0.76 0.11 250);
+    --pm-syntax-string: oklch(0.82 0.08 245);
+    --pm-syntax-regexp: oklch(0.80 0.15 150);
+    --pm-syntax-definition-variable: oklch(0.76 0.13 300);
+    --pm-syntax-local-variable: oklch(0.76 0.11 250);
+    --pm-syntax-type-namespace: oklch(0.76 0.13 300);
+    --pm-syntax-class-name: oklch(0.76 0.13 300);
+    --pm-syntax-special-variable-macro: oklch(0.76 0.11 250);
+    --pm-syntax-definition-property: oklch(0.76 0.11 250);
+    --pm-syntax-comment: oklch(0.60 0.01 250);
+  }
+}
+
+/* Prose surface. `!important` mirrors the raw-mode rules, which would
+   otherwise also match these elements at equal-or-higher weight. */
+.prosemark-editor .cm-editor {
+  background: transparent !important;
+  color: var(--color-text) !important;
   font-family: var(--font-prose) !important;
   font-size: 16px !important;
+}
+.prosemark-editor .cm-editor.cm-focused { outline: none !important; }
+.prosemark-editor .cm-scroller {
+  font-family: var(--font-prose) !important;
   line-height: 1.7 !important;
-  color: var(--color-text) !important;
+}
+.prosemark-editor .cm-content {
+  font-family: var(--font-prose) !important;
+  font-size: 16px !important;
+  line-height: 1.7;
   padding: 24px 48px !important;
-  /* Reset the Inter-specific stylistic sets from body — they're no-ops on
-     iA Writer Quattro, but keep the prose surface explicit. */
+  color: var(--color-text);
+  background: transparent;
+  /* Body's Inter stylistic sets are no-ops on iA Writer Quattro. */
   font-feature-settings: normal;
 }
-/* Headings use the UI sans, not the prose face. iA Writer Quattro's tall
-   ascender/descender metrics lock the contenteditable caret to its full
-   content area (line-height can't shrink it, and the cap-height trim below
-   doesn't engage for this font), so on large headings the caret overhangs the
-   glyphs badly. The system sans has normal metrics, so its caret tracks
-   line-height and sits flush. Body prose keeps iA Writer Quattro.
+.prosemark-editor .cm-line { padding: 0 !important; }
+.prosemark-editor .cm-activeLine { background: transparent !important; }
+.prosemark-editor .cm-gutters { display: none !important; }
 
-   Size via BlockNote's own --level / --prev-level vars rather than the heading
-   element's font-size. The empty-state placeholder is an ::after on the block
-   *wrapper* (.bn-block-content), which BlockNote sizes from --level — overriding
-   only the <h1> left the wrapper (and its placeholder) at the default 3em, so a
-   new doc showed a huge italic placeholder mismatched with the 28px caret.
-   Driving --level keeps wrapper, heading, placeholder, and caret in agreement. */
-.bn-editor [data-content-type="heading"] { --level: 28px; }            /* level 1 — BlockNote omits data-level on H1 */
-.bn-editor [data-content-type="heading"][data-level="2"] { --level: 22px; }
-.bn-editor [data-content-type="heading"][data-level="3"] { --level: 18px; }
-.bn-editor [data-prev-level="1"] { --prev-level: 28px; }
-.bn-editor [data-prev-level="2"] { --prev-level: 22px; }
-.bn-editor [data-prev-level="3"] { --prev-level: 18px; }
-.bn-editor p, .bn-editor li { font-size: 16px; }
-.bn-editor code, .bn-editor pre {
-  font-family: var(--font-mono) !important;
+/* Headings. ProseMark sizes them with highlight spans (1.6em / 1.4em /
+   1.2em of the 16px base) and gives no stable per-level class, so these
+   rules apply to `.cm-heading-N` hooks if a line decoration adds them; the
+   UI sans keeps the caret flush on large text (see git history for why). */
+.prosemark-editor .cm-heading-1,
+.prosemark-editor .cm-heading-2,
+.prosemark-editor .cm-heading-3,
+.prosemark-editor .cm-heading-4,
+.prosemark-editor .cm-heading-5,
+.prosemark-editor .cm-heading-6 {
+  font-family: var(--font-ui);
+  font-weight: 600;
+  line-height: 1.25;
+  padding-top: 1.2rem !important;
+  padding-bottom: 0.3rem !important;
+}
+.prosemark-editor .cm-heading-1 { font-size: 28px; padding-top: 0.6rem !important; padding-bottom: 0.5rem !important; }
+.prosemark-editor .cm-heading-2 { font-size: 22px; padding-top: 1.6rem !important; }
+.prosemark-editor .cm-heading-3 { font-size: 18px; }
+.prosemark-editor .cm-heading-4,
+.prosemark-editor .cm-heading-5,
+.prosemark-editor .cm-heading-6 { font-size: 16px; }
+
+/* Inline + fenced code */
+.prosemark-editor .cm-inline-code,
+.prosemark-editor .cm-fenced-code-line {
+  font-family: var(--font-mono);
   font-size: 13.5px;
 }
-/* Heading rhythm. BlockNote zeroes the h1/h2/h3 element margins via
-   .bn-default-styles (loaded after this file, so it wins), so spacing has to
-   live on the block wrapper. Generous space *above* each heading separates it
-   from the preceding content; a little below ties it to the text it
-   introduces. Use rem (root-relative) — the wrapper's own font-size is the
-   heading size, so em padding would balloon between levels. */
-.bn-editor .bn-block-content[data-content-type="heading"] {
-  font-family: var(--font-ui);
-  line-height: 1.2;
-  padding-top: 1.6rem;
-  padding-bottom: 0.35rem;
+.prosemark-editor .cm-inline-code {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  padding: 0 4px;
 }
-/* BlockNote omits data-level on H1, so level 1 is "heading without data-level". */
-.bn-editor .bn-block-content[data-content-type="heading"]:not([data-level]) {
-  padding-top: 0.6rem;
-  padding-bottom: 0.5rem;
+.prosemark-editor .cm-fenced-code-line {
+  margin-left: 0;
+  padding: 0 12px !important;
+  line-height: 1.55;
 }
-.bn-editor .bn-block-content[data-content-type="heading"][data-level="3"] {
-  padding-top: 1.2rem;
+.prosemark-editor .cm-code-block-lang-container { font-family: var(--font-ui); }
+
+/* Links (rendered links and raw URLs). Pointer shows on hover; navigation
+   needs Cmd/Ctrl-click (useLinkActivation). */
+.prosemark-editor .cm-rendered-link,
+.prosemark-editor .cm-url {
+  color: var(--color-accent);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklch, var(--color-accent) 50%, transparent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+  border-radius: 2px;
+  transition: text-decoration-color 80ms ease, background-color 80ms ease;
 }
-/* BlockNote anchors the side menu to the top of the block and centers its
-   controls inside a fixed-height row. Its stock heading heights assume the
-   default type scale, so mirror our first-line center instead:
-   menu height = (2 * heading top padding) + heading line height.
-   The menu includes data-level="1" even though H1 content omits that attr.
-   H1 top padding is 0.6rem (rule above), so 2 * 0.6rem = 1.2rem. */
-.bn-root .bn-side-menu[data-block-type="heading"][data-level="1"] {
-  height: calc(33.6px + 1.2rem);
+.prosemark-editor .cm-rendered-link:hover,
+.prosemark-editor .cm-url:hover {
+  text-decoration-color: var(--color-accent);
+  background: var(--color-accent-soft);
 }
-.bn-root .bn-side-menu[data-block-type="heading"][data-level="2"] {
-  height: calc(26.4px + 3.2rem);
+
+/* Blockquotes */
+.prosemark-editor .cm-blockquote-line { color: var(--color-text-muted); }
+
+/* Images */
+.prosemark-editor .cm-image img {
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--radius-md);
 }
-.bn-root .bn-side-menu[data-block-type="heading"][data-level="3"] {
-  height: calc(21.6px + 2.4rem);
+.prosemark-editor .cm-image-block {
+  padding-left: 0 !important;
+  margin: 0.75rem 0;
 }
-@supports (text-box: trim-both cap alphabetic) {
-  /* `text-box` trims each heading to the UI font's cap-to-baseline box. Use
-     the matching cap unit so the controls track the visible glyphs rather
-     than the larger fallback line box. Button and menu-item sizes are set by
-     BlockNote's component styles, so this font size only drives `1cap`. */
-  .bn-root .bn-side-menu[data-block-type="heading"] {
-    font-family: var(--font-ui);
-  }
-  .bn-root .bn-side-menu[data-block-type="heading"][data-level="1"] {
-    font-size: 28px;
-    height: calc(1cap + 1.2rem);
-  }
-  .bn-root .bn-side-menu[data-block-type="heading"][data-level="2"] {
-    font-size: 22px;
-    height: calc(1cap + 3.2rem);
-  }
-  .bn-root .bn-side-menu[data-block-type="heading"][data-level="3"] {
-    font-size: 18px;
-    height: calc(1cap + 2.4rem);
-  }
+.prosemark-editor .cm-image-block img { display: block; }
+
+/* Task checkboxes */
+.prosemark-editor .cm-checkbox {
+  accent-color: var(--color-accent);
+  margin: 0 0.4em 0 0;
+  vertical-align: middle;
+  cursor: pointer;
 }
-/* Progressive enhancement: where the font exposes a cap-height metric and the
-   engine supports it (WebKit/WKWebView from Safari 18.2), trim the heading line
-   box to cap/baseline so glyphs and caret hug the visible edges. Fonts without
-   that metric (e.g. iA Writer Quattro) fall back to the line-height clamp above
-   — hence the tight values there rather than relying on this alone. */
-.bn-editor h1,
-.bn-editor h2,
-.bn-editor h3 {
-  text-box: trim-both cap alphabetic;
+
+/* Horizontal rules */
+.prosemark-editor .cm-horizontal-rule-container { padding: 0.6rem 0; }
+.prosemark-editor .cm-horizontal-rule-container hr {
+  border: 0;
+  border-top: 1px solid var(--color-border-strong);
+  margin: 0;
 }
+
 
 /* CodeMirror raw-mode tuning */
 .cm-editor {
@@ -332,27 +411,7 @@ body {
 .cm-gutters { display: flex !important; flex-shrink: 0 !important; }
 .cm-gutter { display: flex !important; flex-direction: column !important; }
 
-/* Regular markdown links inside the BlockNote editor. Without these the
-   accent color is the only visual cue, but BlockNote's inline links don't
-   set a color, so links would render as plain text. Solid underline pairs
-   with the wikilink's dashed underline-on-hover to keep the two readable
-   as different things. Pointer cursor only shows on modifier hover —
-   useLinkActivation requires Cmd/Ctrl-click to navigate. */
-.bn-editor a[href] {
-  color: var(--color-accent);
-  text-decoration: underline;
-  text-decoration-color: color-mix(in oklch, var(--color-accent) 50%, transparent);
-  text-decoration-thickness: 1px;
-  text-underline-offset: 2px;
-  border-radius: 2px;
-  transition: text-decoration-color 80ms ease, background-color 80ms ease;
-}
-.bn-editor a[href]:hover {
-  text-decoration-color: var(--color-accent);
-  background: var(--color-accent-soft);
-}
-
-/* Wikilinks and internal markdown links — shared across BlockNote inline
+/* Wikilinks and internal markdown links — shared across ProseMark
    content and CodeMirror raw-mode decorations. The `.wikilink` class is
    the contract; modifiers reflect whether the loaded data can resolve it.
    Internal `<a>` tags inside the editor inherit the same look so pasted
@@ -378,12 +437,6 @@ body {
   color: var(--color-accent);
 }
 
-/* BlockNote renders our custom inline content via createReactInlineContentSpec
-   wrapped in a span; give it a little chip padding so it reads as a link
-   chip and not a run of text. */
-.bn-editor .wikilink {
-  padding: 0 2px;
-}
 
 /* CodeMirror's MatchDecorator marks the whole [[..]] run; we don't need
    chip padding there since the brackets are still visible characters. */
@@ -564,22 +617,6 @@ html[data-theme="light"] .md-assistant .shiki-token,
   animation: search-flash 1500ms ease-out forwards;
 }
 
-/* Exact in-note Find ranges. BlockNote overlays are siblings of its
-   ProseMirror surface inside the editor's scrolling host, so they stay fixed
-   to the matching glyphs without mutating editor-owned DOM. */
-.block-find-highlight-overlay {
-  position: absolute;
-  pointer-events: none;
-  z-index: 5;
-  border-radius: 2px;
-  background: rgba(55, 138, 221, 0.28);
-  box-shadow: inset 0 -2px 0 #378ADD;
-}
-html.dark .block-find-highlight-overlay,
-html[data-theme="dark"] .block-find-highlight-overlay {
-  background: rgba(133, 183, 235, 0.32);
-  box-shadow: inset 0 -2px 0 #85B7EB;
-}
 @keyframes search-flash {
   0%   { background: rgba(55, 138, 221, 0.28); border-left-color: #378ADD; }
   25%  { background: rgba(55, 138, 221, 0.28); border-left-color: #378ADD; }

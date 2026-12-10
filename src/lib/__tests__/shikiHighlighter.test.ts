@@ -65,7 +65,7 @@ describe("getShikiHighlighter", () => {
     expect(colors.size).toBeGreaterThan(1)
   })
 
-  it("accepts language names in loadLanguage (BlockNote's lazy plugin contract)", async () => {
+  it("accepts language aliases in loadLanguage", async () => {
     const hl = await getShikiHighlighter()
     await hl.loadLanguage("rs" as never)
     expect(hl.getLoadedLanguages()).toContain("rust")
@@ -85,7 +85,7 @@ describe("getShikiHighlighter", () => {
     try {
       const hl = await getShikiHighlighter()
       expect(await hl.ensureLanguage("lua")).toBeNull()
-      // Reported as loaded so BlockNote stops calling loadLanguage forever…
+      // Reported as loaded so callers stop re-requesting the failed grammar…
       expect(hl.getLoadedLanguages()).toContain("lua")
       // …and tokenised as plain text.
       const { tokens } = hl.codeToTokens("local x = 1", { lang: "lua", theme: "github-dark" })
@@ -111,8 +111,7 @@ describe("getShikiHighlighter", () => {
     })
   })
 
-  // SHIKI-F1: BlockNote code blocks go through this wrapper too, so an
-  // unbroken huge line must not reach the (quadratic) tokenizer.
+  // An unbroken huge line must not reach the tokenizer.
   it("emits over-long lines as one plain token instead of tokenizing them", async () => {
     const hl = await getShikiHighlighter()
     await hl.ensureLanguage("typescript")

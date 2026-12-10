@@ -35,15 +35,13 @@ export default defineConfig(async () => ({
     // Vendor code is split by *when* it's needed so each lazy surface parses
     // only its own dependencies:
     //   react-vendor / vendor   startup (static from the entry)
-    //   blocknote-vendor        block editor (BlockNote, ProseMirror, tiptap, Mantine)
-    //   codemirror-vendor       raw editor (CodeMirror, Lezer)
-    //   markdown-vendor         remark/rehype/mdast/hast — the AI chat renderer and
-    //                           BlockNote's markdown import/export both use it
-    //   shiki-vendor            Shiki core + JS regex engine (editor + chat)
+    //   codemirror-vendor       both editors: ProseMark Live Preview and the raw
+    //                           source editor (CodeMirror, Lezer, @prosemark/*)
+    //   markdown-vendor         remark/rehype/mdast/hast — the AI chat renderer
+    //   shiki-vendor            Shiki core + JS regex engine (AI chat code blocks)
     //   (unassigned)            one chunk per Shiki grammar/theme, loaded on demand
-    // Dependency direction is one-way: blocknote → markdown → vendor,
-    // shiki → markdown, codemirror → vendor. Nothing static imports a lazy
-    // vendor chunk.
+    // Dependency direction is one-way: shiki → markdown → vendor,
+    // codemirror → vendor. Nothing static imports a lazy vendor chunk.
     rollupOptions: {
       output: {
         manualChunks(id) {
@@ -65,7 +63,23 @@ export default defineConfig(async () => ({
           // emits a small chunk per language instead of ~3 MB up front.
           if (pkg === "@shikijs/langs-precompiled" || pkg === "@shikijs/themes") return
           if (SHIKI_PACKAGES.has(pkg) || pkg.startsWith("@shikijs/")) return "shiki-vendor"
-          if (pkg.startsWith("@codemirror/") || pkg.startsWith("@lezer/") || CODEMIRROR_PACKAGES.has(pkg)) {
+          // CodeMirror fenced-code grammars from `@codemirror/language-data`
+          // are dynamically imported on demand. Leave them unassigned (like
+          // Shiki grammars) so Rollup emits one small chunk per language
+          // instead of bundling 100+ parsers into codemirror-vendor.
+          if (
+            pkg === "@codemirror/legacy-modes" ||
+            (pkg.startsWith("@codemirror/lang-") && pkg !== "@codemirror/lang-markdown") ||
+            (pkg.startsWith("@lezer/") && !CODEMIRROR_CORE_LEZER.has(pkg))
+          ) {
+            return
+          }
+          if (
+            pkg.startsWith("@codemirror/") ||
+            pkg.startsWith("@lezer/") ||
+            pkg.startsWith("@prosemark/") ||
+            CODEMIRROR_PACKAGES.has(pkg)
+          ) {
             return "codemirror-vendor"
           }
           if (
@@ -73,17 +87,6 @@ export default defineConfig(async () => ({
             MARKDOWN_PREFIXES.some((prefix) => pkg.startsWith(prefix))
           ) {
             return "markdown-vendor"
-          }
-          if (
-            pkg.startsWith("@blocknote/") ||
-            pkg.startsWith("@tiptap/") ||
-            pkg.startsWith("@mantine/") ||
-            pkg.startsWith("@tanstack/") ||
-            pkg.startsWith("prosemirror-") ||
-            pkg.startsWith("@handlewithcare/") ||
-            BLOCKNOTE_PACKAGES.has(pkg)
-          ) {
-            return "blocknote-vendor"
           }
           // Everything else (zustand, cmdk, radix, floating-ui, phosphor
           // icons, tauri API, shared micro-utils like clsx / tslib /
@@ -95,9 +98,9 @@ export default defineConfig(async () => ({
         },
       },
     },
-    // The largest chunk is now blocknote-vendor (~1.7 MB raw incl.
-    // react-icons). Shiki grammars are split per language.
-    chunkSizeWarningLimit: 2500,
+    // Shiki grammars are split per language and the editors share one
+    // codemirror-vendor chunk, so no chunk should approach this size.
+    chunkSizeWarningLimit: 1200,
   },
 }))
 
@@ -117,9 +120,36 @@ const SHIKI_PACKAGES = new Set([
   "regex-utilities",
 ])
 
-// CodeMirror-only helpers. (`w3c-keyname` is shared with prosemirror-keymap,
-// so it stays in the static vendor chunk to avoid a blocknote → codemirror edge.)
-const CODEMIRROR_PACKAGES = new Set(["crelt", "style-mod", "@marijn/find-cluster-break"])
+// Core Lezer packages statically needed by Markdown/frontmatter parsing.
+// Per-language Lezer grammars (python, rust, cpp, …) are loaded lazily via
+// `@codemirror/language-data` and stay unassigned for per-language splitting.
+const CODEMIRROR_CORE_LEZER = new Set([
+  "@lezer/common",
+  "@lezer/highlight",
+  "@lezer/lr",
+  "@lezer/markdown",
+  "@lezer/yaml",
+])
+
+// CodeMirror-only helpers, plus @prosemark/core's direct deps (ajv for
+// frontmatter schema validation, node-emoji for emoji shortcodes) and their
+// transitive deps. `w3c-keyname` stays in the static vendor chunk since the
+// entry may share it.
+const CODEMIRROR_PACKAGES = new Set([
+  "crelt",
+  "style-mod",
+  "@marijn/find-cluster-break",
+  "ajv",
+  "fast-deep-equal",
+  "fast-uri",
+  "json-schema-traverse",
+  "require-from-string",
+  "node-emoji",
+  "@sindresorhus/is",
+  "char-regex",
+  "emojilib",
+  "skin-tone",
+])
 
 // The unified / micromark / mdast / hast ecosystem and its micro-deps.
 const MARKDOWN_PREFIXES = [
@@ -164,21 +194,4 @@ const MARKDOWN_PACKAGES = new Set([
   "extend",
   "@ungap/structured-clone",
   "escape-string-regexp",
-])
-
-// BlockNote's own transitive deps that nothing at startup needs.
-const BLOCKNOTE_PACKAGES = new Set([
-  "yjs",
-  "y-prosemirror",
-  "y-protocols",
-  "lib0",
-  "orderedmap",
-  "rope-sequence",
-  "react-icons",
-  "emoji-mart",
-  "@emoji-mart/data",
-  "@emoji-mart/react",
-  "uuid",
-  "linkifyjs",
-  "fast-deep-equal",
 ])

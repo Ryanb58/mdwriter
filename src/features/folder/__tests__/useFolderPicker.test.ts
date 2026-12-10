@@ -133,9 +133,7 @@ describe("openFolder transaction", () => {
       expandedFolders: new Set(["/old"]),
       openDoc: null,
       loadError: null,
-      blockModeOverrides: { "/old/draft.md": "fingerprint" },
       pendingScroll: null,
-      blockTextIndex: null,
       pendingCursorAtEnd: null,
       headingCommittedPath: null,
       editorSelection: null,
@@ -146,10 +144,12 @@ describe("openFolder transaction", () => {
     })
     useStore.getState().openAnalyzedDocument("/old/draft.md", "draft", "disk")
     useStore.setState({
-      blockTextIndex: {
+      pendingScroll: {
+        kind: "find-raw",
         path: "/old/draft.md",
-        docKey: "/old/draft.md#1",
-        blocks: [],
+        from: 0,
+        to: 5,
+        requestId: 1,
       },
     })
   })
@@ -261,8 +261,7 @@ describe("openFolder transaction", () => {
     expect(state.selectedPaths).toEqual(new Set(["/new/notes/last.md"]))
     expect(state.expandedFolders.has("/new/notes")).toBe(true)
     expect(harness.listDirectory).toHaveBeenCalledWith("/new/notes", expect.anything())
-    expect(state.blockModeOverrides).toEqual({})
-    expect(state.blockTextIndex).toBeNull()
+    expect(state.pendingScroll).toBeNull()
   })
 
   it("does not wait for recent-file restoration before opening the vault", async () => {

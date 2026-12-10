@@ -14,21 +14,12 @@ function seedPathState() {
     selectedPaths: new Set(["/vault/notes/draft.md", "/vault/notes-old/keep.md"]),
     expandedFolders: new Set(["/vault/notes", "/vault/notes-old"]),
     pinnedPaths: ["/vault/notes/draft.md", "/vault/notes-old/keep.md"],
-    blockModeOverrides: {
-      "/vault/notes/draft.md": "fingerprint",
-      "/vault/notes-old/keep.md": "other",
-    },
     pendingScroll: {
       kind: "vault-reveal",
       path: "/vault/notes/draft.md",
       line: 3,
       matchText: "Draft",
       occurrence: 0,
-    },
-    blockTextIndex: {
-      path: "/vault/notes/draft.md",
-      docKey: "document:2",
-      blocks: [{ blockId: "one", text: "Draft" }],
     },
     pendingCursorAtEnd: "/vault/notes/draft.md",
     headingCommittedPath: "/vault/notes/draft.md",
@@ -54,9 +45,7 @@ describe("open-document path state", () => {
       selectedPaths: new Set(),
       expandedFolders: new Set(),
       pinnedPaths: [],
-      blockModeOverrides: {},
       pendingScroll: null,
-      blockTextIndex: null,
       pendingCursorAtEnd: null,
       headingCommittedPath: null,
       editorSelection: null,
@@ -90,16 +79,7 @@ describe("open-document path state", () => {
       "/vault/archive/draft.md",
       "/vault/notes-old/keep.md",
     ])
-    expect(s.blockModeOverrides).toEqual({
-      "/vault/archive/draft.md": "fingerprint",
-      "/vault/notes-old/keep.md": "other",
-    })
     expect(s.pendingScroll?.path).toBe("/vault/archive/draft.md")
-    expect(s.blockTextIndex).toEqual({
-      path: "/vault/archive/draft.md",
-      docKey: "document:2",
-      blocks: [{ blockId: "one", text: "Draft" }],
-    })
     expect(s.pendingCursorAtEnd).toBe("/vault/archive/draft.md")
     expect(s.headingCommittedPath).toBe("/vault/archive/draft.md")
     expect(s.editorSelection?.sourcePath).toBe("/vault/archive/draft.md")
@@ -122,9 +102,7 @@ describe("open-document path state", () => {
     expect([...s.selectedPaths]).toEqual(["/vault/notes-old/keep.md"])
     expect([...s.expandedFolders]).toEqual(["/vault/notes-old"])
     expect(s.pinnedPaths).toEqual(["/vault/notes-old/keep.md"])
-    expect(s.blockModeOverrides).toEqual({ "/vault/notes-old/keep.md": "other" })
     expect(s.pendingScroll).toBeNull()
-    expect(s.blockTextIndex).toBeNull()
     expect(s.pendingCursorAtEnd).toBeNull()
     expect(s.headingCommittedPath).toBeNull()
     expect(s.editorSelection).toBeNull()

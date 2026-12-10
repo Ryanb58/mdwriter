@@ -8,7 +8,7 @@ const VITE_CONFIG = "../../../vite.config"
 /**
  * Regression guard for 2.1 / 2.2: the vendor split must keep Shiki grammars
  * out of any manual chunk (so each language is its own lazy chunk) and keep
- * editor / markdown / CodeMirror code out of the startup chunks.
+ * editor (ProseMark + CodeMirror) / markdown code out of the startup chunks.
  */
 type ManualChunks = (id: string) => string | undefined
 
@@ -36,17 +36,37 @@ describe("vite manualChunks", () => {
     expect(chunk(nm("oniguruma-to-es/dist/esm/index.js"))).toBe("shiki-vendor")
   })
 
-  it("splits CodeMirror, markdown and BlockNote into separate lazy vendor chunks", async () => {
+  it("routes CodeMirror and ProseMark into one lazy chunk, markdown into another", async () => {
     const chunk = await manualChunks()
     expect(chunk(nm("@codemirror/view/dist/index.js"))).toBe("codemirror-vendor")
+    expect(chunk(nm("@codemirror/lang-markdown/dist/index.js"))).toBe("codemirror-vendor")
     expect(chunk(nm("@lezer/markdown/dist/index.js"))).toBe("codemirror-vendor")
+    expect(chunk(nm("@prosemark/core/dist/main.js"))).toBe("codemirror-vendor")
+    expect(chunk(nm("ajv/dist/ajv.js"))).toBe("codemirror-vendor")
+    expect(chunk(nm("node-emoji/lib/index.js"))).toBe("codemirror-vendor")
+    // Lazy fenced-code grammars from @codemirror/language-data split per language.
+    expect(chunk(nm("@codemirror/lang-python/dist/index.js"))).toBeUndefined()
+    expect(chunk(nm("@codemirror/legacy-modes/mode/shell.js"))).toBeUndefined()
+    expect(chunk(nm("@lezer/python/dist/index.js"))).toBeUndefined()
     expect(chunk(nm("react-markdown/lib/index.js"))).toBe("markdown-vendor")
     expect(chunk(nm("micromark-core-commonmark/index.js"))).toBe("markdown-vendor")
     expect(chunk(nm("hast-util-to-html/lib/index.js"))).toBe("markdown-vendor")
-    expect(chunk(nm("@blocknote/core/dist/blocknote.js"))).toBe("blocknote-vendor")
-    expect(chunk(nm("prosemirror-view/dist/index.js"))).toBe("blocknote-vendor")
-    expect(chunk(nm("@tiptap/core/dist/index.js"))).toBe("blocknote-vendor")
-    expect(chunk(nm("emoji-mart/dist/module.js"))).toBe("blocknote-vendor")
+  })
+
+  it("no longer emits a blocknote-vendor chunk", async () => {
+    const chunk = await manualChunks()
+    const ids = [
+      "@blocknote/core/dist/blocknote.js",
+      "prosemirror-view/dist/index.js",
+      "@tiptap/core/dist/index.js",
+      "@mantine/core/esm/index.mjs",
+      "emoji-mart/dist/module.js",
+      "react-markdown/lib/index.js",
+      "@codemirror/view/dist/index.js",
+      "@prosemark/core/dist/main.js",
+      "zustand/esm/index.mjs",
+    ]
+    for (const id of ids) expect(chunk(nm(id))).not.toBe("blocknote-vendor")
   })
 
   it("pins React and shared/startup deps to static chunks", async () => {
@@ -54,7 +74,7 @@ describe("vite manualChunks", () => {
     expect(chunk(nm("react/index.js"))).toBe("react-vendor")
     expect(chunk(nm("react-dom/client.js"))).toBe("react-vendor")
     expect(chunk(nm("zustand/esm/index.mjs"))).toBe("vendor")
-    // Shared by CodeMirror and ProseMirror keymaps: must not live in either.
+    // Shared micro-dep that must stay in the static chunk, not a lazy editor chunk.
     expect(chunk(nm("w3c-keyname/index.js"))).toBe("vendor")
     expect(chunk("\0vite/preload-helper.js")).toBe("vendor")
     // App code is left to Rollup.

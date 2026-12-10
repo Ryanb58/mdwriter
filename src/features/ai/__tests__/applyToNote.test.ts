@@ -1,7 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest"
 import { useStore } from "../../../lib/store"
 import { applyToOpenDoc, previewApply } from "../applyToNote"
-import { registerPendingExportFlush } from "../../editor/blockEditorHydration"
 
 function seedDoc(raw: string) {
   useStore.getState().openAnalyzedDocument("/vault/note.md", raw, "disk")
@@ -93,15 +92,15 @@ describe("applyToOpenDoc", () => {
   })
 
   it("reanalyzes assistant edits through the canonical content action", () => {
-    seedDoc("safe")
+    seedDoc("Body")
 
-    applyToOpenDoc({ kind: "replace-all", markdown: "risky[^one]" })
+    applyToOpenDoc({ kind: "replace-all", markdown: '---\ntitle: "bad\\q"\n---\n\nBody' })
 
     expect(useStore.getState().openDoc).toMatchObject({
       dirty: true,
       saveStatus: "queued",
       saveError: null,
-      markdownRisks: [{ code: "footnote", label: "footnotes" }],
+      parseError: expect.stringMatching(/escape/i),
     })
   })
 })
@@ -133,7 +132,7 @@ describe("previewApply", () => {
   })
 })
 
-describe("applyToOpenDoc with a pending block-editor export (1B2)", () => {
+describe("applyToOpenDoc after a local edit", () => {
   beforeEach(() => {
     useStore.setState({
       openDoc: null,
@@ -143,20 +142,10 @@ describe("applyToOpenDoc with a pending block-editor export (1B2)", () => {
     })
   })
 
-  it("emits the debounced export before reading the body, so the last keystrokes survive", () => {
+  it("appends to the current body, including the latest edit", () => {
     seedDoc("# top\n\nbody")
-    let pending = true
-    const unregister = registerPendingExportFlush(() => {
-      if (!pending) return
-      pending = false
-      useStore.getState().editOpenDoc("# top\n\nbody typed just now")
-    })
-    try {
-      applyToOpenDoc({ kind: "append", markdown: "extra" })
-    } finally {
-      unregister()
-    }
-    expect(pending).toBe(false)
+    useStore.getState().editOpenDoc("# top\n\nbody typed just now")
+    applyToOpenDoc({ kind: "append", markdown: "extra" })
     expect(useStore.getState().openDoc?.text).toBe("# top\n\nbody typed just now\n\nextra")
     expect(useStore.getState().docRev).toBe(1)
   })

@@ -6,7 +6,6 @@ import { cancelQueuedOpenDocSave } from "../../lib/writeDoc"
 import { runVaultListingExclusive } from "../../lib/vaultTransactions"
 import { parent } from "../../lib/paths"
 import { refreshDirectories } from "../tree/treeLoader"
-import { flushPendingBlockExports } from "../editor/blockEditorHydration"
 
 type VaultEvent = { paths: string[] }
 
@@ -76,10 +75,6 @@ export async function handleVaultChange(paths: string[]): Promise<void> {
       } catch (_err) { /* root went away */ }
     }
 
-    // BlockEditor debounces its markdown export; keystrokes from the last
-    // ~200ms are not in the store yet, so the doc would look clean. Flush so
-    // they mark it dirty before we decide whether to reload.
-    flushPendingBlockExports()
     const doc = useStore.getState().openDoc
     if (!doc || !paths.includes(doc.path)) return
 
@@ -93,8 +88,6 @@ export async function handleVaultChange(paths: string[]): Promise<void> {
       // The read crosses an async boundary. The user may have typed, switched
       // files, or otherwise replaced the buffer while Rust was reading. Only
       // apply the result to the same unchanged, still-clean document snapshot.
-      // Flush again: typing during the read must also win over the reload.
-      flushPendingBlockExports()
       const current = useStore.getState().openDoc
       if (
         !current ||

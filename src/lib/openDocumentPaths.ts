@@ -17,18 +17,6 @@ function remapArray(paths: readonly string[], from: string, to: string): string[
   return [...new Set(paths.map((path) => remapPath(path, from, to) ?? path))]
 }
 
-function remapRecord(
-  values: Record<string, string>,
-  from: string,
-  to: string,
-): Record<string, string> {
-  const next: Record<string, string> = {}
-  for (const [path, value] of Object.entries(values)) {
-    next[remapPath(path, from, to) ?? path] = value
-  }
-  return next
-}
-
 /**
  * Atomically follow a successful filesystem rename across every live path-
  * keyed editor state value. The save coordinator is remapped separately by
@@ -54,18 +42,10 @@ export function remapOpenDocumentPath(from: string, to: string): void {
       selectedPaths: remapSet(state.selectedPaths, from, to),
       expandedFolders: remapSet(state.expandedFolders, from, to),
       pinnedPaths: remapArray(state.pinnedPaths, from, to),
-      blockModeOverrides: remapRecord(state.blockModeOverrides, from, to),
       pendingScroll: state.pendingScroll
         ? {
             ...state.pendingScroll,
             path: remapPath(state.pendingScroll.path, from, to) ?? state.pendingScroll.path,
-          }
-        : null,
-      blockTextIndex: state.blockTextIndex
-        ? {
-            ...state.blockTextIndex,
-            path: remapPath(state.blockTextIndex.path, from, to)
-              ?? state.blockTextIndex.path,
           }
         : null,
       pendingCursorAtEnd: remapOptional(state.pendingCursorAtEnd, from, to),
@@ -102,23 +82,15 @@ export function removeOpenDocumentPaths(roots: readonly string[]): void {
       ]),
     )
 
-    const blockModeOverrides = Object.fromEntries(
-      Object.entries(state.blockModeOverrides).filter(([path]) => !removed(path)),
-    )
-
     return {
       openDoc: state.openDoc && removed(state.openDoc.path) ? null : state.openDoc,
       selectedPath: removed(state.selectedPath) ? null : state.selectedPath,
       selectedPaths: new Set([...state.selectedPaths].filter((path) => !removed(path))),
       expandedFolders: new Set([...state.expandedFolders].filter((path) => !removed(path))),
       pinnedPaths: state.pinnedPaths.filter((path) => !removed(path)),
-      blockModeOverrides,
       pendingScroll: state.pendingScroll && removed(state.pendingScroll.path)
         ? null
         : state.pendingScroll,
-      blockTextIndex: state.blockTextIndex && removed(state.blockTextIndex.path)
-        ? null
-        : state.blockTextIndex,
       pendingCursorAtEnd: removed(state.pendingCursorAtEnd) ? null : state.pendingCursorAtEnd,
       headingCommittedPath: removed(state.headingCommittedPath) ? null : state.headingCommittedPath,
       editorSelection: state.editorSelection && removed(state.editorSelection.sourcePath)

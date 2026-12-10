@@ -10,7 +10,6 @@ describe("PropertiesPane content edits", () => {
       openDoc: null,
       editorMode: "block",
       preferredEditorMode: "block",
-      blockModeOverrides: {},
       loadError: null,
     })
   })
@@ -32,7 +31,6 @@ describe("PropertiesPane content edits", () => {
       dirty: true,
       saveStatus: "queued",
       saveError: null,
-      markdownRisks: [],
     })
     expect(useStore.getState().openDoc?.text).toContain("status: draft")
   })

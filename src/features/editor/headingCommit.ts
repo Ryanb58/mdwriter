@@ -6,27 +6,41 @@
  * document text never gains a newline. A text-only signal therefore can't see
  * that the user moved past the title; this structural + cursor check can.
  *
- * The heading is "committed" once there's a block after the H1 *and* the
- * cursor is no longer inside the heading block. Requiring the cursor to have
- * left is what guarantees we never fire while the title is still being typed,
- * no matter what trailing blocks the editor keeps around. See `useAutoRename`
+ * The heading is "committed" once the cursor sits in a block strictly after
+ * the H1 in document order. Requiring the cursor to have moved past it is
+ * what guarantees we never fire while the title is still being typed, no
+ * matter what trailing blocks the editor keeps around. See `useAutoRename`
  * for how the signal is consumed.
  */
 
-type HeadingShape = { type: string; id?: string; props?: { level?: number } }
+type HeadingShape = {
+  type: string
+  id?: string
+  props?: { level?: number }
+  children?: readonly HeadingShape[]
+}
 
+function flatten(blocks: readonly HeadingShape[], out: HeadingShape[]): HeadingShape[] {
+  for (const b of blocks) {
+    out.push(b)
+    if (b.children?.length) flatten(b.children, out)
+  }
+  return out
+}
+
+/**
+ * Fails closed: an unknown cursor, a cursor on or above the first H1, or a
+ * missing H1 are all "not committed". Blocks are walked in document order
+ * (depth-first pre-order, children included).
+ */
 export function headingCommitted(
   blocks: readonly unknown[],
   cursorBlockId: string | null | undefined,
 ): boolean {
-  const bs = blocks as readonly HeadingShape[]
-  const idx = bs.findIndex((b) => b.type === "heading" && b.props?.level === 1)
-  if (idx === -1) return false
-  // Nothing after the heading → still the only/last block → not committed.
-  if (idx >= bs.length - 1) return false
-  // A block exists after the H1. If we can read the cursor, only treat the
-  // heading as committed once the cursor has actually left it; otherwise the
-  // block-after-heading structure is the best signal we have.
-  if (cursorBlockId == null) return true
-  return bs[idx].id !== cursorBlockId
+  if (cursorBlockId == null) return false
+  const flat = flatten(blocks as readonly HeadingShape[], [])
+  const h1Idx = flat.findIndex((b) => b.type === "heading" && b.props?.level === 1)
+  if (h1Idx === -1) return false
+  const cursorIdx = flat.findIndex((b) => b.id === cursorBlockId)
+  return cursorIdx > h1Idx
 }

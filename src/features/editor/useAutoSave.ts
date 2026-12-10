@@ -26,6 +26,21 @@ export function useAutoSave() {
     }
   }, [doc?.path])
 
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.defaultPrevented || document.querySelector('[aria-modal="true"]')) return
+      if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey || (e.key !== "s" && e.key !== "S")) return
+      if (!useStore.getState().openDoc) return
+      e.preventDefault()
+      flushPendingBlockExports()
+      const current = useStore.getState().openDoc
+      if (current) void flushOpenDocSave(current.path).catch(() => {})
+    }
+
+    document.addEventListener("keydown", onKeyDown)
+    return () => document.removeEventListener("keydown", onKeyDown)
+  }, [])
+
   // Flush on window close. The autosave debounce is 500ms — without this,
   // closing right after the last keystroke silently drops it. Registering this
   // listener at all makes Tauri prevent the close for this window, so the

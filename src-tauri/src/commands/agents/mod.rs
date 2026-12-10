@@ -428,10 +428,12 @@ pub fn which(binary: &str) -> Option<PathBuf> {
     let home_dirs = home
         .iter()
         .flat_map(|home| HOME_FALLBACK_DIRS.iter().map(move |sub| home.join(sub)));
+    let nvm_dirs = home.iter().flat_map(|home| nvm_bin_dirs(home));
     let system_dirs = SYSTEM_FALLBACK_DIRS.iter().map(PathBuf::from);
 
     path_dirs
         .chain(home_dirs)
+        .chain(nvm_dirs)
         .chain(system_dirs)
         .map(|dir| dir.join(binary))
         .find_map(accept)
@@ -448,8 +450,43 @@ const HOME_FALLBACK_DIRS: &[&str] = &[
     ".volta/bin",
     ".mise/installs/node/latest/bin",
     ".asdf/shims",
-    ".nvm/versions/node",
 ];
+
+/// nvm keeps binaries in `$HOME/.nvm/versions/node/<version>/bin`, so the
+/// per-version `bin` dirs are enumerated, newest Node version first.
+fn nvm_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(home.join(".nvm/versions/node")) else {
+        return Vec::new();
+    };
+
+    let mut versions: Vec<(Option<[u64; 3]>, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let bin = entry.path().join("bin");
+            if !bin.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            Some((parse_node_version(&name), name, bin))
+        })
+        .collect();
+
+    // Descending; unparseable names sort after parseable ones, by name.
+    versions.sort_by(|a, b| (&b.0, &b.1).cmp(&(&a.0, &a.1)));
+    versions.into_iter().map(|(_, _, bin)| bin).collect()
+}
+
+/// Parse `v22.14.0` / `22.14.0` (missing minor/patch count as 0).
+fn parse_node_version(name: &str) -> Option<[u64; 3]> {
+    let mut parts = name.strip_prefix('v').unwrap_or(name).split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().map_or(Some(0), |p| p.parse().ok())?;
+    let patch = parts.next().map_or(Some(0), |p| p.parse().ok())?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some([major, minor, patch])
+}
 
 /// System install locations `which` falls back to.
 const SYSTEM_FALLBACK_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
@@ -1287,5 +1324,54 @@ mod tests {
         }
 
         assert_eq!(found, Some(bin));
+    }
+
+    #[test]
+    fn nvm_bin_dirs_is_empty_without_nvm() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(nvm_bin_dirs(home.path()).is_empty());
+    }
+
+    #[test]
+    fn nvm_bin_dirs_orders_versions_newest_first_and_skips_missing_bin() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join(".nvm/versions/node");
+        for v in ["v9.11.2", "v18.19.0", "v20.11.0", "v22.2.0"] {
+            std::fs::create_dir_all(root.join(v).join("bin")).unwrap();
+        }
+        // No `bin/` dir, and a stray file: both must be skipped.
+        std::fs::create_dir_all(root.join("v24.0.0")).unwrap();
+        std::fs::write(root.join("v25.0.0"), b"").unwrap();
+
+        let expected: Vec<PathBuf> = ["v22.2.0", "v20.11.0", "v18.19.0", "v9.11.2"]
+            .iter()
+            .map(|v| root.join(v).join("bin"))
+            .collect();
+        assert_eq!(nvm_bin_dirs(home.path()), expected);
+    }
+
+    #[test]
+    fn nvm_bin_dirs_finds_binary_in_newest_version() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join(".nvm/versions/node");
+        for v in ["v9.11.2", "v22.2.0"] {
+            let bin = root.join(v).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("claude"), b"#!/bin/sh\n").unwrap();
+        }
+
+        let found = nvm_bin_dirs(home.path())
+            .into_iter()
+            .map(|dir| dir.join("claude"))
+            .find(|p| p.is_file());
+        assert_eq!(found, Some(root.join("v22.2.0/bin/claude")));
+    }
+
+    #[test]
+    fn parse_node_version_handles_prefix_and_garbage() {
+        assert_eq!(parse_node_version("v22.14.0"), Some([22, 14, 0]));
+        assert_eq!(parse_node_version("20.11"), Some([20, 11, 0]));
+        assert_eq!(parse_node_version("system"), None);
+        assert_eq!(parse_node_version("v1.2.3.4"), None);
     }
 }

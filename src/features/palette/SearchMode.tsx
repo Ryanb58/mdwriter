@@ -25,7 +25,9 @@ export function SearchMode({
   const setPendingScroll = useStore((s) => s.setPendingScroll)
   const hideGitignored = useStore((s) => s.settings.hideGitignored)
   const [query, setQuery] = useState(initialQuery)
-  const [result, setResult] = useState<SearchResult | null>(null)
+  const [caseSensitive, setCaseSensitive] = useState(false)
+  const previousCaseSensitive = useRef(caseSensitive)
+  const [result, setResult] = useState<(SearchResult & { caseSensitive: boolean }) | null>(null)
   const [status, setStatus] = useState<"idle" | "loading" | "error">("idle")
   const [error, setError] = useState<string | null>(null)
   const [activeIdx, setActiveIdx] = useState(0)
@@ -36,12 +38,12 @@ export function SearchMode({
 
   const runSearch = useMemo(
     () =>
-      debounce(async (root: string, q: string, hideIgnored: boolean) => {
+      debounce(async (root: string, q: string, hideGitignored: boolean, caseSensitive: boolean) => {
         const token = ++tokenRef.current
         try {
-          const r = await ipc.searchVault(root, q, { hideGitignored: hideIgnored })
+          const r = await ipc.searchVault(root, q, { hideGitignored, caseSensitive })
           if (token !== tokenRef.current) return
-          setResult(r)
+          setResult({ ...r, caseSensitive })
           setStatus("idle")
           setError(null)
           setActiveIdx(0)
@@ -55,6 +57,8 @@ export function SearchMode({
   )
 
   useEffect(() => {
+    const caseChanged = previousCaseSensitive.current !== caseSensitive
+    previousCaseSensitive.current = caseSensitive
     if (!rootPath) return
     const trimmed = query.trim()
     // Bumping the token invalidates any search already awaiting the backend:
@@ -69,12 +73,13 @@ export function SearchMode({
       return
     }
     setStatus("loading")
-    runSearch.call(rootPath, trimmed, hideGitignored)
+    runSearch.call(rootPath, trimmed, hideGitignored, caseSensitive)
+    if (caseChanged) runSearch.flush()
     return () => {
       runSearch.cancel()
       tokenRef.current++
     }
-  }, [query, rootPath, hideGitignored, runSearch])
+  }, [query, rootPath, hideGitignored, caseSensitive, runSearch])
 
   const groups = useMemo<Group[]>(() => {
     if (!result) return []
@@ -120,6 +125,7 @@ export function SearchMode({
       line: hit.line,
       matchText,
       occurrence,
+      ...(result?.caseSensitive ? { caseSensitive: true } : {}),
     })
     setSelected(hit.path)
     void revealPath(hit.path)
@@ -134,12 +140,10 @@ export function SearchMode({
 
   function onKey(e: React.KeyboardEvent<HTMLInputElement>) {
     if (flat.length === 0) return
-    const forward = e.key === "ArrowDown" || (e.key === "Tab" && !e.shiftKey)
-    const backward = e.key === "ArrowUp" || (e.key === "Tab" && e.shiftKey)
-    if (forward) {
+    if (e.key === "ArrowDown") {
       e.preventDefault()
       setActiveIdx((i) => (i + 1) % flat.length)
-    } else if (backward) {
+    } else if (e.key === "ArrowUp") {
       e.preventDefault()
       setActiveIdx((i) => (i - 1 + flat.length) % flat.length)
     } else if (e.key === "Enter") {
@@ -180,6 +184,20 @@ export function SearchMode({
         {status === "loading" && (
           <span className="text-[11px] text-text-subtle">searching…</span>
         )}
+        <button
+          type="button"
+          aria-pressed={caseSensitive}
+          aria-label="Match case"
+          title="Match case"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => setCaseSensitive((current) => !current)}
+          className={
+            "text-[10px] font-mono border rounded px-1.5 py-0.5 " +
+            (caseSensitive ? "bg-accent-soft text-text border-accent/40" : "text-text-subtle border-border hover:text-text")
+          }
+        >
+          Aa
+        </button>
         <kbd className="text-[10px] font-mono text-text-subtle border border-border rounded px-1.5 py-0.5">esc</kbd>
       </div>
 
@@ -233,7 +251,7 @@ export function SearchMode({
       </div>
       <div className="px-4 py-2 text-[11px] text-text-subtle border-t border-border flex items-center gap-3">
         <span>
-          <kbd className="font-mono">↑↓</kbd> / <kbd className="font-mono">Tab</kbd> navigate
+          <kbd className="font-mono">↑↓</kbd> navigate
         </span>
         <span>
           <kbd className="font-mono">Enter</kbd> open

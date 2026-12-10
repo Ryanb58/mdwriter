@@ -21,6 +21,7 @@ describe("ShortcutsModal", () => {
     expect(dlg.getAttribute("aria-modal")).toBe("true")
     expect(dlg.getAttribute("aria-labelledby")).toBeTruthy()
     expect(screen.getByRole("button", { name: "Close" }).getAttribute("type")).toBe("button")
+    expect(screen.getByText("Save now").closest("section")).toHaveTextContent("Editor")
     await act(async () => {
       fireEvent.keyDown(document, { key: "Escape" })
     })

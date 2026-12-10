@@ -99,6 +99,7 @@ export type VaultRevealTarget = {
   line: number
   matchText: string
   occurrence: number
+  caseSensitive?: boolean
 }
 
 export type RawFindTarget = {
@@ -996,7 +997,12 @@ export const useStore = create<AppStore>()(
           // Any prior editor selection refers to the buffer being replaced
           // (file switch or watcher reload), so it can't stay attached to the
           // AI composer — drop it.
-          const next: Partial<AppStore> = { openDoc: doc, editorMode: "block", editorSelection: null }
+          const next: Partial<AppStore> = {
+            openDoc: doc,
+            editorMode: "block",
+            editorSelection: null,
+            headingCommittedPath: null,
+          }
           // Record the open in this vault's recency list (newest first,
           // deduped, capped) so the Recent section and relaunch restore
           // both reflect what the user actually opened.
@@ -1046,6 +1052,7 @@ export const useStore = create<AppStore>()(
           const next: Partial<AppStore> = {
             openDoc: doc,
             docRev: s.docRev + 1,
+            headingCommittedPath: null,
             editorMode,
             loadError: null,
             // Reading the file is itself a resolution: whatever the buffer and

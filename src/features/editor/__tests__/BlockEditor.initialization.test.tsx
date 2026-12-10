@@ -41,6 +41,7 @@ const harness = vi.hoisted(() => {
     replaceBlocks: vi.fn(),
     blocksToMarkdownLossy: vi.fn(),
     isFocused: vi.fn(() => true),
+    getTextCursorPosition: vi.fn(() => undefined as undefined | { block: { id: string } }),
     setTextCursorPosition: vi.fn(),
     focus: vi.fn(),
     onSelectionChange: vi.fn(() => vi.fn()),
@@ -303,6 +304,56 @@ describe("BlockEditor initialization", () => {
     expect(publish).toHaveBeenCalledWith(null)
     view.unmount()
     delete settings.autoRenameFromH1
+  })
+
+  it("flushes the pending export before publishing the heading commit", async () => {
+    const settings = harness.storeState.settings as Record<string, unknown>
+    settings.autoRenameFromH1 = true
+    harness.storeState.openDoc = { path: "/vault/untitled.md" }
+    const order: string[] = []
+    const onChangeMarkdown = vi.fn(() => {
+      order.push("markdown")
+    })
+    try {
+      render(
+        <BlockEditor
+          initialMarkdown="# "
+          onChangeMarkdown={onChangeMarkdown}
+          docKey="/vault/untitled.md#1"
+        />,
+      )
+      await waitFor(() => {
+        expect(harness.editor.replaceBlocks).toHaveBeenCalledTimes(1)
+      })
+      await act(async () => Promise.resolve())
+      onChangeMarkdown.mockClear()
+      order.length = 0
+      harness.storeState.setHeadingCommittedPath.mockClear()
+      harness.storeState.setHeadingCommittedPath.mockImplementation((path: unknown) => {
+        order.push(`commit:${String(path)}`)
+      })
+
+      // The user typed an H1, then pressed Enter: a second block exists and the
+      // cursor sits on it, all within the 200ms export debounce window.
+      harness.editor.document = [
+        { id: "h", type: "heading", props: { level: 1 }, content: [{ type: "text", text: "Plan" }] },
+        { id: "p", type: "paragraph", content: [] },
+      ] as never
+      harness.editor.getTextCursorPosition.mockReturnValue({ block: { id: "p" } })
+      harness.editor.blocksToMarkdownLossy.mockReturnValue("# Plan\n")
+
+      act(() => {
+        void harness.onChange?.()
+      })
+
+      // Synchronously, well before the debounce timer could have fired.
+      expect(order).toEqual(["markdown", "commit:/vault/untitled.md"])
+      expect(onChangeMarkdown).toHaveBeenCalledWith("# Plan\n")
+    } finally {
+      harness.storeState.setHeadingCommittedPath.mockReset()
+      harness.editor.getTextCursorPosition.mockReset()
+      delete settings.autoRenameFromH1
+    }
   })
 
   it("hydrates the note when Strict Mode replays mount effects", async () => {

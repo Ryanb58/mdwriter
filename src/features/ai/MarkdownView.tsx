@@ -3,6 +3,8 @@ import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markd
 import remarkGfm from "remark-gfm"
 import { Check, Copy, ArrowsClockwise, Plus, Eye, FilePlus } from "@phosphor-icons/react"
 import { useStore } from "../../lib/store"
+import { fetchVaultNotes, flattenNotes } from "../../lib/vaultNotes"
+import { decodeTarget, parseWikilink, resolveLinkTarget } from "../../lib/wikilinkResolve"
 import { applyToOpenDoc, type ApplyOp } from "./applyToNote"
 import { DiffModal } from "./DiffModal"
 import { ShikiCode } from "./ShikiCode"
@@ -20,13 +22,13 @@ const COMPONENTS: Components = {
   a: ({ href, children, ...rest }) => {
     const url = href ?? ""
     if (url.startsWith("mdwriter:")) {
-      const target = decodeInternalTarget(url.slice("mdwriter:".length))
+      const target = url.slice("mdwriter:".length)
       return (
         <button
           type="button"
-          onClick={() => openVaultFile(target)}
+          onClick={() => void openVaultFile(target)}
           className="wikilink text-accent hover:bg-accent-soft px-0.5 rounded"
-          title={target}
+          title={decodeTarget(target)}
         >
           {children}
         </button>
@@ -74,41 +76,43 @@ export const MarkdownView = memo(function MarkdownView({ text }: { text: string 
   )
 })
 
-function decodeInternalTarget(encoded: string): string {
-  try {
-    return decodeURIComponent(encoded)
-  } catch {
-    return encoded
-  }
-}
+let latestVaultLink = 0
 
-/**
- * Open a vault file by either a wikilink "Name" or a
- * vault-relative path. Mirrors the resolution rule used in `buildPrompt`:
- * wikilinks resolve to `<root>/<name>.md` from the vault root.
- */
-function openVaultFile(target: string) {
+/** Open a wikilink or a vault-relative path. The sidebar can be partially loaded. */
+async function openVaultFile(target: string) {
   const state = useStore.getState()
   const root = state.rootPath
   if (!root) return
-  const rel = normalizeTarget(target)
+  // Validate the decoded target before either resolving it or building a fallback path.
+  const rel = normalizeTarget(decodeTarget(target))
   if (!rel) return
-  const full = join(root, rel)
-  state.setSelected(full)
+  const request = ++latestVaultLink
+  let note = resolveLinkTarget(target, flattenNotes(state.tree, root))
+  if (!note) {
+    try {
+      const notes = await fetchVaultNotes(root)
+      note = resolveLinkTarget(target, notes)
+    } catch {
+      // Fall back to the expected vault-relative path when enumeration fails.
+    }
+    if (request !== latestVaultLink || useStore.getState().rootPath !== root) return
+  }
+  const full = note?.path ?? join(root, rel)
+  useStore.getState().setSelected(full)
   void revealPath(full)
 }
 
 function normalizeTarget(s: string): string | null {
-  const trimmed = s.trim().replace(/\\/g, "/").replace(/^\/+/, "")
-  if (!trimmed) return null
+  const cleaned = s.trim().replace(/\\/g, "/").replace(/^(?:\/|\.\/)+/, "")
+  if (!cleaned || cleaned.split("/").includes("..")) return null
   // Wikilink case: a bare name gets `.md` appended.
-  if (!/\.[a-z0-9]+$/i.test(trimmed)) return `${trimmed}.md`
-  return trimmed
+  if (!/\.[a-z0-9]+$/i.test(cleaned)) return `${cleaned}.md`
+  return cleaned
 }
 
 function join(root: string, rel: string): string {
   const sep = root.includes("\\") && !root.includes("/") ? "\\" : "/"
-  return root.replace(/[\\/]+$/, "") + sep + rel
+  return root.replace(/[\\/]+$/, "") + sep + rel.replace(/\//g, sep)
 }
 
 /**
@@ -127,8 +131,9 @@ function join(root: string, rel: string): string {
 export function preprocessLinks(input: string): string {
   if (!input) return input
 
-  // Pass 1: replace wikilinks, but skip anything inside fenced/inline code.
-  const wikilink = /\[\[([^\]\n[]+)\]\]/g
+  // Match wikilinks and bare paths in a single pass so alias text is not
+  // subsequently interpreted as another link.
+  const links = /\[\[([^\]\n[]+)\]\]|(^|[\s,(])((?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+\.(?:md|markdown))(?=$|[\s,.;:!?)])/g
   const out: string[] = []
   let cursor = 0
 
@@ -140,21 +145,18 @@ export function preprocessLinks(input: string): string {
     }
     const segment = input.slice(cursor, region.end)
     out.push(
-      segment
-        .replace(wikilink, (full: string, name: string) => {
-          const clean = name.trim()
-          // Whitespace-only targets (`[[   ]]`) shouldn't become empty
-          // markdown links — leave the original run untouched.
-          if (!clean) return full
-          return `[${clean}](mdwriter:${encodeURIComponent(clean)})`
-        })
-        // Bare path-looking tokens — `foo/bar.md`. Skip if already inside a
-        // markdown link (`](...)`) by requiring a leading boundary that isn't
-        // `(` or `]`.
-        .replace(/(^|[\s,(])((?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+\.(?:md|markdown))(?=$|[\s,.;:!?)])/g, (m, lead: string, p: string) => {
-          if (lead === "(") return m
-          return `${lead}[${p}](mdwriter:${encodeURIComponent(p)})`
-        }),
+      segment.replace(links, (full: string, inner: string | undefined, lead: string, path: string) => {
+        if (inner !== undefined) {
+          const { target, alias } = parseWikilink(inner)
+          if (!target) return full
+          const label = (alias ?? target).replace(/[\\*_~<&]/g, "\\$&")
+          const encoded = encodeURIComponent(target).replace(/\(/g, "%28").replace(/\)/g, "%29")
+          return `[${label}](mdwriter:${encoded})`
+        }
+        // Skip bare paths that are already inside a markdown link destination.
+        if (lead === "(") return full
+        return `${lead}[${path}](mdwriter:${encodeURIComponent(path)})`
+      }),
     )
     cursor = region.end
   }

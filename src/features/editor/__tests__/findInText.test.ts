@@ -38,6 +38,11 @@ describe("findRanges", () => {
     ])
   })
 
+  it("skips a different case when matching case-sensitively", () => {
+    expect(findRanges("foo Foo", "Foo", { caseSensitive: true })).toEqual([{ from: 4, to: 7 }])
+    expect(findOccurrences("foo Foo", "Foo", { caseSensitive: true })).toEqual([4])
+  })
+
   it("uses the same non-overlapping semantics as findOccurrences", () => {
     expect(findRanges("aaaa", "aa")).toEqual([
       { from: 0, to: 2 },

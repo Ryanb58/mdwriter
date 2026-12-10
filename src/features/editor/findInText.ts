@@ -1,19 +1,25 @@
-/** Pure helpers for case-insensitive, non-overlapping in-note Find. */
+/** Pure helpers for non-overlapping in-note Find. */
+
+export type TextMatchOptions = { caseSensitive?: boolean }
 
 /**
- * Start offsets of every case-insensitive, non-overlapping occurrence of
- * `query` in `text`, in document order. Empty query → no matches.
+ * Start offsets of every non-overlapping occurrence of `query` in `text`,
+ * in document order. Matching is case-insensitive by default.
  */
-export function findOccurrences(text: string, query: string): number[] {
-  return findRanges(text, query).map((range) => range.from)
+export function findOccurrences(text: string, query: string, options?: TextMatchOptions): number[] {
+  return findRanges(text, query, options).map((range) => range.from)
 }
 
 /** Exact source ranges for raw-mode Find. */
-export function findRanges(text: string, query: string): Array<{ from: number; to: number }> {
+export function findRanges(
+  text: string,
+  query: string,
+  { caseSensitive = false }: TextMatchOptions = {},
+): Array<{ from: number; to: number }> {
   if (!query) return []
 
-  const foldedText = text.toLowerCase()
-  const foldedQuery = query.toLowerCase()
+  const foldedText = caseSensitive ? text : text.toLowerCase()
+  const foldedQuery = caseSensitive ? query : query.toLowerCase()
   const offsetMap = foldedText.length === text.length
     ? null
     : buildFoldedOffsetMap(text)

@@ -6,10 +6,13 @@
 
 export type ToastKind = "error" | "info"
 
+export type ToastAction = { label: string; onClick: () => void | Promise<void> }
+
 export type Toast = {
   id: number
   message: string
   kind: ToastKind
+  action?: ToastAction
 }
 
 const DEFAULT_DURATION_MS = 4000
@@ -33,10 +36,12 @@ function emit() {
  */
 export function showToast(
   message: string,
-  opts?: { kind?: ToastKind; duration?: number },
+  opts?: { kind?: ToastKind; duration?: number; action?: ToastAction },
 ): number {
   const id = nextId++
-  toasts = [...toasts, { id, message, kind: opts?.kind ?? "info" }]
+  const toast: Toast = { id, message, kind: opts?.kind ?? "info" }
+  if (opts?.action) toast.action = opts.action
+  toasts = [...toasts, toast]
   const duration = opts?.duration ?? DEFAULT_DURATION_MS
   timers.set(id, {
     handle: setTimeout(() => dismissToast(id), duration),

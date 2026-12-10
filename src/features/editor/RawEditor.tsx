@@ -374,7 +374,11 @@ function usePendingScroll(viewRef: React.RefObject<EditorView | null>) {
         applyRawFindHighlight(view, null)
         activeRequest.current = null
       }
-      const pos = scrollViewToMatch(view, pending.matchText, pending.occurrence, pending.line)
+      const pos = pending.caseSensitive === undefined
+        ? scrollViewToMatch(view, pending.matchText, pending.occurrence, pending.line)
+        : scrollViewToMatch(view, pending.matchText, pending.occurrence, pending.line, {
+            caseSensitive: pending.caseSensitive,
+          })
       if (pos) {
         requestAnimationFrame(() => {
           const v = viewRef.current

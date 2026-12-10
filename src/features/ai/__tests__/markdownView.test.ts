@@ -8,6 +8,12 @@ describe("preprocessLinks", () => {
     )
   })
 
+  it("uses the alias as the label and encodes only the target", () => {
+    expect(preprocessLinks("[[Target|Alias]] and [[sub/Other.md|Read notes/foo.md, too]]")).toBe(
+      "[Alias](mdwriter:Target) and [Read notes/foo.md, too](mdwriter:sub%2FOther)",
+    )
+  })
+
   it("links bare vault-relative markdown paths", () => {
     expect(preprocessLinks("open notes/foo.md please")).toBe(
       "open [notes/foo.md](mdwriter:notes%2Ffoo.md) please",
@@ -20,16 +26,16 @@ describe("preprocessLinks", () => {
   })
 
   it("does not touch wikilinks inside fenced code blocks", () => {
-    const src = "before\n```\n[[Skip]]\n```\nafter [[Take]]"
+    const src = "before\n```\n[[Skip|Alias]]\n```\nafter [[Take]]"
     const out = preprocessLinks(src)
-    expect(out).toContain("[[Skip]]")
+    expect(out).toContain("[[Skip|Alias]]")
     expect(out).toContain("[Take](mdwriter:Take)")
   })
 
   it("does not touch wikilinks inside inline code", () => {
-    const src = "use `[[Foo]]` to link but [[Bar]] is real"
+    const src = "use `[[Foo|Alias]]` to link but [[Bar]] is real"
     const out = preprocessLinks(src)
-    expect(out).toContain("`[[Foo]]`")
+    expect(out).toContain("`[[Foo|Alias]]`")
     expect(out).toContain("[Bar](mdwriter:Bar)")
   })
 

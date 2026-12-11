@@ -37,6 +37,7 @@
         "base-uri": "'self'",
         "frame-ancestors": "'none'"
       },
+      "dangerousDisableAssetCspModification": ["style-src"],
       "assetProtocol": {
         "enable": true,
         "scope": ["**"]

@@ -398,8 +398,10 @@ html[data-theme="dark"] .prosemark-editor .cm-editor .cm-content {
    injecting these rules at runtime via style-mod. In production WebKit builds
    (Tauri's WKWebView) that injection doesn't win the cascade, so .cm-scroller
    never becomes a flex row — the gutter and content stack and the numbers drop
-   ~88px below their lines. (Dev injects all CSS synchronously, so it only
-   reproduces in prod.) Pin the layout-critical subset of @codemirror/view's
+   ~88px below their lines. (Root cause: Tauri's prod CSP nonce on style-src
+   voided 'unsafe-inline', blocking style-mod's <style> tags; fixed via
+   `dangerousDisableAssetCspModification: ["style-src"]` in tauri.conf.json.
+   Kept as a belt-and-braces fallback.) Pin the layout-critical subset of @codemirror/view's
    baseTheme here, in a stylesheet that always loads, so raw mode aligns
    regardless. Values mirror that baseTheme — keep them in sync on CM upgrades. */
 .cm-editor { display: flex !important; flex-direction: column !important; }

@@ -1,6 +1,5 @@
 import { useStore } from "../../lib/store"
 import { getBody, setBody } from "../../lib/doc"
-import { flushPendingBlockExports } from "../editor/blockEditorHydration"
 
 export type ApplyOp =
   | { kind: "replace-selection"; markdown: string }
@@ -24,10 +23,6 @@ export type ApplyResult =
  * not good enough.
  */
 export function applyToOpenDoc(op: ApplyOp): ApplyResult {
-  // The block editor debounces its markdown export (1B2). Emit it before
-  // reading `doc.text`: the docRev bump below retires that editor, and its
-  // late export is then dropped — taking the last keystrokes with it.
-  flushPendingBlockExports()
   const state = useStore.getState()
   const doc = state.openDoc
   if (!doc) return { ok: false, reason: "No document is open." }

@@ -27,9 +27,9 @@ describe("FindBar while closed (1B6)", () => {
     vi.useRealTimers()
   })
 
-  it("runs no match computation for edits after Find was used and closed", () => {
-    useStore.getState().openAnalyzedDocument("/vault/raw.md", "one two", "disk")
-    useStore.setState({ editorMode: "raw" })
+  it.each(["raw", "block"] as const)("stops computing matches after closing Find in %s mode", (mode) => {
+    useStore.getState().openAnalyzedDocument("/vault/note.md", "one two", "disk")
+    useStore.setState({ editorMode: mode })
     render(<FindBar />)
 
     fireEvent.keyDown(document, { key: "f", ctrlKey: true })

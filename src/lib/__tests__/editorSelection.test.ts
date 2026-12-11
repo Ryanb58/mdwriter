@@ -18,7 +18,7 @@ function makeDoc(path: string) {
     text,
     dirty: false,
     savedAt: null,
-    ...analyzeDocument(path, text),
+    ...analyzeDocument(text),
     saveStatus: "clean" as const,
     saveError: null,
     diskDigest: null,

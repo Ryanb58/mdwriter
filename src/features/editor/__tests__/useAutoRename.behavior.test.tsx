@@ -34,7 +34,7 @@ function setDoc(d: Partial<OpenDoc> & { path: string }) {
       dirty: false,
       savedAt: 1,
       text,
-      ...analyzeDocument(d.path, text),
+      ...analyzeDocument(text),
       saveStatus: "clean",
       saveError: null,
       diskDigest: null,

@@ -5,7 +5,6 @@ import {
   flushOpenDocSave,
 } from "../../lib/writeDoc"
 import { ipc } from "../../lib/ipc"
-import { flushPendingBlockExports } from "./blockEditorHydration"
 
 export function useAutoSave() {
   const doc = useStore((s) => s.openDoc)
@@ -30,11 +29,10 @@ export function useAutoSave() {
     function onKeyDown(e: KeyboardEvent) {
       if (e.defaultPrevented || document.querySelector('[aria-modal="true"]')) return
       if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey || (e.key !== "s" && e.key !== "S")) return
-      if (!useStore.getState().openDoc) return
-      e.preventDefault()
-      flushPendingBlockExports()
       const current = useStore.getState().openDoc
-      if (current) void flushOpenDocSave(current.path).catch(() => {})
+      if (!current) return
+      e.preventDefault()
+      void flushOpenDocSave(current.path).catch(() => {})
     }
 
     document.addEventListener("keydown", onKeyDown)
@@ -54,10 +52,6 @@ export function useAutoSave() {
         const window = getCurrentWindow()
         const stop = await window.onCloseRequested(async (event) => {
           event.preventDefault()
-          // Cmd+W / the native close button arrive here without a blur, so
-          // the block editor's 200ms-debounced export may still hold the last
-          // keystrokes. Emit it synchronously before the save flush snapshots.
-          flushPendingBlockExports()
           try {
             await flushOpenDocSave()
             // Rust finishes the close: it destroys this window (which is what

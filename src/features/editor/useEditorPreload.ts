@@ -7,7 +7,7 @@ export type EditorPreloaders = {
 }
 
 const defaultPreloaders: EditorPreloaders = {
-  block: () => import("./BlockEditor"),
+  block: () => import("./ProsemarkEditor"),
   raw: () => import("./RawEditor"),
 }
 
@@ -18,8 +18,7 @@ const defaultPreloaders: EditorPreloaders = {
  * - Nothing loads while there's no vault (empty state / picker) or while
  *   startup restore is still deciding — those screens never show an editor.
  * - Once a vault is open, the *preferred* editor is imported when the
- *   browser is idle: RawEditor (CodeMirror) for raw users, BlockEditor
- *   (BlockNote + Shiki core) otherwise.
+ *   browser is idle: RawEditor for raw users, ProsemarkEditor otherwise.
  *
  * `import()` is memoised by the module loader, so re-running is free.
  */

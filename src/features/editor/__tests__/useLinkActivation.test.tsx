@@ -43,7 +43,6 @@ function Host() {
   return (
     <div
       ref={ref}
-      className="ProseMirror"
       data-testid="host"
       contentEditable
       suppressContentEditableWarning
@@ -150,7 +149,7 @@ describe("useLinkActivation", () => {
     Reflect.deleteProperty(window.navigator, "platform")
   })
 
-  it("keeps a bare BlockNote wikilink click as an editing gesture without moving the caret", () => {
+  it("keeps a bare wikilink click inside contenteditable as an editing gesture", () => {
     const { getByText } = render(<Host />)
     const link = getByText("3LoM")
     const caret = placeCaret(link, 2)

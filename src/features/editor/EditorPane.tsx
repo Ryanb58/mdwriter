@@ -10,26 +10,23 @@ import { revealPath, loadDirectory } from "../tree/treeLoader"
 import { findNode } from "../tree/findNode"
 import { errorText, showToast } from "../../lib/toast"
 import { buildBreadcrumbTrail, type BreadcrumbFolder } from "./breadcrumbTrail"
-import { countWords, findFrontmatterEnd, getBody, setBody } from "../../lib/doc"
+import { countWords, findFrontmatterEnd, setBody } from "../../lib/doc"
 import { TextAa, Code, NotePencil, FolderOpen, MagnifyingGlass, ArrowsClockwise } from "@phosphor-icons/react"
 import { openPalette } from "../palette/openPalette"
 import { createNewFile } from "../tree/useTreeActions"
 import { targetParentDir } from "../tree/targetDir"
 import { FindBar } from "./FindBar"
-import { MarkdownCompatibilityBanner, notifyBlockViewBlocked } from "./MarkdownCompatibilityBanner"
 import { DocumentLoadState } from "./DocumentLoadState"
-import { documentRenderKey } from "./documentRenderKey"
 
-// The block editor pulls in BlockNote + ProseMirror (its own vendor chunks),
-// and the raw editor pulls in CodeMirror. Both load lazily so they stay out
-// of the first-paint critical path. `useEditorPreload` (called from App)
+// Both CodeMirror-based editors load lazily so they stay out of the
+// first-paint critical path. `useEditorPreload` (called from App)
 // warms the *preferred* editor's chunk when the browser is idle once a vault
 // is open; the other editor still loads on demand when the user switches.
 //
 // Memoized (1B5): the editors only need to re-render when their own props
 // change, not whenever the pane does. Their callbacks below are stable.
-const BlockEditor = lazy(() =>
-  import("./BlockEditor").then((m) => ({ default: memo(m.BlockEditor) })),
+const ProsemarkEditor = lazy(() =>
+  import("./ProsemarkEditor").then((m) => ({ default: memo(m.ProsemarkEditor) })),
 )
 
 const RawEditor = lazy(() =>
@@ -68,9 +65,7 @@ export function EditorPane() {
   // Switch to a target mode without toggling. Both modes are pure views
   // over the same `doc.text` — toggling is just a renderer swap, no
   // parse/serialize round-trip happens here.
-  function setBlock() {
-    if (requestMode("block") === "blocked") notifyBlockViewBlocked()
-  }
+  function setBlock() { requestMode("block") }
   function setRaw() { requestMode("raw") }
 
   return (
@@ -86,7 +81,6 @@ export function EditorPane() {
           <ModeSegmented mode={editorView} onBlock={setBlock} onRaw={setRaw} />
         </div>
       </div>
-      <MarkdownCompatibilityBanner />
       <div
         className={[
           // `relative` anchors the absolutely-positioned find bar (⌘F).
@@ -101,7 +95,7 @@ export function EditorPane() {
           // Empty fallback (not a spinner): the chunk is usually warm by the
           // time a doc opens, so any flash would just be visual noise.
           <Suspense fallback={<div className="h-full" />}>
-            <BlockEditorHost key={docRev} docRev={docRev} />
+            <ProsemarkEditorHost docRev={docRev} />
           </Suspense>
         ) : (
           <Suspense fallback={<div className="p-4 text-text-subtle text-sm">Loading raw editor…</div>}>
@@ -128,44 +122,27 @@ function WordCount() {
   return <span className="text-[11px] text-text-subtle">{words} words</span>
 }
 
-/**
- * Feeds the block editor. `initialMarkdown` only matters when the editor
- * (re)initializes — BlockEditor ignores later changes for the same `docKey` —
- * so the body this editor itself just emitted is not passed back down. That
- * keeps the memoized editor's props stable while typing; any *other* change
- * to the body (an external write that did not bump `docRev`) still flows
- * through exactly as before.
- */
-function BlockEditorHost({ docRev }: { docRev: number }) {
+/** Feeds ProseMark the Markdown body and preserves the frontmatter on edits. */
+function ProsemarkEditorHost({ docRev }: { docRev: number }) {
   const text = useStore((s) => s.openDoc?.text ?? "")
-  const body = getBody(text)
-  const emitted = useRef<string | null>(null)
-  const shown = useRef(body)
-  if (body !== shown.current && body !== emitted.current) shown.current = body
+  const fmEnd = findFrontmatterEnd(text)
+  const body = text.slice(fmEnd)
+  const frontmatterLines = text.slice(0, fmEnd).split("\n").length - 1
 
-  const onChangeMarkdown = useCallback((next: string) => {
+  const onChange = useCallback((nextBody: string) => {
     const state = useStore.getState()
     const cur = state.openDoc
-    // BlockNote's markdown export is asynchronous. If this editor
-    // was replaced while it awaited serialization, its result
-    // belongs to the previous buffer and must not touch the newly
-    // opened note. Renames intentionally keep the same revision.
     if (!cur || state.docRev !== docRev) return
-    // Idempotent emit guard: BlockNote re-fires onChange after
-    // its own renders even when the resulting markdown is
-    // byte-identical. Suppress the patch entirely so we don't
-    // mark the doc dirty and trigger a no-op save loop.
-    if (getBody(cur.text) === next) return
-    emitted.current = next
-    state.editOpenDoc(setBody(cur.text, next))
+    const next = setBody(cur.text, nextBody)
+    if (next !== cur.text) state.editOpenDoc(next)
   }, [docRev])
 
-  const docKey = useMemo(() => documentRenderKey(docRev), [docRev])
   return (
-    <BlockEditor
-      docKey={docKey}
-      initialMarkdown={shown.current}
-      onChangeMarkdown={onChangeMarkdown}
+    <ProsemarkEditor
+      value={body}
+      onChange={onChange}
+      docRev={docRev}
+      frontmatterLines={frontmatterLines}
     />
   )
 }

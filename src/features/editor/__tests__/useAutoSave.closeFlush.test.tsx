@@ -3,10 +3,8 @@ import { act, renderHook, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 // Window close (Cmd+W → predefined `close_window` menu item, or the native
-// close button) reaches the webview as `onCloseRequested`, with no blur. The
-// block editor's debounced export may still hold the last keystrokes. This
-// drives the real save coordinator end to end: close → export flush → write
-// of the final text → backend close.
+// close button) reaches the webview as `onCloseRequested`, with no blur.
+// The save coordinator writes the final text before the backend closes.
 
 type CloseEvent = { preventDefault(): void }
 type CloseHandler = (event: CloseEvent) => Promise<void> | void
@@ -35,14 +33,11 @@ vi.mock("@tauri-apps/api/window", () => ({
 import { ipc } from "../../../lib/ipc"
 import { useStore } from "../../../lib/store"
 import { resetSaveCoordinatorForTests } from "../../../lib/writeDoc"
-import { registerPendingExportFlush } from "../blockEditorHydration"
 import { useAutoSave } from "../useAutoSave"
 
 const PATH = "/vault/note.md"
 
-describe("window close flushes the debounced block export", () => {
-  let unregister: (() => void) | null = null
-
+describe("window close flushes the queued save", () => {
   beforeEach(() => {
     resetSaveCoordinatorForTests()
     harness.order = []
@@ -62,25 +57,18 @@ describe("window close flushes the debounced block export", () => {
   })
 
   afterEach(() => {
-    unregister?.()
-    unregister = null
     resetSaveCoordinatorForTests()
     vi.restoreAllMocks()
   })
 
-  it("writes keystrokes still inside the 200ms export debounce before closing", async () => {
+  it("writes the latest edit before closing even if autosave has not run", async () => {
     renderHook(() => useAutoSave())
     await waitFor(() => expect(harness.closeHandler).not.toBeNull())
 
-    // The user typed; BlockEditor's export has not fired yet, so the store is
-    // still clean and holds the old text.
-    let pending = true
-    unregister = registerPendingExportFlush(() => {
-      if (!pending) return
-      pending = false
+    act(() => {
       useStore.getState().editOpenDoc("initial plus the last keystrokes")
     })
-    expect(useStore.getState().openDoc?.dirty).toBe(false)
+    expect(harness.writeFile).not.toHaveBeenCalled()
 
     const preventDefault = vi.fn()
     await act(async () => {

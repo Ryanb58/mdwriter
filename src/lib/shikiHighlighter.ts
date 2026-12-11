@@ -8,13 +8,12 @@ import type {
 } from "@shikijs/core"
 
 /**
- * One lazily-built Shiki highlighter shared by the BlockNote code block and
- * the assistant chat renderer.
+ * One lazily-built Shiki highlighter used by the assistant chat renderer
+ * (`features/ai/ShikiCode.tsx`).
  *
- * Why not `@blocknote/code-block`'s `codeBlockOptions`: its highlighter is
- * fine, but every grammar must stay behind its own `import()` so Rollup
- * emits one chunk per language. Owning the registry here means the editor,
- * the chat panel, and the Vite chunk config all agree on that.
+ * Every grammar must stay behind its own `import()` so Rollup emits one chunk
+ * per language. Owning the registry here means the chat panel and the Vite
+ * chunk config agree on that.
  *
  * - Engine: the JavaScript *raw* engine — `@shikijs/langs-precompiled` ships
  *   grammars whose regexes are already compiled to native JS RegExp, so no
@@ -81,9 +80,8 @@ const LANGUAGE_LOADERS: Record<string, LangLoader> = {
 }
 
 /**
- * Languages offered in the BlockNote code-block language picker. Same set
- * (and display names / aliases) `@blocknote/code-block` shipped, so existing
- * notes keep their language labels. `text` is plain and has no grammar.
+ * Languages the highlighter can resolve, with display names and aliases.
+ * `text` is plain and has no grammar.
  */
 export const SUPPORTED_CODE_LANGUAGES: Record<string, { name: string; aliases?: string[] }> = {
   text: { name: "Plain Text", aliases: ["text", "txt", "plain"] },
@@ -158,7 +156,7 @@ export const SHIKI_DARK_THEME = "github-dark"
  * Lines at least this long are emitted as one uncoloured token instead of
  * being tokenized. Shiki's grammars are roughly quadratic in line length (an
  * unbroken 10,000-char line took ~7 s on the main thread), and every caller,
- * including BlockNote code blocks, goes through `codeToTokens` below.
+ * including assistant chat code blocks, goes through `codeToTokens` below.
  */
 export const SHIKI_MAX_LINE_LENGTH = 1_500
 export const SHIKI_LIGHT_THEME = "github-light"
@@ -220,7 +218,7 @@ const TOTAL_BUDGET: TokenizeBudget = { maxChars: SHIKI_MAX_TOTAL_CHARS }
 
 /**
  * A HighlighterCore whose `loadLanguage` also accepts language *names*
- * (BlockNote's lazy plugin calls `loadLanguage("python")`), and which treats
+ * (callers may pass `loadLanguage("python")`), and which treats
  * languages that failed to load as plain text instead of throwing.
  */
 export type AppHighlighter = HighlighterCore & {
@@ -314,9 +312,9 @@ async function createAppHighlighter(): Promise<AppHighlighter> {
         else await core.loadLanguage(l)
       }
     },
-    // BlockNote's lazy plugin re-calls loadLanguage until the language shows
-    // up here. Report failed grammars as "loaded" so it stops retrying, and
-    // map them to plain text in the tokenizers below.
+    // Callers may re-call loadLanguage until the language shows up here.
+    // Report failed grammars as "loaded" so they stop retrying, and map
+    // them to plain text in the tokenizers below.
     getLoadedLanguages: () => [...core.getLoadedLanguages(), ...failed],
     codeToTokens: ((code: string, opts: Parameters<HighlighterCore["codeToTokens"]>[1]) =>
       // Over the whole-block budget: Shiki's plain-text path (one token per

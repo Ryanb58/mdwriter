@@ -29,7 +29,6 @@ describe("Properties type stability (4.C2)", () => {
       openDoc: null,
       editorMode: "block",
       preferredEditorMode: "block",
-      blockModeOverrides: {},
       loadError: null,
     })
   })

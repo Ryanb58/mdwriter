@@ -4,7 +4,6 @@ import { useStore } from "../../lib/store"
 import { flushOpenDocSave } from "../../lib/writeDoc"
 import { errorText } from "../../lib/toast"
 import { findNode } from "../tree/findNode"
-import { flushPendingBlockExports } from "./blockEditorHydration"
 
 export function useOpenFile() {
   const selectedPath = useStore((s) => s.selectedPath)
@@ -59,20 +58,15 @@ export function useOpenFile() {
       })
     }
 
-    // Before the buffer is replaced (or closed) after an await, the user may
-    // have typed into the old note — focus can stay in the block editor, e.g.
-    // after a wikilink click. Pull any debounced block export into the store
-    // FIRST (once the buffer is swapped, EditorPane's docRev guard drops it),
-    // then decide on FRESH state and save those bytes while the old path is
-    // still current. Repeat while each save's await lets newer keystrokes in;
-    // stop if a save leaves the same text dirty (nothing more to do here).
+    // The old note remains editable while navigation awaits a read or save.
+    // Check the live buffer before replacing or closing it, and repeat if
+    // newer edits arrive during the save.
     // Returns false when navigation must stop (cancelled, superseded, the
     // target is already open, or the save failed and selection was restored).
     let lastFlushedText: string | null = null
     const saveLatestSource = async (): Promise<boolean> => {
       while (true) {
         if (cancelled || useStore.getState().selectedPath !== selectedPath) return false
-        flushPendingBlockExports()
         const current = useStore.getState().openDoc
         if (selectedPath && current?.path === selectedPath) return false
         if (!current?.dirty || current.text === lastFlushedText) return true
@@ -93,9 +87,6 @@ export function useOpenFile() {
           // Await the coordinator before crossing the read boundary. This
           // serializes the old document's bytes ahead of any replacement and
           // prevents a later path from replacing its single queued snapshot.
-          // (flushOpenDocSave also drains pending block exports; doing it here
-          // keeps that guarantee local to the navigation decision.)
-          flushPendingBlockExports()
           lastFlushedText = useStore.getState().openDoc?.text ?? null
           await flushOpenDocSave(sourcePath)
           // A concurrent rename can move the buffer while this navigation is

@@ -10,7 +10,7 @@ export function findOccurrences(text: string, query: string, options?: TextMatch
   return findRanges(text, query, options).map((range) => range.from)
 }
 
-/** Exact source ranges for raw-mode Find. */
+/** Exact source ranges for in-note Find. */
 export function findRanges(
   text: string,
   query: string,

@@ -26,7 +26,7 @@ export function useTheme() {
 }
 
 /**
- * Resolved theme for components that need to know the actual mode (e.g. BlockNote).
+ * Resolved theme for components that need the actual light or dark mode.
  */
 export function useResolvedTheme(): "light" | "dark" {
   const theme = useStore((s) => s.settings.theme)

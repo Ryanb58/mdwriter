@@ -3,11 +3,9 @@ import { create } from "zustand"
 /**
  * Session-only in-note Find state shared by FindBar and the editors.
  *
- * `open` lets BlockEditor publish its rendered-text index only while Find is
- * visible (1B6). `lastTarget` records whether the most recent exact Find
+ * `lastTarget` records whether the most recent exact Find
  * target came from explicit navigation (scroll) or from a geometry refresh
- * after a document edit (no scroll, 4.C3). It lives here rather than on
- * `PendingScroll` so the store's target shape stays unchanged.
+ * after a document edit (no scroll, 4.C3).
  */
 type FindState = {
   open: boolean

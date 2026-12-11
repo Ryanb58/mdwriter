@@ -14,7 +14,7 @@ import {
 
 /**
  * Syntax-highlight an assistant code block with the same lazily-loaded Shiki
- * instance the block editor uses (no second highlighter stack).
+ * instance across chat messages.
  *
  * - Only fenced blocks with an explicit, known language are highlighted —
  *   no auto-detection.

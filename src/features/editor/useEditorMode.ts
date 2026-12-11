@@ -1,6 +1,5 @@
 import { useCallback, useEffect } from "react"
 import { useStore, type EditorMode } from "../../lib/store"
-import { notifyBlockViewBlocked } from "./MarkdownCompatibilityBanner"
 
 export function useEditorMode() {
   const mode = useStore((s) => s.editorMode)
@@ -12,17 +11,14 @@ export function useEditorMode() {
   // renderer swap, no parse/serialize round-trip.
   const requestMode = useCallback((nextMode: EditorMode) => {
     const doc = useStore.getState().openDoc
-    if (!doc) return "changed" as const
-    return requestEditorMode(nextMode)
+    if (doc) requestEditorMode(nextMode)
   }, [requestEditorMode])
 
   const toggle = useCallback(() => {
     const state = useStore.getState()
-    if (!state.openDoc) return "changed" as const
+    if (!state.openDoc) return
     const next = state.editorMode === "block" ? "raw" : "block"
-    const result = requestEditorMode(next)
-    if (next === "block" && result === "blocked") notifyBlockViewBlocked()
-    return result
+    requestEditorMode(next)
   }, [requestEditorMode])
 
   useEffect(() => {

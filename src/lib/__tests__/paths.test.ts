@@ -110,10 +110,4 @@ describe("store path remaps use the shared remapPath", () => {
     useStore.getState().removePinnedUnder(["/v/gone/"])
     expect(useStore.getState().pinnedPaths).toEqual(["/v/keep.md"])
   })
-
-  it("remapBlockModeOverride follows a folder rename", () => {
-    useStore.setState({ blockModeOverrides: { "/v/old/a.md": "fp" } })
-    useStore.getState().remapBlockModeOverride("/v/old/", "/v/new")
-    expect(useStore.getState().blockModeOverrides).toEqual({ "/v/new/a.md": "fp" })
-  })
 })

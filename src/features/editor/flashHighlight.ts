@@ -1,9 +1,8 @@
-// Overlay sized to the target's bounding rect. Inline styles on the target
-// itself are invisible in BlockNote's tree (descendants paint over the
-// parent), so we draw a sibling overlay instead of touching editor DOM.
+// Draw an overlay sized to the target's bounding rect without changing
+// the target's styles.
 //
 // The overlay lives inside the target's nearest positioned scroll container
-// (the CodeMirror scroller / the BlockNote host), in that container's content
+// (usually the CodeMirror scroller), in that container's content
 // coordinates, so it scrolls with the text it marks instead of floating at a
 // fixed viewport spot while the user scrolls (5.3-h). Only when there is no
 // such container does it fall back to <body>. Colors + animation come from

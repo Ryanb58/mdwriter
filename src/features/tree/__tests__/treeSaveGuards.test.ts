@@ -73,7 +73,6 @@ describe("tree path-operation save guards", () => {
       selectedPaths: new Set(),
       expandedFolders: new Set(),
       pinnedPaths: [],
-      blockModeOverrides: {},
       pendingScroll: null,
       pendingCursorAtEnd: null,
       headingCommittedPath: null,

@@ -81,7 +81,7 @@ function deps() {
   }
 }
 
-describe("openFolder flushes pending block exports before deciding the doc is clean", () => {
+describe("openFolder saves edits under the old vault scope", () => {
   beforeEach(() => {
     harness.listTree.mockReset()
     harness.listTree.mockImplementation(async (listedPath: string) =>
@@ -123,9 +123,7 @@ describe("openFolder flushes pending block exports before deciding the doc is cl
       expandedFolders: new Set(["/old"]),
       openDoc: null,
       loadError: null,
-      blockModeOverrides: { "/old/draft.md": "fingerprint" },
       pendingScroll: null,
-      blockTextIndex: null,
       pendingCursorAtEnd: null,
       headingCommittedPath: null,
       editorSelection: null,
@@ -135,56 +133,37 @@ describe("openFolder flushes pending block exports before deciding the doc is cl
       },
     })
     useStore.getState().openAnalyzedDocument("/old/draft.md", "draft", "disk")
-    useStore.setState({
-      blockTextIndex: {
-        path: "/old/draft.md",
-        docKey: "/old/draft.md#1",
-        blocks: [],
-      },
-    })
   })
 
-  it("keystrokes pending in the block export (store clean) are written with the old scope re-established", async () => {
-    const { registerPendingExportFlush, flushPendingBlockExports } = await import("../../editor/blockEditorHydration")
+  it("writes edits made during watcher shutdown after re-establishing the old scope", async () => {
     let activeVault: string | null = "/old"
     harness.listTree.mockImplementation(async (p: string) => { activeVault = p; return p === "/old" ? oldTree : newTree })
-    let unregister: (() => void) | null = null
     harness.stopWatcher.mockImplementation(async () => {
       activeVault = null
-      // user typed during the async switch; the export is still debounced
-      unregister = registerPendingExportFlush(() => {
-        useStore.getState().patchOpenDoc({ text: "draft + typed", dirty: true, saveStatus: "dirty" } as never)
-        unregister?.()
-      })
+      useStore.getState().editOpenDoc("draft + typed")
     })
     const scopeAtWrite: (string | null)[] = []
     harness.flush.mockImplementation(async () => {
-      flushPendingBlockExports() // what the real guard.flush does (captureCurrent)
       if (useStore.getState().openDoc?.dirty) {
         scopeAtWrite.push(activeVault)
-        useStore.getState().patchOpenDoc({ dirty: false, saveStatus: "clean" } as never)
+        useStore.getState().patchOpenDoc({ dirty: false, saveStatus: "clean" })
       }
     })
-    await openFolder("/new", deps()).catch(() => {})
+    await openFolder("/new", deps())
     expect(scopeAtWrite).toEqual(["/old"])
     expect(useStore.getState().rootPath).toBe("/new")
   })
 
   it("a doc already dirty is written before stopWatcher clears the old scope", async () => {
-    const { registerPendingExportFlush } = await import("../../editor/blockEditorHydration")
     let activeVault: string | null = "/old"
     harness.listTree.mockImplementation(async (p: string) => { activeVault = p; return p === "/old" ? oldTree : newTree })
     harness.stopWatcher.mockImplementation(async () => { activeVault = null })
-    // Keystrokes still debounced in the block export when the switch starts.
-    const unregister = registerPendingExportFlush(() => {
-      useStore.getState().patchOpenDoc({ text: "draft + typed", dirty: true, saveStatus: "dirty" } as never)
-      unregister()
-    })
+    useStore.getState().editOpenDoc("draft + typed")
     const scopeAtWrite: (string | null)[] = []
     harness.flush.mockImplementation(async () => {
       if (useStore.getState().openDoc?.dirty) {
         scopeAtWrite.push(activeVault)
-        useStore.getState().patchOpenDoc({ dirty: false, saveStatus: "clean" } as never)
+        useStore.getState().patchOpenDoc({ dirty: false, saveStatus: "clean" })
       }
     })
     await openFolder("/new", deps())

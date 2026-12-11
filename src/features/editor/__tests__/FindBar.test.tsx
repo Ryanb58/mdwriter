@@ -2,7 +2,6 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { useStore } from "../../../lib/store"
-import { documentRenderKey } from "../documentRenderKey"
 import { FindBar } from "../FindBar"
 import { findTargetShouldScroll, useFindState } from "../findState"
 
@@ -26,7 +25,6 @@ describe("FindBar exact editor targets", () => {
       editorMode: "raw",
       preferredEditorMode: "raw",
       pendingScroll: null,
-      blockTextIndex: null,
     })
   })
 
@@ -61,7 +59,7 @@ describe("FindBar exact editor targets", () => {
 
     const firstRequest = useStore.getState().pendingScroll
     const firstRequestId =
-      firstRequest?.kind === "find-raw" || firstRequest?.kind === "find-block"
+      firstRequest?.kind === "find-raw"
         ? firstRequest.requestId
         : -1
     fireEvent.keyDown(input, { key: "Enter" })
@@ -142,69 +140,35 @@ describe("FindBar exact editor targets", () => {
     })
   })
 
-  it("uses only the active rendered BlockNote index", () => {
+  it("searches the Markdown body in block mode and includes frontmatter in raw mode", () => {
+    const frontmatter = "---\ntitle: Match\n---\n\n"
     useStore.getState().openAnalyzedDocument(
       "/vault/block.md",
-      "See [Visible label](hidden-destination) and [[Hidden target|Alias]].",
+      `${frontmatter}See **Match**`,
       "disk",
     )
-    const state = useStore.getState()
     useStore.setState({ editorMode: "block" })
-    state.setBlockTextIndex({
-      path: "/vault/block.md",
-      docKey: documentRenderKey(state.docRev),
-      blocks: [{ blockId: "links", text: "See Visible label and Alias." }],
-    })
     render(<FindBar />)
 
-    const input = openFind()
-    fireEvent.change(input, { target: { value: "hidden" } })
-    runDebounce()
-    expect(screen.getByText("0")).toBeInTheDocument()
-    expect(useStore.getState().pendingScroll).toBeNull()
-
-    fireEvent.change(input, { target: { value: "alias" } })
-    runDebounce()
-    expect(screen.getByText("1/1")).toBeInTheDocument()
-    expect(useStore.getState().pendingScroll).toEqual({
-      kind: "find-block",
-      path: "/vault/block.md",
-      blockId: "links",
-      from: 22,
-      to: 27,
-      requestId: expect.any(Number),
-    })
-  })
-
-  it("reissues an unchanged block target when the rendered layout updates", () => {
-    useStore.getState().openAnalyzedDocument("/vault/block.md", "Match", "disk")
-    useStore.setState({ editorMode: "block" })
-    const { docRev, setBlockTextIndex } = useStore.getState()
-    const index = {
-      path: "/vault/block.md",
-      docKey: documentRenderKey(docRev),
-      blocks: [{ blockId: "match", text: "Match" }],
-    }
-    setBlockTextIndex(index)
-    render(<FindBar />)
     const input = openFind()
     fireEvent.change(input, { target: { value: "match" } })
     runDebounce()
-    const first = useStore.getState().pendingScroll
-    expect(first?.kind).toBe("find-block")
-    const firstRequest = first?.kind === "find-block" ? first.requestId : -1
-
-    act(() => setBlockTextIndex({ ...index, blocks: [...index.blocks] }))
-
-    const refreshed = useStore.getState().pendingScroll
-    expect(refreshed).toMatchObject({
-      kind: "find-block",
-      blockId: "match",
-      from: 0,
-      to: 5,
+    expect(screen.getByText("1/1")).toBeInTheDocument()
+    expect(useStore.getState().pendingScroll).toEqual({
+      kind: "find-raw",
+      path: "/vault/block.md",
+      from: 6,
+      to: 11,
+      requestId: expect.any(Number),
     })
-    expect(refreshed?.kind === "find-block" ? refreshed.requestId : -1)
-      .toBeGreaterThan(firstRequest)
+    act(() => useStore.getState().requestEditorMode("raw"))
+    runDebounce()
+    expect(screen.getByText("1/2")).toBeInTheDocument()
+    expect(useStore.getState().pendingScroll).toMatchObject({
+      kind: "find-raw",
+      from: 11,
+      to: 16,
+    })
   })
 
   it("resets on note changes and clamps the active match after edits", () => {
@@ -263,7 +227,7 @@ describe("FindBar exact editor targets", () => {
   describe("scroll intent (4.C3)", () => {
     function requestIdOf(target: unknown): number | undefined {
       const t = target as { kind?: string; requestId?: number } | null
-      return t?.kind === "find-raw" || t?.kind === "find-block" ? t.requestId : undefined
+      return t?.kind === "find-raw" ? t.requestId : undefined
     }
 
     it("raw: navigation scrolls, an edit-driven refresh does not", () => {
@@ -292,16 +256,9 @@ describe("FindBar exact editor targets", () => {
       expect(findTargetShouldScroll(requestIdOf(useStore.getState().pendingScroll))).toBe(true)
     })
 
-    it("block: a republished index after an edit refreshes without scrolling", () => {
+    it("block: an edit that shifts the match refreshes without scrolling", () => {
       useStore.getState().openAnalyzedDocument("/vault/block.md", "Match", "disk")
       useStore.setState({ editorMode: "block" })
-      const { docRev, setBlockTextIndex } = useStore.getState()
-      const index = {
-        path: "/vault/block.md",
-        docKey: documentRenderKey(docRev),
-        blocks: [{ blockId: "match", text: "Match" }],
-      }
-      setBlockTextIndex(index)
       render(<FindBar />)
       const input = openFind()
       fireEvent.change(input, { target: { value: "match" } })
@@ -309,9 +266,9 @@ describe("FindBar exact editor targets", () => {
       const first = useStore.getState().pendingScroll
       expect(findTargetShouldScroll(requestIdOf(first))).toBe(true)
 
-      act(() => setBlockTextIndex({ ...index, blocks: [{ blockId: "match", text: "A Match" }] }))
+      act(() => useStore.getState().editOpenDoc("A Match"))
       const refreshed = useStore.getState().pendingScroll
-      expect(refreshed).toMatchObject({ kind: "find-block", from: 2, to: 7 })
+      expect(refreshed).toMatchObject({ kind: "find-raw", from: 2, to: 7 })
       expect(findTargetShouldScroll(requestIdOf(refreshed))).toBe(false)
 
       fireEvent.keyDown(input, { key: "Enter", shiftKey: true })

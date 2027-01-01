@@ -10,6 +10,56 @@ import {
 } from "../doc"
 
 describe("parseDoc", () => {
+  it("round-trips Windows properties, lists and body text without a duplicate envelope", () => {
+    const text = "---\r\ntitle: Hello\r\ntags:\r\n  - one\r\n---\r\n\r\nA\r\nB"
+    expect(parseDoc(text).values).toEqual({ title: "Hello", tags: ["one"] })
+    const next = renameFrontmatterField(setFrontmatterField(text, "tags", ["a", "b"]), "title", "name")
+    expect(next).toBe("---\r\nname: Hello\r\ntags:\r\n  - a\r\n  - b\r\n---\r\n\r\nA\r\nB")
+    expect(removeFrontmatterField(removeFrontmatterField(next, "tags"), "name")).toBe("A\r\nB")
+  })
+
+  it("keeps a closing fence at EOF separate from the first body edit", () => {
+    const next = setBody("---\r\ntitle: Hello\r\n---", "New paragraph")
+    expect(getBody(next)).toBe("New paragraph")
+    expect(getFrontmatterValues(next)).toEqual({ title: "Hello" })
+  })
+
+  it("does not replace an unmodeled mapping by adding or renaming a property", () => {
+    const text = "---\ntitle: Hello\nmeta:\n  count: 42\n---\nBody"
+    expect(setFrontmatterField(text, "meta", "Oops")).toBe(text)
+    expect(renameFrontmatterField(text, "title", "meta")).toBe(text)
+  })
+
+  it("does not expose a multiline scalar's marker as an editable string", () => {
+    const text = "---\nsummary: |-\n  Line one\n  Line two\ntitle: Hello\n---\nBody"
+    expect(getFrontmatterValues(text)).toEqual({ title: "Hello" })
+    expect(setFrontmatterField(text, "summary", "edited")).toBe(text)
+  })
+
+  it.each([
+    "meta: first\n  second line",
+    "meta:\n  - name: Ada\n    role: writer",
+    "meta:\n  - first\n\n  - second",
+    "meta:\n- first\n- second",
+    "meta: first\nmeta: second",
+  ])("keeps an ambiguous property intact: %s", (yaml) => {
+    const text = `---\n${yaml}\ntitle: A\n---\nBody`
+    expect(getFrontmatterValues(text)).toEqual({ title: "A" })
+    expect(removeFrontmatterField(text, "meta")).toBe(text)
+    expect(setFrontmatterField(text, "title", "B")).toBe(text.replace("title: A", "title: B"))
+  })
+
+  it("keeps an indented comment when editing the preceding field", () => {
+    const text = "---\ntitle: One\n  # keep this\n---\nBody"
+    expect(setFrontmatterField(text, "title", "Two")).toBe(text.replace("One", "Two"))
+  })
+
+  it("edits a value containing a colon without creating a second key", () => {
+    const text = "---\nurl: https://example.com\n---\nBody"
+    expect(getFrontmatterValues(text)).toEqual({ url: "https://example.com" })
+    expect(setFrontmatterField(text, "url", "changed")).toBe("---\nurl: changed\n---\nBody")
+  })
+
   it("returns empty frontmatter for a file with no frontmatter", () => {
     const r = parseDoc("# Hello\n")
     expect(r.frontmatterRange).toBeNull()

@@ -1,4 +1,5 @@
 import { useEffect } from "react"
+import { hasBlockingDialog } from "../../layout/useFocusTrap"
 import { openPanel } from "../../layout/layoutControl"
 import { useStore } from "../../lib/store"
 
@@ -16,7 +17,7 @@ export function useAiShortcuts() {
     function onKey(e: KeyboardEvent) {
       const meta = e.metaKey || e.ctrlKey
       if (!meta || e.shiftKey || e.altKey) return
-      if (e.key.toLowerCase() !== "l") return
+      if (e.key.toLowerCase() !== "l" || e.defaultPrevented || hasBlockingDialog()) return
 
       const target = e.target as HTMLElement | null
       // Allow the shortcut inside the AI composer (re-focus is fine) but block

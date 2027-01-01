@@ -186,6 +186,13 @@ describe("Properties type stability (4.C2)", () => {
     expect(screen.getByRole("textbox", { name: "count value" })).toHaveValue("9")
   })
 
+  it("doesn't erase the time or timezone when editing a timestamp's date", () => {
+    open("---\ncreated: 2026-06-01T10:15:30+02:00\n---\n\nbody")
+    render(<PropertiesPane />)
+    fireEvent.change(screen.getByLabelText("created value"), { target: { value: "2026-07-01" } })
+    expect(values().created).toBe("2026-07-01T10:15:30+02:00")
+  })
+
   it("date field: clearing keeps the date picker instead of flipping to text", () => {
     open("---\ndue: 2026-11-29\n---\n\nbody")
     const { container } = render(<PropertiesPane />)

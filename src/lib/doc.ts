@@ -35,48 +35,46 @@ export type ParsedDoc = {
   parseError: string | null
 }
 
-// Open with `---\n`, capture YAML up to a closing `---` on its own line,
-// then optionally consume the single trailing newline after the closing
-// fence. Lazy quantifier so the shortest valid match wins.
-const FM_RE = /^---\n([\s\S]*?\n)---(?:\r?\n)?/
-
-// Byte offset of the YAML content within the matched FM region. The regex
-// always starts with `---\n` so the YAML payload always begins at position 4.
-const YAML_CONTENT_START = 4
-
 type FrontmatterBounds = {
-  /** End (exclusive) of the YAML payload — `text.slice(YAML_CONTENT_START, yamlEnd)` is `FM_RE`'s group 1. */
+  yamlStart: number
   yamlEnd: number
-  /** First body character: after the closing fence, its optional line break, and one more `\n`. */
   bodyStart: number
 }
 
-/**
- * Locate the frontmatter envelope without a regex over the whole document
- * and without parsing any YAML. Exactly mirrors `FM_RE` followed by the
- * single extra `\n` that `parseDoc` consumes:
- *
- * - the text starts with `---\n`;
- * - the YAML group is the shortest run ending in `\n` that is followed by
- *   `---`, i.e. the first `\n---` whose `\n` is at index ≥ 4;
- * - after the closing `---`, an optional `\r\n` or `\n`, then one more `\n`.
- */
+function skipLineBreak(text: string, at: number): number {
+  if (text[at] === "\n") return at + 1
+  if (text.startsWith("\r\n", at)) return at + 2
+  return at
+}
+
+/** Use the same exact fence boundaries for parsing, display and every splice. */
 function frontmatterBounds(text: string): FrontmatterBounds | null {
-  if (!text.startsWith("---\n")) return null
-  const close = text.indexOf("\n---", YAML_CONTENT_START)
-  if (close < 0) return null
-  const yamlEnd = close + 1
-  let end = yamlEnd + 3
-  if (text.charCodeAt(end) === 13 /* \r */ && text.charCodeAt(end + 1) === 10) end += 2
-  else if (text.charCodeAt(end) === 10) end += 1
-  if (text.charCodeAt(end) === 10) end += 1
-  return { yamlEnd, bodyStart: end }
+  if (!text.startsWith("---")) return null
+  const yamlStart = skipLineBreak(text, 3)
+  if (yamlStart === 3) return null
+  let cursor = yamlStart - 1
+  while (true) {
+    const close = text.indexOf("\n---", cursor)
+    if (close < 0) return null
+    const end = close + 4
+    const after = skipLineBreak(text, end)
+    if (after !== end || end === text.length) {
+      return { yamlStart, yamlEnd: close + 1, bodyStart: skipLineBreak(text, after) }
+    }
+    cursor = end
+  }
+}
+
+/** Match the document's first line ending when adding new lines. */
+export function lineEnding(text: string): "\n" | "\r\n" {
+  const lf = text.indexOf("\n")
+  return lf > 0 && text[lf - 1] === "\r" ? "\r\n" : "\n"
 }
 
 /**
  * Index of the first body character — the end of the frontmatter region
  * (`parseDoc(text).frontmatterRange.end`), or `0` when there is no
- * frontmatter. A present envelope always ends at index ≥ 8, so `0` is
+ * frontmatter. A present envelope always ends at index ≥ 7, so `0` is
  * unambiguous. Never parses YAML; cheap enough for every keystroke.
  */
 export function findFrontmatterEnd(text: string): number {
@@ -89,7 +87,7 @@ export function parseDoc(text: string): ParsedDoc {
   let values: Record<string, unknown> = {}
   let parseError: string | null = null
   try {
-    values = parseSimpleYaml(text.slice(YAML_CONTENT_START, bounds.yamlEnd))
+    values = parseSimpleYaml(text.slice(bounds.yamlStart, bounds.yamlEnd))
   } catch (e) {
     parseError = e instanceof Error ? e.message : String(e)
   }
@@ -144,24 +142,37 @@ export function getBody(text: string): string {
 export function setBody(text: string, body: string): string {
   const end = findFrontmatterEnd(text)
   if (end === 0) return body
-  return text.slice(0, end) + body
+  let prefix = text.slice(0, end)
+  if (body && !prefix.endsWith("\n")) prefix += lineEnding(text)
+  if (/^\r?\n/.test(body) && !/\n\r?\n$/.test(prefix)) prefix += lineEnding(text)
+  return prefix + body
 }
 
 export function getFrontmatterValues(text: string): Record<string, unknown> {
   return parseDoc(text).values
 }
 
+/** Reserve even keys with nested values that Properties can't display. */
+export function frontmatterKeys(text: string): string[] {
+  const bounds = frontmatterBounds(text)
+  if (!bounds) return []
+  const yaml = text.slice(bounds.yamlStart, bounds.yamlEnd)
+  return Array.from(yaml.matchAll(/^([^\s#][^\s:]*):(?=\s|$)/gm), (m) => m[1])
+}
+
 export function setFrontmatterField(text: string, key: string, value: unknown): string {
   const r = parseDoc(text)
   // No-op when the new value structurally equals the existing one. Lets
   // callers patch on every keystroke without churning bytes.
-  if (key in r.values && deepEqual(r.values[key], value)) return text
+  if (Object.hasOwn(r.values, key)) {
+    if (deepEqual(r.values[key], value)) return text
+  } else if (frontmatterKeys(text).includes(key)) return text
 
   if (!r.frontmatterRange) {
     // No FM yet — prepend a canonical block with just this key. The
     // original text becomes the body verbatim.
     const yaml = formatYamlKv(key, value)
-    return `---\n${yaml}\n---\n\n${text}`
+    return `---\n${yaml}\n---\n\n`.replaceAll("\n", lineEnding(text)) + text
   }
 
   return spliceYamlKey(text, key, formatYamlKv(key, value))
@@ -177,11 +188,9 @@ export function renameFrontmatterField(text: string, oldKey: string, newKey: str
   const trimmed = newKey.trim()
   if (!trimmed || trimmed === oldKey) return text
   const r = parseDoc(text)
-  if (!r.frontmatterRange || !(oldKey in r.values) || trimmed in r.values) return text
-
-  const m = text.match(FM_RE)
-  if (!m) return text
-  const yamlSrc = m[1]
+  const bounds = frontmatterBounds(text)
+  if (!bounds || !Object.hasOwn(r.values, oldKey) || frontmatterKeys(text).includes(trimmed)) return text
+  const yamlSrc = text.slice(bounds.yamlStart, bounds.yamlEnd)
   const lines = yamlSrc.split("\n")
   const idx = findKeyLine(lines, oldKey)
   if (idx === -1) return text
@@ -189,21 +198,21 @@ export function renameFrontmatterField(text: string, oldKey: string, newKey: str
   // key token and keep the `: value` remainder verbatim.
   lines[idx] = trimmed + lines[idx].slice(oldKey.length)
   const newYamlSrc = lines.join("\n")
-  return text.slice(0, YAML_CONTENT_START) + newYamlSrc + text.slice(YAML_CONTENT_START + yamlSrc.length)
+  return text.slice(0, bounds.yamlStart) + newYamlSrc + text.slice(bounds.yamlEnd)
 }
 
 export function removeFrontmatterField(text: string, key: string): string {
   const r = parseDoc(text)
   if (!r.frontmatterRange) return text
-  if (!(key in r.values)) return text
+  if (!Object.hasOwn(r.values, key)) return text
 
   const next = spliceYamlKey(text, key, null)
   // If the splice left an empty YAML region (`---\n\s*---\n…`), drop the
   // whole frontmatter block so the file reads as "no frontmatter" again.
   // Comments / non-whitespace YAML are preserved (the match below requires
   // pure whitespace between fences).
-  const degenerate = next.match(/^---\n[ \t\n]*---(?:\r?\n)?\n?/)
-  if (degenerate) return next.slice(degenerate[0].length)
+  const bounds = frontmatterBounds(next)
+  if (bounds && !next.slice(bounds.yamlStart, bounds.yamlEnd).trim()) return next.slice(bounds.bodyStart)
   return next
 }
 
@@ -219,36 +228,33 @@ export function removeFrontmatterField(text: string, key: string): string {
  * appended just before the closing fence.
  */
 function spliceYamlKey(text: string, key: string, replacement: string | null): string {
-  const m = text.match(FM_RE)
-  if (!m) return text
-  const yamlSrc = m[1] // includes the trailing newline before the closing `---`
+  const bounds = frontmatterBounds(text)
+  if (!bounds) return text
+  const yamlSrc = text.slice(bounds.yamlStart, bounds.yamlEnd)
   // Split into lines. yamlSrc always ends with "\n" so the last element is "".
   const lines = yamlSrc.split("\n")
 
   const keyIdx = findKeyLine(lines, key)
 
+  // Keep the original line terminators on all untouched lines.
+  const replacementLines = replacement === null
+    ? []
+    : (replacement + "\n").replaceAll("\n", lineEnding(text)).split("\n").slice(0, -1)
   let updated: string[]
   if (keyIdx === -1) {
     if (replacement === null) return text
     // Append before the trailing empty element so we keep yamlSrc's "\n" suffix.
-    updated = [...lines.slice(0, -1), ...replacement.split("\n"), ""]
+    updated = [...lines.slice(0, -1), ...replacementLines, ""]
   } else {
     let endIdx = keyIdx + 1
-    // Consume indented continuation (bullet items, nested mappings).
-    while (endIdx < lines.length && /^\s+\S/.test(lines[endIdx])) endIdx++
-    if (replacement === null) {
-      updated = [...lines.slice(0, keyIdx), ...lines.slice(endIdx)]
-    } else {
-      updated = [
-        ...lines.slice(0, keyIdx),
-        ...replacement.split("\n"),
-        ...lines.slice(endIdx),
-      ]
-    }
+    // Only the simple bullet list parsed below belongs to an editable key.
+    // An indented comment after a scalar or list is not part of its value.
+    while (endIdx < lines.length && /^\s+-\s/.test(lines[endIdx])) endIdx++
+    updated = [...lines.slice(0, keyIdx), ...replacementLines, ...lines.slice(endIdx)]
   }
 
   const newYamlSrc = updated.join("\n")
-  return text.slice(0, YAML_CONTENT_START) + newYamlSrc + text.slice(YAML_CONTENT_START + yamlSrc.length)
+  return text.slice(0, bounds.yamlStart) + newYamlSrc + text.slice(bounds.yamlEnd)
 }
 
 function findKeyLine(lines: string[], key: string): number {
@@ -394,52 +400,49 @@ export function validatePropertyKey(
 // than throwing. The values map is best-effort; the splice mutators
 // above preserve the raw bytes of any line we can't model so the
 // on-disk YAML survives mutations of other keys.
+function hasContinuation(lines: string[], index: number): boolean {
+  while (index < lines.length && /^\s*(?:#.*)?$/.test(lines[index])) index++
+  return index < lines.length && /^(?:\s+\S|-(?:\s|$))/.test(lines[index])
+}
+
 function parseSimpleYaml(yaml: string): Record<string, unknown> {
-  const out: Record<string, unknown> = {}
-  const lines = yaml.split("\n")
+  const out: Record<string, unknown> = Object.create(null)
+  const seen = new Set<string>()
+  const lines = yaml.split(/\r?\n/)
   let i = 0
   while (i < lines.length) {
     const line = lines[i]
     if (!line.trim() || line.trim().startsWith("#")) { i++; continue }
-    const kv = line.match(/^(\S+):\s*(.*)$/)
+    const kv = line.match(/^([^\s:]+):(?:\s+(.*))?$/)
     if (!kv) { i++; continue }
-    const [, key, valueRaw] = kv
+    const [, key, valueRaw = ""] = kv
+    // A splice targets the first occurrence. Never show a later value
+    // while silently editing or removing an earlier one.
+    if (seen.has(key)) { delete out[key]; i++; continue }
+    seen.add(key)
     const value = valueRaw.trim()
+    // A text box holding only "|" or ">" would replace the entire
+    // indented block when edited. Leave multiline scalars to raw mode.
+    if (/^[|>][1-9+-]*(?:\s+#.*)?$/.test(value)) { i++; continue }
     if (value === "") {
-      // Block scalar / nested mapping / bullet list. We only model bullet
-      // lists ("  - item"); for anything else we leave the key absent
-      // from `values` so the splice mutators won't try to rewrite it.
-      const itemStart = i + 1
-      let j = itemStart
+      // Model only complete, flat lists. A list followed by a continuation
+      // or containing mappings must not pass through the scalar list editor.
+      let j = i + 1
       const items: unknown[] = []
+      let simple = true
       while (j < lines.length && /^\s+-\s/.test(lines[j])) {
-        items.push(parseScalar(lines[j].replace(/^\s+-\s/, "")))
+        const item = lines[j].replace(/^\s+-\s/, "").trim()
+        if (!item.startsWith('"') && /:(?:\s|$)|^[{[|>]/.test(item)) simple = false
+        items.push(parseScalar(item))
         j++
       }
-      // Decide based on whether we actually consumed bullet items: if we
-      // did, it's a list. If we didn't and the next lines are indented
-      // continuation (a nested mapping), skip them — don't record an
-      // empty array for the key.
-      if (items.length > 0) {
-        out[key] = items
-        i = j
-        continue
+      if (simple && !hasContinuation(lines, j)) {
+        out[key] = items.length ? items : ""
       }
-      // No bullet items. If indented lines follow, it's a nested mapping /
-      // block scalar we don't model — skip them and leave the key out of
-      // `out` so the splice mutators preserve it byte-for-byte.
-      let k = i + 1
-      while (k < lines.length && /^\s+\S/.test(lines[k])) k++
-      if (k === i + 1) {
-        // Nothing followed the `key:` — it's a bare empty scalar, e.g. a
-        // freshly added `name:` field. Record it as an empty string so it
-        // surfaces as an editable property instead of silently vanishing.
-        out[key] = ""
-      }
-      i = k
+      i = j
       continue
     }
-    out[key] = parseScalar(value)
+    if (!hasContinuation(lines, i + 1)) out[key] = value === "[]" ? [] : parseScalar(value)
     i++
   }
   return out

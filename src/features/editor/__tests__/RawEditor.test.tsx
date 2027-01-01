@@ -261,6 +261,7 @@ describe("RawEditor", () => {
       "Note",
       0,
       4,
+      expect.objectContaining({ preferLine: true }),
     )
     expect(harness.storeState.setPendingScroll).toHaveBeenCalledWith(null)
   })

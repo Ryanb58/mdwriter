@@ -25,7 +25,8 @@ export function FindBar() {
     function onKey(event: KeyboardEvent) {
       if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) return
       if (event.key !== "f" && event.key !== "F") return
-      if (event.defaultPrevented || document.querySelector('[aria-modal="true"]')) return
+      if (event.defaultPrevented || event.isComposing || !useStore.getState().openDoc) return
+      if (document.querySelector('[aria-modal="true"]')) return
       const target = event.target as HTMLElement | null
       if (
         target &&
@@ -94,7 +95,10 @@ function OpenFindBar({
 
   const text = doc?.text ?? ""
   const searchText = editorMode === "raw" ? text : getBody(text)
-  const matches = useMemo(() => findRanges(searchText, query), [searchText, query])
+  const matches = useMemo(
+    () => findRanges(searchText.replace(/\r\n?/g, "\n"), query),
+    [searchText, query],
+  )
   const total = matches.length
   const displayIdx = Math.min(idx, Math.max(0, total - 1))
 
@@ -167,16 +171,17 @@ function OpenFindBar({
   }
 
   function onInputKey(event: React.KeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing) return
     if (event.key === "Enter") {
       event.preventDefault()
       const step = event.shiftKey ? -1 : 1
-      jump(hasJumped.current ? displayIdx + step : displayIdx)
+      jump(hasJumped.current ? displayIdx + step : event.shiftKey ? total - 1 : 0)
     } else if (event.key === "ArrowDown") {
       event.preventDefault()
       jump(hasJumped.current ? displayIdx + 1 : displayIdx)
     } else if (event.key === "ArrowUp") {
       event.preventDefault()
-      jump(hasJumped.current ? displayIdx - 1 : displayIdx)
+      jump(hasJumped.current ? displayIdx - 1 : total - 1)
     } else if (event.key === "Escape") {
       event.preventDefault()
       close()
@@ -189,7 +194,7 @@ function OpenFindBar({
     <div
       ref={rootRef}
       data-find-bar
-      className="absolute top-2 right-4 z-10 flex items-center gap-1 rounded-md border border-border bg-elevated px-2 py-1 text-[12px] shadow-sm"
+      className="absolute top-2 right-4 z-10 flex max-w-[calc(100%-2rem)] items-center gap-1 rounded-md border border-border bg-elevated px-2 py-1 text-[12px] shadow-sm"
     >
       <input
         ref={inputRef}
@@ -199,9 +204,9 @@ function OpenFindBar({
         onKeyDown={onInputKey}
         placeholder="Find in note"
         aria-label="Find in note"
-        className="w-40 bg-transparent outline-none rounded-sm text-text placeholder:text-text-subtle focus-visible:ring-1 focus-visible:ring-accent"
+        className="w-40 min-w-0 bg-transparent outline-none rounded-sm text-text placeholder:text-text-subtle focus-visible:ring-1 focus-visible:ring-accent"
       />
-      <span className="text-text-subtle tabular-nums min-w-[3ch] text-right flex-none">
+      <span role="status" className="text-text-subtle tabular-nums min-w-[3ch] text-right flex-none">
         {query ? (total === 0 ? "0" : `${displayIdx + 1}/${total}`) : ""}
       </span>
       <button
@@ -218,7 +223,7 @@ function OpenFindBar({
       <button
         type="button"
         onPointerDown={(event) => event.preventDefault()}
-        onClick={() => jump(displayIdx + 1)}
+        onClick={() => jump(hasJumped.current ? displayIdx + 1 : 0)}
         disabled={total === 0}
         aria-label="Next match"
         title="Next match (↩)"

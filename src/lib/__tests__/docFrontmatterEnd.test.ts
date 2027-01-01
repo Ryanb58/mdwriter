@@ -9,16 +9,11 @@ import {
   setFrontmatterField,
 } from "../doc"
 
-/**
- * Reference implementation: exactly what getBody/setBody did before 1B4
- * (regex match + the single extra `\n`), kept here as the parity oracle.
- */
-const FM_RE = /^---\n([\s\S]*?\n)---(?:\r?\n)?/
+// Independent regex oracle for whole-line fences, including empty YAML
+// and at most one separator line. Each line break may be LF or CRLF.
+const FM_RE = /^---\r?\n(?:[\s\S]*?\n)??---(?:\r?\n(?:\r?\n)?|$)/
 function refBodyStart(text: string): number | null {
-  const m = text.match(FM_RE)
-  if (!m) return null
-  const matchEnd = m[0].length
-  return text[matchEnd] === "\n" ? matchEnd + 1 : matchEnd
+  return text.match(FM_RE)?.[0].length ?? null
 }
 function refGetBody(text: string): string {
   const start = refBodyStart(text)
@@ -26,7 +21,11 @@ function refGetBody(text: string): string {
 }
 function refSetBody(text: string, body: string): string {
   const start = refBodyStart(text)
-  return start === null ? body : text.slice(0, start) + body
+  if (start === null || !body) return start === null ? body : text.slice(0, start)
+  const prefix = text.slice(0, start)
+  const eol = text.startsWith("---\r") ? "\r\n" : "\n"
+  const breaks = prefix.endsWith("\n\n") || prefix.endsWith("\n\r\n") ? 2 : prefix.endsWith("\n") ? 1 : 0
+  return prefix + eol.repeat(Math.max(0, (body.startsWith("\n") ? 2 : 1) - breaks)) + body
 }
 
 const CASES: Array<[string, string]> = [
@@ -38,7 +37,7 @@ const CASES: Array<[string, string]> = [
   ["fence then single newline at EOF", "---\ntitle: x\n---\n"],
   ["CRLF after closing fence", "---\ntitle: x\n---\r\n\r\nBody"],
   ["CRLF closing fence then LF", "---\ntitle: x\n---\r\n\nBody"],
-  ["CRLF opener (not frontmatter)", "---\r\ntitle: x\r\n---\r\n\r\nBody"],
+  ["CRLF opener", "---\r\ntitle: x\r\n---\r\n\r\nBody"],
   ["lone CR after fence", "---\ntitle: x\n---\rBody"],
   ["unterminated frontmatter", "---\ntitle: x\nstill yaml\n"],
   ["opener only", "---\n"],
@@ -53,7 +52,7 @@ const CASES: Array<[string, string]> = [
   ["thematic break body", "---\na: 1\n---\n\n---\nnot fm\n"],
 ]
 
-describe("findFrontmatterEnd parity with the pre-1B4 regex", () => {
+describe("findFrontmatterEnd parity with whole-line fence grammar", () => {
   it.each(CASES)("%s", (_name, text) => {
     const ref = refBodyStart(text)
     expect(findFrontmatterEnd(text)).toBe(ref ?? 0)

@@ -4,6 +4,7 @@ import { PropertyField } from "./PropertyField"
 import { Plus, Warning, X } from "@phosphor-icons/react"
 import {
   findFrontmatterEnd,
+  frontmatterKeys,
   getFrontmatterValues,
   setFrontmatterField,
   renameFrontmatterField,
@@ -68,13 +69,13 @@ export function PropertiesPane() {
   }
 
   const entries = Object.entries(values)
-  const keys = Object.keys(values)
+  const keys = frontmatterKeys(frontmatter)
 
   // Mutations splice the live document text, read at call time.
   function applyEdit(mutate: (text: string) => string) {
-    const text = useStore.getState().openDoc?.text
-    if (text === undefined) return
-    editOpenDoc(mutate(text))
+    const doc = useStore.getState().openDoc
+    if (!doc || doc.path !== path) return
+    editOpenDoc(mutate(doc.text))
   }
   function setField(k: string, v: unknown) {
     applyEdit((text) => setFrontmatterField(text, k, v))
@@ -96,7 +97,12 @@ export function PropertiesPane() {
   return (
     <div className="px-4 py-4">
       <div className="space-y-2">
-        {entries.length === 0 && !adding && (
+        {keys.length > entries.length && (
+          <p className="text-[12px] text-text-subtle leading-relaxed">
+            Some properties can only be edited in raw markdown.
+          </p>
+        )}
+        {keys.length === 0 && !adding && (
           <p className="text-[12px] text-text-subtle leading-relaxed">
             No properties yet. Add fields like tags, status, or a date to
             organize this note.
@@ -157,6 +163,7 @@ function DraftField({
     onCommit(name, value)
   }
   function onKeyDown(e: React.KeyboardEvent) {
+    if (e.nativeEvent.isComposing) return
     // Enter on an invalid name keeps the row open so the message can be acted on.
     if (e.key === "Enter") {
       e.preventDefault()

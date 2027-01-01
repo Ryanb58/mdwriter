@@ -4,6 +4,8 @@ import { ipc, type SearchHit, type SearchResult } from "../../lib/ipc"
 import { useStore } from "../../lib/store"
 import { basename } from "../../lib/paths"
 import { debounce } from "../../lib/debounce"
+import { errorText } from "../../lib/toast"
+import { useFindState } from "../editor/findState"
 import { revealPath } from "../tree/treeLoader"
 
 const DEBOUNCE_MS = 180
@@ -50,7 +52,8 @@ export function SearchMode({
         } catch (e) {
           if (token !== tokenRef.current) return
           setStatus("error")
-          setError(String(e))
+          setResult(null)
+          setError(errorText(e))
         }
       }, DEBOUNCE_MS),
     [],
@@ -59,12 +62,11 @@ export function SearchMode({
   useEffect(() => {
     const caseChanged = previousCaseSensitive.current !== caseSensitive
     previousCaseSensitive.current = caseSensitive
-    if (!rootPath) return
     const trimmed = query.trim()
     // Bumping the token invalidates any search already awaiting the backend:
     // without it a response for the old query / old vault could land after the
     // box was cleared (or the vault switched) and repopulate the list.
-    if (trimmed.length < MIN_QUERY) {
+    if (!rootPath || trimmed.length < MIN_QUERY) {
       runSearch.cancel()
       tokenRef.current++
       setResult(null)
@@ -116,6 +118,9 @@ export function SearchMode({
   }, [groups])
 
   function openHit(hit: SearchHit) {
+    if (status !== "idle") return
+    // Don't let the in-note Find debounce scroll away from this result.
+    useFindState.getState().setOpen(false)
     const matchText = hit.snippet.slice(hit.colStart, hit.colEnd)
     const fileGroup = groups.find((g) => g.path === hit.path)
     const occurrence = fileGroup ? Math.max(0, fileGroup.hits.indexOf(hit)) : 0
@@ -139,7 +144,7 @@ export function SearchMode({
   const onSelect = useCallback((h: SearchHit) => openHitRef.current(h), [])
 
   function onKey(e: React.KeyboardEvent<HTMLInputElement>) {
-    if (flat.length === 0) return
+    if (e.nativeEvent.isComposing || status !== "idle" || flat.length === 0) return
     if (e.key === "ArrowDown") {
       e.preventDefault()
       setActiveIdx((i) => (i + 1) % flat.length)
@@ -148,9 +153,6 @@ export function SearchMode({
       setActiveIdx((i) => (i - 1 + flat.length) % flat.length)
     } else if (e.key === "Enter") {
       e.preventDefault()
-      // `flat` is the previous query's result while a new search is in flight;
-      // opening it would jump to a hit the user is no longer looking for.
-      if (status === "loading") return
       openHit(flat[Math.min(activeIdx, flat.length - 1)])
     }
   }
@@ -158,9 +160,14 @@ export function SearchMode({
   useEffect(() => {
     const list = listRef.current
     if (!list) return
+    if (activeIdx === 0) {
+      // Include the first file's heading, not just the matching row.
+      list.scrollTop = 0
+      return
+    }
     const el = list.querySelector<HTMLElement>(`[data-hit-idx="${activeIdx}"]`)
     if (el) el.scrollIntoView({ block: "nearest" })
-  }, [activeIdx])
+  }, [activeIdx, result])
 
   return (
     <div
@@ -171,6 +178,11 @@ export function SearchMode({
         <MagnifyingGlass size={14} className="text-text-subtle flex-none" />
         <input
           autoFocus
+          role="combobox"
+          aria-label="Search the vault"
+          aria-expanded={flat.length > 0}
+          aria-controls="vault-hits"
+          aria-activedescendant={flat.length > 0 && status === "idle" ? `vault-hit-${activeIdx}` : undefined}
           value={query}
           onChange={(e) => {
             const v = e.target.value
@@ -179,7 +191,7 @@ export function SearchMode({
           }}
           onKeyDown={onKey}
           placeholder="Search the vault…"
-          className="flex-1 bg-transparent outline-none text-[14px] placeholder:text-text-subtle"
+          className="min-w-0 flex-1 bg-transparent outline-none text-[14px] placeholder:text-text-subtle"
         />
         {status === "loading" && (
           <span className="text-[11px] text-text-subtle">searching…</span>
@@ -205,8 +217,8 @@ export function SearchMode({
         ref={listRef}
         aria-busy={status === "loading"}
         className={
-          "max-h-[420px] overflow-y-auto py-1.5 transition-opacity " +
-          (status === "loading" ? "opacity-60" : "")
+          "max-h-[min(420px,calc(82vh-100px))] overflow-y-auto py-1.5 transition-opacity " +
+          (status === "loading" ? "opacity-60 pointer-events-none" : "")
         }
       >
         {!rootPath && (
@@ -216,21 +228,21 @@ export function SearchMode({
           <EmptyState message="Type at least 2 characters." />
         )}
         {rootPath && status === "error" && (
-          <div className="px-4 py-6 text-[12px] text-danger flex items-center gap-2">
+          <div role="alert" className="px-4 py-6 text-[12px] text-danger flex items-center gap-2">
             <Warning size={14} /> {error ?? "Search failed."}
           </div>
         )}
         {rootPath &&
           query.trim().length >= MIN_QUERY &&
-          status !== "error" &&
+          status === "idle" &&
           result &&
           result.hits.length === 0 && (
             <EmptyState
               message={`No matches in ${result.filesScanned.toLocaleString()} files.`}
             />
           )}
-        {groups.length > 0 &&
-          groups.map((g, gi) => {
+        <div role="listbox" id="vault-hits" aria-label="Matching lines">
+          {groups.map((g, gi) => {
             const local = activeIdx - groupStarts[gi]
             return (
               <FileGroup
@@ -243,6 +255,7 @@ export function SearchMode({
               />
             )
           })}
+        </div>
         {result?.truncated && (
           <div className="px-4 py-2 text-[11px] text-text-subtle italic text-center">
             More results truncated — refine your query.
@@ -257,7 +270,7 @@ export function SearchMode({
           <kbd className="font-mono">Enter</kbd> open
         </span>
         {result && result.hits.length > 0 && (
-          <span className="ml-auto">
+          <span role="status" className="ml-auto">
             {result.hits.length} {result.hits.length === 1 ? "match" : "matches"} in{" "}
             {groups.length} {groups.length === 1 ? "file" : "files"}
           </span>
@@ -286,7 +299,7 @@ const FileGroup = memo(function FileGroup({
 }) {
   __renderCounts.group++
   return (
-    <div className="mb-1.5">
+    <div role="group" aria-label={group.rel || group.name} className="mb-1.5">
       <div className="px-3 pt-2 pb-1 flex items-center gap-1.5 text-[11px] text-text-subtle font-mono">
         <FileText size={11} className="flex-none" />
         <span className="truncate">{group.rel || group.name}</span>
@@ -322,9 +335,13 @@ const HitRow = memo(function HitRow({
   __renderCounts.row++
   return (
     <div
+      role="option"
+      id={`vault-hit-${idx}`}
+      aria-selected={active}
       data-hit-idx={idx}
       onMouseEnter={() => onHover(idx)}
       onMouseDown={(e) => {
+        if (e.button !== 0) return
         e.preventDefault()
         onSelect(h)
       }}

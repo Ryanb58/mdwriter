@@ -258,6 +258,9 @@ async function performWrite(snapshot: SaveSnapshot, runGeneration: number): Prom
     current.path === snapshot.path &&
     current.text === snapshot.text
   ) {
+    // The live buffer wins even if Undo landed before React's autosave
+    // effect. An older queued edit must never follow this clean write.
+    cancelQueuedOpenDocSave(snapshot.path)
     useStore.getState().patchOpenDoc({
       ...digestPatch,
       dirty: false,
@@ -283,7 +286,13 @@ function captureCurrentDirtySnapshot(path?: string): void {
   const current = useStore.getState().openDoc
   if (!current?.dirty || !pathMatches(current.path, path)) return
   const latest = { path: current.path, text: current.text }
-  if (sameSnapshot(active?.snapshot ?? null, latest) || sameSnapshot(queued, latest)) return
+  if (sameSnapshot(queued, latest)) return
+  if (sameSnapshot(active?.snapshot ?? null, latest)) {
+    // Undo can return to the in-flight bytes before React schedules its
+    // next autosave. The intervening queued edit must not win on flush.
+    cancelQueuedOpenDocSave(current.path)
+    return
+  }
   queueSnapshot(latest, false)
 }
 
@@ -293,6 +302,11 @@ async function flushInternal(
 ): Promise<void> {
   const existingFailure = matchingFailure(path)
   if (existingFailure) {
+    // New typing can retry an ordinary error, never a disk conflict.
+    if (existingFailure.snapshot.path === conflictPath) {
+      reopenConflictDialog()
+      throw existingFailure.error
+    }
     const current = useStore.getState().openDoc
     const hasNewerCurrentBytes = Boolean(
       captureCurrent &&
@@ -413,7 +427,17 @@ export async function overwriteWithLocalVersion(): Promise<void> {
   if (text === null) return
   patchCurrentDoc(path, { diskDigest: null })
   queueSnapshot({ path, text }, false)
-  await flushOpenDocSave(path)
+  try {
+    await flushOpenDocSave(path)
+  } catch (error) {
+    // A failed overwrite did not establish a fresh digest. Don't let a
+    // later autosave silently overwrite further changes on disk.
+    const current = useStore.getState().openDoc
+    if (current?.path === path && current.diskDigest === null) {
+      patchCurrentDoc(path, { diskDigest: conflict.expectedDigest })
+    }
+    throw error
+  }
 }
 
 /**
@@ -426,8 +450,12 @@ export async function reloadDiscardingLocalChanges(): Promise<void> {
   if (!conflict) return
   const { path } = conflict
 
+  const before = useStore.getState().openDoc
   const snapshot = await ipc.readFile(path)
-  if (useStore.getState().saveConflict?.path !== path) return
+  const current = useStore.getState()
+  // Escape can dismiss the dialog while the read is pending. That cancels
+  // the discard, as does any edit since the user picked this resolution.
+  if (current.saveConflict !== conflict || current.openDoc !== before) return
   cancelQueuedOpenDocSave(path)
   clearConflict(path)
   if (useStore.getState().openDoc?.path !== path) return

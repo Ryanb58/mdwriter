@@ -40,11 +40,19 @@ type TrapEntry = {
  */
 const stack: TrapEntry[] = []
 
+/** Workspace shortcuts can run over a responsive drawer, but shouldn't
+ * change the document or open a second dialog behind a modal. */
+export function hasBlockingDialog(owner?: HTMLElement | null): boolean {
+  const modals = document.querySelectorAll('[aria-modal="true"]:not(.layout-panel)')
+  return Array.from(modals).some((modal) => modal !== owner)
+}
+
 function topTrap(): TrapEntry | undefined {
   return stack[stack.length - 1]
 }
 
 function onDocumentKeyDown(e: KeyboardEvent) {
+  if (e.isComposing) return
   // Drop layers whose root left the DOM without unmounting the hook, so a
   // stale entry can never swallow Tab/Escape for the live layers.
   for (let i = stack.length - 1; i >= 0; i--) {

@@ -1,5 +1,6 @@
 import { lazy, memo, Suspense, useCallback, useDeferredValue, useMemo, useRef, useState } from "react"
 import { useStore } from "../../lib/store"
+import { markdownFileName } from "../../lib/paths"
 import { useOpenFile } from "./useOpenFile"
 import { useAutoSave } from "./useAutoSave"
 import { useEditorMode } from "./useEditorMode"
@@ -10,7 +11,7 @@ import { revealPath, loadDirectory } from "../tree/treeLoader"
 import { findNode } from "../tree/findNode"
 import { errorText, showToast } from "../../lib/toast"
 import { buildBreadcrumbTrail, type BreadcrumbFolder } from "./breadcrumbTrail"
-import { countWords, findFrontmatterEnd, setBody } from "../../lib/doc"
+import { countWords, findFrontmatterEnd, lineEnding, setBody } from "../../lib/doc"
 import { TextAa, Code, NotePencil, FolderOpen, MagnifyingGlass, ArrowsClockwise } from "@phosphor-icons/react"
 import { openPalette } from "../palette/openPalette"
 import { createNewFile } from "../tree/useTreeActions"
@@ -51,7 +52,11 @@ export function EditorPane() {
   if (loadError) {
     return (
       <div className="flex h-full flex-col bg-bg">
-        <DocumentLoadState error={loadError} onRetry={retry} />
+        <DocumentLoadState
+          error={loadError}
+          onRetry={retry}
+          onBack={docPath ? () => useStore.getState().setSelected(docPath) : undefined}
+        />
       </div>
     )
   }
@@ -119,7 +124,7 @@ function WordCount() {
   const text = useStore((s) => s.openDoc?.text ?? "")
   const deferred = useDeferredValue(text)
   const words = useMemo(() => countWords(deferred, findFrontmatterEnd(deferred)), [deferred])
-  return <span className="text-[11px] text-text-subtle">{words} words</span>
+  return <span className="text-[11px] text-text-subtle">{words} {words === 1 ? "word" : "words"}</span>
 }
 
 /** Feeds ProseMark the Markdown body and preserves the frontmatter on edits. */
@@ -127,19 +132,22 @@ function ProsemarkEditorHost({ docRev }: { docRev: number }) {
   const text = useStore((s) => s.openDoc?.text ?? "")
   const fmEnd = findFrontmatterEnd(text)
   const body = text.slice(fmEnd)
-  const frontmatterLines = text.slice(0, fmEnd).split("\n").length - 1
+  const eol = lineEnding(body.includes("\n") ? body : text)
+  // A closing fence at EOF still occupies a searchable line.
+  const frontmatterLines = fmEnd === 0 ? 0
+    : text.slice(0, fmEnd).split("\n").length - (text[fmEnd - 1] === "\n" ? 1 : 0)
 
   const onChange = useCallback((nextBody: string) => {
     const state = useStore.getState()
     const cur = state.openDoc
     if (!cur || state.docRev !== docRev) return
-    const next = setBody(cur.text, nextBody)
+    const next = setBody(cur.text, eol === "\n" ? nextBody : nextBody.replaceAll("\n", eol))
     if (next !== cur.text) state.editOpenDoc(next)
-  }, [docRev])
+  }, [docRev, eol])
 
   return (
     <ProsemarkEditor
-      value={body}
+      value={body.replaceAll("\r\n", "\n")}
       onChange={onChange}
       docRev={docRev}
       frontmatterLines={frontmatterLines}
@@ -147,11 +155,15 @@ function ProsemarkEditorHost({ docRev }: { docRev: number }) {
   )
 }
 
-/** Feeds the raw editor the live text; `editOpenDoc` is a stable store action. */
+/** CodeMirror uses one character per line break; preserve the file's EOL on write. */
 function RawEditorHost({ docRev }: { docRev: number }) {
   const text = useStore((s) => s.openDoc?.text ?? "")
-  const editOpenDoc = useStore((s) => s.editOpenDoc)
-  return <RawEditor value={text} onChange={editOpenDoc} docRev={docRev} />
+  const eol = lineEnding(text)
+  const onChange = useCallback((next: string) => {
+    const state = useStore.getState()
+    if (state.docRev === docRev) state.editOpenDoc(eol === "\n" ? next : next.replaceAll("\n", eol))
+  }, [docRev, eol])
+  return <RawEditor value={text.replaceAll("\r\n", "\n")} onChange={onChange} docRev={docRev} />
 }
 
 function EmptyEditorState() {
@@ -165,7 +177,7 @@ function EmptyEditorState() {
     try {
       await createNewFile(target)
     } catch (e) {
-      console.error("new note failed", e)
+      showToast(`Couldn't create note: ${errorText(e)}`, { kind: "error" })
     }
   }
 
@@ -285,12 +297,6 @@ export async function revealFolderInTree(path: string): Promise<void> {
 }
 
 /**
- * Inline rename of the open note. Callers key it on the doc path, so a
- * file switch mid-edit discards the draft instead of carrying it over; the
- * path captured when editing began is also re-checked at commit, so a blur
- * that lands after the switch can never rename the newly opened note (4.S6).
- */
-/**
  * Explicit "rename the file to match the H1" action. Only shown when the
  * first `# H1` slugs to something other than the current filename; notes with
  * no H1 never show it. Subscribes to the target string itself, so typing only
@@ -344,6 +350,8 @@ export function SyncFileNameButton({ path, fileName }: { path: string; fileName:
   )
 }
 
+/** Keyed by doc path so a switch drops the draft. Re-check the path on blur
+ * in case the event lands after a switch but before unmount (4.S6). */
 export function EditableFileName({ fileName, path }: { fileName: string; path: string }) {
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState("")
@@ -378,7 +386,7 @@ export function EditableFileName({ fileName, path }: { fileName: string; path: s
     if (useStore.getState().openDoc?.path !== startedFor) return
     committing.current = true
     try {
-      await renameOpenDoc(trimmed)
+      await renameOpenDoc(markdownFileName(fileName, trimmed))
     } catch (e) {
       if (e instanceof RenameOpenDocError && e.reason === "unchanged") return
       console.error("breadcrumb rename failed", e)
@@ -394,10 +402,12 @@ export function EditableFileName({ fileName, path }: { fileName: string; path: s
     return (
       <input
         autoFocus
+        onFocus={(e) => e.currentTarget.select()}
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
         onBlur={commit}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return
           if (e.key === "Enter") { e.preventDefault(); void commit() }
           if (e.key === "Escape") { e.preventDefault(); cancel() }
         }}

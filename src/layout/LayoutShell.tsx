@@ -8,6 +8,7 @@ import {
 } from "./constants"
 import { useStore } from "../lib/store"
 import { useLayoutMode } from "./useLayoutMode"
+import { hasBlockingDialog } from "./useFocusTrap"
 import { usePanelStates } from "./usePanelStates"
 import { usePanelWidths } from "./usePanelWidths"
 import { useReducedMotion } from "./useReducedMotion"
@@ -90,6 +91,7 @@ export function LayoutShell({
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key === "Enter") {
+        if (e.defaultPrevented || e.isComposing || hasBlockingDialog()) return
         e.preventDefault()
         const s = useStore.getState()
         s.setFocusMode(!s.focusMode)

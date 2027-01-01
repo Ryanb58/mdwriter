@@ -40,13 +40,18 @@ export function useAiSession() {
   }, [])
 
   useEffect(() => {
+    let disposed = false
     const unlisten = listenForThisWindow<AiStreamEvent>("ai-stream", (e) => {
-      handleStreamEvent(e.payload)
+      if (!disposed) handleStreamEvent(e.payload)
+    }).catch((error) => {
+      console.error("ai-stream listen failed", error)
+      return null
     })
     return () => {
+      disposed = true
       // Don't strand buffered tail text in a pending frame on unmount.
       flushStreamText()
-      unlisten.then((u) => u())
+      void unlisten.then((u) => u?.())
     }
   }, [])
 
@@ -64,10 +69,17 @@ export function useAiSession() {
   )
 
   useEffect(() => {
+    let disposed = false
     const unlisten = listenForThisWindow<AiPermissionRequest>("ai-permission", (e) => {
-      useStore.getState().addPendingPermission(e.payload)
+      if (!disposed) useStore.getState().addPendingPermission(e.payload)
+    }).catch((error) => {
+      console.error("ai-permission listen failed", error)
+      return null
     })
-    return () => { unlisten.then((u) => u()) }
+    return () => {
+      disposed = true
+      void unlisten.then((u) => u?.())
+    }
   }, [])
 }
 

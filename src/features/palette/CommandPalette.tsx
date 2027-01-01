@@ -16,7 +16,7 @@ import { CommandMode } from "./CommandMode"
 import { onOpenPalette } from "./openPalette"
 import { revealPath } from "../tree/treeLoader"
 import { handleTabAsArrow } from "./tabNav"
-import { useFocusTrap } from "../../layout/useFocusTrap"
+import { hasBlockingDialog, useFocusTrap } from "../../layout/useFocusTrap"
 import { rankFiles, toPaletteFile } from "./fileRank"
 
 type Mode = "file" | "ask" | "search" | "command"
@@ -56,13 +56,10 @@ export function CommandPalette() {
     }
 
     function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        if (live.current.open) setOpen(false)
-        return
-      }
+      if (e.isComposing || e.defaultPrevented) return
       const meta = e.metaKey || e.ctrlKey
       // Alt chords (⌥⌘P/K, AltGr on Windows) belong to other bindings.
-      if (!meta || e.altKey) return
+      if (!meta || e.altKey || hasBlockingDialog(dialogRef.current)) return
       const key = e.key.toLowerCase()
       if (e.shiftKey && key === "f") {
         e.preventDefault()
@@ -96,9 +93,8 @@ export function CommandPalette() {
     })
   }, [])
 
-  // Modes own their initial focus (cmdk input / ask textarea) and the global
-  // key handler owns Escape, so the trap only wraps Tab and restores focus.
-  useFocusTrap(dialogRef, open, undefined, { autoFocus: false })
+  // Modes own their initial focus (cmdk input / ask textarea).
+  useFocusTrap(dialogRef, open, () => setOpen(false), { autoFocus: false })
 
   if (!open) return null
 
@@ -314,6 +310,7 @@ function AskMode({ initialQuery, close }: { initialQuery: string; close: () => v
   }
 
   function onKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.nativeEvent.isComposing) return
     if (trigger) {
       if (e.key === "ArrowDown") {
         e.preventDefault()

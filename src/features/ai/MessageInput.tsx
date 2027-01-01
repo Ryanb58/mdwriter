@@ -196,6 +196,7 @@ export function MessageInput() {
   }
 
   function onKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    if (e.nativeEvent.isComposing) return
     // Backspace: if a pill sits right behind the caret, atomically remove it.
     if (e.key === "Backspace") {
       const root = editorRef.current

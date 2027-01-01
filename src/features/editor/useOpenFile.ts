@@ -63,15 +63,17 @@ export function useOpenFile() {
     // newer edits arrive during the save.
     // Returns false when navigation must stop (cancelled, superseded, the
     // target is already open, or the save failed and selection was restored).
-    let lastFlushedText: string | null = null
+    // Identical text is not proof of a clean buffer: an intermediate
+    // autosave followed by Undo can return to the original text.
+    let lastFlushedDoc: typeof sourceDoc = null
     const saveLatestSource = async (): Promise<boolean> => {
       while (true) {
         if (cancelled || useStore.getState().selectedPath !== selectedPath) return false
         const current = useStore.getState().openDoc
         if (selectedPath && current?.path === selectedPath) return false
-        if (!current?.dirty || current.text === lastFlushedText) return true
+        if (!current?.dirty || current === lastFlushedDoc) return true
         sourcePath = current.path
-        lastFlushedText = current.text
+        lastFlushedDoc = current
         try {
           await flushOpenDocSave(sourcePath)
         } catch {
@@ -87,7 +89,7 @@ export function useOpenFile() {
           // Await the coordinator before crossing the read boundary. This
           // serializes the old document's bytes ahead of any replacement and
           // prevents a later path from replacing its single queued snapshot.
-          lastFlushedText = useStore.getState().openDoc?.text ?? null
+          lastFlushedDoc = useStore.getState().openDoc
           await flushOpenDocSave(sourcePath)
           // A concurrent rename can move the buffer while this navigation is
           // waiting at the coordinator barrier. Follow the live source path
@@ -120,7 +122,7 @@ export function useOpenFile() {
         // of this buffer asserts against (S2.3).
         openAnalyzedDocument(selectedPath, snapshot.text, "disk", snapshot.digest)
       } catch (e) {
-        if (cancelled) return
+        if (cancelled || useStore.getState().selectedPath !== selectedPath) return
         setLoadError({
           path: selectedPath,
           message: errorText(e),

@@ -1,4 +1,4 @@
-import { parseDoc } from "../../lib/doc"
+import { findFrontmatterEnd } from "../../lib/doc"
 
 /**
  * Pure helpers for keeping a note's filename in step with its first `# H1`.
@@ -6,8 +6,8 @@ import { parseDoc } from "../../lib/doc"
  * is left alone.
  */
 
-const H1_LINE_RE = /^#[ \t]+(.+?)[ \t]*$/
-const FENCE_RE = /^ {0,3}(```|~~~)/
+const H1_LINE_RE = /^ {0,3}#[ \t]+(.+?)[ \t]*$/
+const FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/
 
 /** Strip inline markdown so `# **Q4** [[Plan|plan]]` names the file from its text. */
 function stripInlineMarkdown(text: string): string {
@@ -25,18 +25,23 @@ function stripInlineMarkdown(text: string): string {
  * `start`/`end` are offsets into `text`, covering the heading line.
  */
 export function findFirstH1(text: string): { title: string; start: number; end: number } | null {
-  const fm = parseDoc(text).frontmatterRange
-  let offset = fm ? fm.end : 0
+  let offset = findFrontmatterEnd(text)
   let fence: string | null = null
-  const lines = text.slice(offset).split("\n")
-  for (const rawLine of lines) {
-    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine
+  // This runs on every edit. Stop at the heading rather than allocating
+  // an array of all lines in the document.
+  while (offset < text.length) {
     const lineStart = offset
-    offset += rawLine.length + 1
+    const lf = text.indexOf("\n", offset)
+    const end = lf < 0 ? text.length : lf
+    const line = text.slice(offset, text[end - 1] === "\r" ? end - 1 : end)
+    offset = end + 1
     const f = line.match(FENCE_RE)
     if (f) {
-      if (fence === null) fence = f[1]
-      else if (f[1] === fence) fence = null
+      if (fence === null) {
+        if (f[1][0] !== "`" || !f[2].includes("`")) fence = f[1]
+      } else if (f[1].startsWith(fence) && !f[2].trim()) {
+        fence = null
+      }
       continue
     }
     if (fence !== null) continue
@@ -58,11 +63,13 @@ export function slugify(text: string): string {
     .toLowerCase()
     .normalize("NFKD")
     .replace(/[̀-ͯ]/g, "") // strip combining accents
-    .replace(/[^a-z0-9\s-]+/g, "")
+    .normalize("NFC")
+    .replace(/[^\p{L}\p{N}\p{M}\s_-]+/gu, "")
     .replace(/[\s_]+/g, "-")
     .replace(/-+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 80)
+    .replace(/[\uD800-\uDBFF]$/, "") // don't end on half a surrogate pair
 }
 
 export type H1SyncTarget = { fileName: string; stem: string; h1: string }

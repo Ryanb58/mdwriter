@@ -125,9 +125,25 @@ describe("SearchMode", () => {
     const input = screen.getByPlaceholderText("Search the vault…")
     h.searchVault.mockReturnValue(new Promise(() => {}))
     fireEvent.change(input, { target: { value: "abcd" } }) // → loading, old hits still shown
+    fireEvent.mouseDown(screen.getByRole("option"))
     fireEvent.keyDown(input, { key: "Enter" })
     expect(close).not.toHaveBeenCalled()
     expect(useStore.getState().selectedPath).not.toBe("/vault/a.md")
+  })
+
+  it("clears stale hits and displays the backend message on failure", async () => {
+    h.searchVault.mockResolvedValueOnce({ hits: [hit("/vault/a.md", 1)], truncated: false, filesScanned: 1 })
+      .mockRejectedValueOnce({ kind: "Io", message: "Directory unavailable" })
+    const close = vi.fn()
+    render(<SearchMode initialQuery="abc" onQueryChange={vi.fn()} close={close} />)
+    await flush(200)
+    const input = screen.getByRole("combobox")
+    fireEvent.change(input, { target: { value: "abcd" } })
+    await flush(200)
+    expect(screen.getByRole("alert")).toHaveTextContent("Directory unavailable")
+    expect(screen.queryByRole("option")).toBeNull()
+    fireEvent.keyDown(input, { key: "Enter" })
+    expect(close).not.toHaveBeenCalled()
   })
 
   it("arrow keys re-render only the groups that gain/lose the highlight, not all rows", async () => {

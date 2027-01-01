@@ -82,12 +82,44 @@ describe("open-document save coordinator", () => {
     harness.writeFile.mockReset()
     harness.noteSelfWrite.mockReset()
     harness.showToast.mockReset()
-    useStore.setState({ openDoc: null })
+    useStore.setState({ openDoc: null, saveConflict: null })
   })
 
   afterEach(() => {
     resetSaveCoordinatorForTests()
     vi.useRealTimers()
+  })
+
+  it("does not flush an undone edit behind an active write", async () => {
+    const write = deferred<void>()
+    harness.writeFile.mockReturnValue(write.promise)
+    open()
+    edit("first")
+    await vi.advanceTimersByTimeAsync(500)
+    edit("second")
+    useStore.getState().editOpenDoc("first")
+    const flush = flushOpenDocSave()
+    write.resolve()
+    await flush
+    expect(harness.writeFile).toHaveBeenCalledTimes(1)
+    expect(useStore.getState().openDoc).toMatchObject({ text: "first", dirty: false })
+  })
+
+  it("drops an undone edit if the first autosave finishes before the next effect", async () => {
+    const write = deferred<string>()
+    harness.writeFile.mockReturnValue(write.promise)
+    open()
+    edit("first")
+    await vi.advanceTimersByTimeAsync(500)
+    edit("second")
+    await vi.advanceTimersByTimeAsync(500)
+    useStore.getState().editOpenDoc("first")
+    write.resolve("first-digest")
+    await tick()
+    expect(harness.writeFile).toHaveBeenCalledTimes(1)
+    expect(useStore.getState().openDoc).toMatchObject({
+      text: "first", dirty: false, diskDigest: "first-digest",
+    })
   })
 
   it("moves a normal edit from queued to saving to clean", async () => {
@@ -627,6 +659,33 @@ describe("open-document save coordinator", () => {
     })
   })
 
+  it("reopens a dismissed conflict on navigation instead of retrying new bytes", async () => {
+    harness.writeFile.mockRejectedValueOnce(conflictError())
+    open("/vault/note.md", "initial", "disk-v1")
+    edit("local")
+    await vi.advanceTimersByTimeAsync(500)
+    dismissConflictDialog()
+    edit("new local")
+    await expect(flushOpenDocSave()).rejects.toMatchObject({ kind: "SaveConflict" })
+    expect(harness.writeFile).toHaveBeenCalledTimes(1)
+    expect(useStore.getState().saveConflict?.dismissed).toBe(false)
+  })
+
+  it("cancels a slow discard if the user dismisses the dialog and keeps editing", async () => {
+    harness.writeFile.mockRejectedValueOnce(conflictError())
+    open("/vault/note.md", "initial", "disk-v1")
+    edit("local")
+    await vi.advanceTimersByTimeAsync(500)
+    const read = deferred<{ text: string; digest: string }>()
+    harness.readFile.mockReturnValueOnce(read.promise)
+    const reload = reloadDiscardingLocalChanges()
+    dismissConflictDialog()
+    edit("new local")
+    read.resolve({ text: "disk", digest: "disk-v2" })
+    await reload
+    expect(useStore.getState().openDoc).toMatchObject({ text: "new local", saveStatus: "conflict" })
+  })
+
   it("never marks a blocked document clean", async () => {
     harness.writeFile.mockRejectedValue(conflictError())
     open("/vault/note.md", "initial", "disk-v1")
@@ -661,6 +720,24 @@ describe("open-document save coordinator", () => {
       dirty: false,
       saveStatus: "clean",
       diskDigest: "disk-v3",
+    })
+  })
+
+  it("does not reuse overwrite permission after an I/O failure", async () => {
+    harness.writeFile
+      .mockRejectedValueOnce(conflictError())
+      .mockRejectedValueOnce(new Error("disk full"))
+      .mockRejectedValueOnce(conflictError("/vault/note.md", "disk-v1", "disk-v3"))
+    open("/vault/note.md", "initial", "disk-v1")
+    edit("local")
+    await vi.advanceTimersByTimeAsync(500)
+    await expect(overwriteWithLocalVersion()).rejects.toThrow("disk full")
+    expect(harness.writeFile).toHaveBeenLastCalledWith("/vault/note.md", "local", null)
+    edit("new local")
+    await vi.advanceTimersByTimeAsync(500)
+    expect(harness.writeFile).toHaveBeenLastCalledWith("/vault/note.md", "new local", "disk-v1")
+    expect(useStore.getState().openDoc).toMatchObject({
+      text: "new local", dirty: true, saveStatus: "conflict",
     })
   })
 

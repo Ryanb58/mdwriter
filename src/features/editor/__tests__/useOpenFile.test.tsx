@@ -244,6 +244,24 @@ describe("useOpenFile", () => {
     await waitFor(() => expect(useStore.getState().openDoc?.path).toBe("/vault/b.md"))
   })
 
+  it("protects an undo back to the original text after an intervening save during a slow read", async () => {
+    const read = deferred<FileSnapshot>()
+    readFile.mockReturnValueOnce(read.promise)
+    useStore.getState().openAnalyzedDocument("/vault/a.md", "A", "disk")
+    useStore.getState().setSelected("/vault/b.md")
+    saveHarness.flushOpenDocSave.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("disk full"))
+    render(<Harness />)
+    await waitFor(() => expect(readFile).toHaveBeenCalled())
+    act(() => {
+      useStore.getState().editOpenDoc("edited")
+      useStore.getState().patchOpenDoc({ dirty: false, diskDigest: "edited" })
+      useStore.getState().editOpenDoc("A")
+      read.resolve(snapshot("B"))
+    })
+    await waitFor(() => expect(useStore.getState().selectedPath).toBe("/vault/a.md"))
+    expect(useStore.getState().openDoc).toMatchObject({ text: "A", dirty: true })
+  })
+
   it("follows a renamed source when an edit lands during the replacement read", async () => {
     const nextRead = deferred<FileSnapshot>()
     useStore.getState().openAnalyzedDocument("/vault/old.md", "A", "disk")

@@ -9,16 +9,13 @@ import { useStore } from "../../lib/store"
 import { errorText, showToast } from "../../lib/toast"
 import { headingCommitRelevant } from "./useAutoRename"
 import { rawHeadingCommitted } from "./headingSync"
-import { scrollViewToMatch } from "./scrollViewToMatch"
-import { flashHighlight } from "./flashHighlight"
 import {
-  applyRawFindHighlight,
   rawFindHighlightField,
   rawFindHighlightTheme,
 } from "./rawFindHighlight"
 import { rebuildLinkDecorations, wikilinkCompletion, type WikilinkCompletionState } from "./wikilinkCM"
 import { RawWikilinkPopup } from "./RawWikilinkPopup"
-import { editorMayTakeFocus } from "./RawEditor"
+import { editorMayTakeFocus, usePendingScroll } from "./RawEditor"
 import { prosemarkExtensions } from "./prosemarkExtensions"
 
 /** Marks the full-buffer replacement that mirrors an external `value`. */
@@ -189,15 +186,6 @@ function reportSelection(view: EditorView) {
   setEditorSelection(text ? { text, sourcePath: openDoc?.path ?? null } : null)
 }
 
-function findLineElement(view: EditorView, pos: number): HTMLElement | null {
-  let n: Node | null = view.domAtPos(pos).node
-  while (n) {
-    if (n instanceof HTMLElement && n.classList.contains("cm-line")) return n
-    n = n.parentNode
-  }
-  return null
-}
-
 /**
  * Cmd/Ctrl+Shift+V → paste without formatting. WKWebView doesn't always
  * fire a native paste event for this shortcut, so read the clipboard text
@@ -217,14 +205,15 @@ function usePlainTextPaste(
       if (target?.closest?.("input, textarea")) return
       e.preventDefault()
       e.stopPropagation()
+      const view = viewRef.current
+      if (!view) return
+      const { docRev } = useStore.getState()
       try {
         const text = await readText()
-        const view = viewRef.current
-        if (!text || !view) return
-        const { from, to } = view.state.selection.main
+        if (!text || viewRef.current !== view || useStore.getState().docRev !== docRev) return
         view.dispatch({
-          changes: { from, to, insert: text },
-          selection: { anchor: from + text.length },
+          // CodeMirror measures CRLF as a single character.
+          ...view.state.replaceSelection(text),
           scrollIntoView: true,
           userEvent: "input.paste",
         })
@@ -263,72 +252,4 @@ function useConsumePendingCursorAtEnd(
     })
     return () => cancelAnimationFrame(raf)
   }, [pending, openPath, value, viewRef, clear, hostRef])
-}
-
-const FIND_HIGHLIGHT_MS = 1700
-
-function usePendingScroll(
-  viewRef: React.RefObject<EditorView | null>,
-  frontmatterLines: number,
-) {
-  const pending = useStore((s) => s.pendingScroll)
-  const setPending = useStore((s) => s.setPendingScroll)
-  const openPath = useStore((s) => s.openDoc?.path ?? null)
-  const activeRequest = useRef<number | null>(null)
-  const clearTimer = useRef<number | null>(null)
-
-  useEffect(() => {
-    const view = viewRef.current
-    if (clearTimer.current !== null) {
-      window.clearTimeout(clearTimer.current)
-      clearTimer.current = null
-    }
-    if (!pending || !openPath || pending.path !== openPath) {
-      if (view && activeRequest.current !== null) applyRawFindHighlight(view, null)
-      activeRequest.current = null
-      return
-    }
-    // Defer a frame so the value-sync effect has applied the new file's
-    // content before we walk the doc for the match.
-    const raf = requestAnimationFrame(() => {
-      const view = viewRef.current
-      if (!view) return
-      if (pending.kind === "find-raw") {
-        activeRequest.current = pending.requestId
-        applyRawFindHighlight(view, { from: pending.from, to: pending.to })
-        clearTimer.current = window.setTimeout(() => {
-          if (activeRequest.current !== pending.requestId) return
-          const currentView = viewRef.current
-          if (currentView) applyRawFindHighlight(currentView, null)
-          activeRequest.current = null
-          clearTimer.current = null
-        }, FIND_HIGHLIGHT_MS)
-        return
-      }
-      if (pending.kind !== "vault-reveal") return
-      if (activeRequest.current !== null) {
-        applyRawFindHighlight(view, null)
-        activeRequest.current = null
-      }
-      const line = Math.max(1, pending.line - frontmatterLines)
-      const pos = pending.caseSensitive === undefined
-        ? scrollViewToMatch(view, pending.matchText, pending.occurrence, line)
-        : scrollViewToMatch(view, pending.matchText, pending.occurrence, line, {
-            caseSensitive: pending.caseSensitive,
-          })
-      if (pos) {
-        requestAnimationFrame(() => {
-          const v = viewRef.current
-          if (!v) return
-          flashHighlight(findLineElement(v, pos.from))
-        })
-      }
-      setPending(null)
-    })
-    return () => cancelAnimationFrame(raf)
-  }, [pending, openPath, viewRef, setPending, frontmatterLines])
-
-  useEffect(() => () => {
-    if (clearTimer.current !== null) window.clearTimeout(clearTimer.current)
-  }, [])
 }

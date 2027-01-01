@@ -208,7 +208,8 @@ async function restoreLastFile(vaultPath: string, legacyVaultPath?: string) {
     ?? (legacyVaultPath ? s.recentFilesByVault[legacyVaultPath]?.[0] : undefined)
   if (!saved) return
   const result = await revealPath(saved)
-  if (result === "found" && useStore.getState().rootPath === vaultPath) {
-    useStore.getState().setSelected(saved)
+  const current = useStore.getState()
+  if (result === "found" && current.rootPath === vaultPath && !current.selectedPath && !current.openDoc) {
+    current.setSelected(saved)
   }
 }

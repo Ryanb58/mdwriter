@@ -25,6 +25,7 @@ export function ListField({
             >
               <span className="text-text">{String(v)}</span>
               <button
+                aria-label={`Remove item ${String(v)}`}
                 onClick={() => remove(i)}
                 className="text-text-subtle hover:text-danger transition-colors"
               >
@@ -38,7 +39,7 @@ export function ListField({
         value={draft}
         placeholder="Add item…"
         onChange={(e) => setDraft(e.target.value)}
-        onKeyDown={(e) => { if (e.key === "Enter") add() }}
+        onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) add() }}
         className="text-[12px] rounded px-1.5 py-1 hover:bg-elevated focus:bg-elevated focus:ring-1 focus:ring-accent-soft placeholder:text-text-subtle transition-colors"
       />
     </div>

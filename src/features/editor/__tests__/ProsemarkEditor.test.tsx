@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, render } from "@testing-library/react"
+import { act, cleanup, fireEvent, render } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { EditorView } from "@codemirror/view"
 import { undo, undoDepth } from "@codemirror/commands"
@@ -13,10 +13,15 @@ vi.mock("../../../lib/vaultNotes", () => ({
   useOnDemandVaultNotes: () => ({ notes: [], status: "idle", error: null }),
   fetchVaultNotes: async () => [],
 }))
-vi.mock("../useRawImagePaste", () => ({ useRawImagePaste: () => {} }))
+const saveImage = vi.hoisted(() => vi.fn())
+vi.mock("../../../lib/imagePaste", async (original) => ({
+  ...(await original<typeof import("../../../lib/imagePaste")>()),
+  saveImage,
+}))
 vi.mock("../useLinkActivation", () => ({ useLinkActivation: () => {} }))
 vi.mock("@tauri-apps/api/core", () => ({ convertFileSrc: (p: string) => `asset://${p}` }))
-vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ readText: async () => "" }))
+const clipboard = vi.hoisted(() => ({ readText: vi.fn() }))
+vi.mock("@tauri-apps/plugin-clipboard-manager", () => clipboard)
 
 import { ProsemarkEditor } from "../ProsemarkEditor"
 
@@ -87,6 +92,45 @@ describe("ProsemarkEditor", () => {
     type(viewOf(container), "b")
     expect(onChange).toHaveBeenCalledTimes(1)
     expect(onChange).toHaveBeenCalledWith("ab")
+  })
+
+  it("does not paste late clipboard text into the next note", async () => {
+    let finish!: (value: string) => void
+    clipboard.readText.mockReturnValueOnce(new Promise<string>((resolve) => { finish = resolve }))
+    const onChange = vi.fn()
+    const { container, rerender } = render(<ProsemarkEditor value="A" onChange={onChange} />)
+    const view = viewOf(container)
+    fireEvent.keyDown(view.contentDOM, { key: "v", ctrlKey: true, shiftKey: true })
+    act(() => useStore.getState().openAnalyzedDocument("/vault/b.md", "B", "disk"))
+    rerender(<ProsemarkEditor value="B" docRev={useStore.getState().docRev} onChange={onChange} />)
+    await act(async () => finish("from A"))
+    expect(view.state.doc.toString()).toBe("B")
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
+  it("does not save or link image bytes read after switching notes", async () => {
+    useStore.setState({ rootPath: "/vault" })
+    let finish!: (bytes: ArrayBuffer) => void
+    const arrayBuffer = vi.fn(() => new Promise<ArrayBuffer>((resolve) => { finish = resolve }))
+    const file = { type: "image/png", arrayBuffer }
+    const { container } = render(<ProsemarkEditor value="A" onChange={vi.fn()} />)
+    const view = viewOf(container)
+    fireEvent.paste(view.dom, { clipboardData: { items: [], files: [file], types: ["Files"] } })
+    expect(arrayBuffer).toHaveBeenCalledOnce()
+    act(() => useStore.getState().openAnalyzedDocument("/vault/b.md", "B", "disk"))
+    await act(async () => finish(new ArrayBuffer(4)))
+    expect(saveImage).not.toHaveBeenCalled()
+  })
+
+  it("places the caret after multiline Windows clipboard text", async () => {
+    clipboard.readText.mockResolvedValueOnce("A\r\nB")
+    const { container } = render(<ProsemarkEditor value="" onChange={vi.fn()} />)
+    const view = viewOf(container)
+    await act(async () => {
+      fireEvent.keyDown(view.contentDOM, { key: "V", ctrlKey: true, shiftKey: true })
+    })
+    expect(view.state.doc.toString()).toBe("A\nB")
+    expect(view.state.selection.main.head).toBe(3)
   })
 
   it("applies external value updates without echoing", () => {

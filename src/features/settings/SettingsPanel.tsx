@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
+import { hasBlockingDialog, useFocusTrap } from "../../layout/useFocusTrap"
 import { emitToThisWindow, listenForThisWindow } from "../../lib/windowEvents"
 import { getVersion } from "@tauri-apps/api/app"
 import { X, Sun, Moon, Monitor, ArrowClockwise } from "@phosphor-icons/react"
@@ -12,6 +13,8 @@ export function SettingsPanel() {
   const settings = useStore((s) => s.settings)
   const setSetting = useStore((s) => s.setSetting)
   const [appVersion, setAppVersion] = useState<string>("")
+  const dialogRef = useRef<HTMLDivElement>(null)
+  useFocusTrap(dialogRef, open, () => setOpen(false))
 
   useEffect(() => {
     getVersion().then(setAppVersion).catch(() => {})
@@ -22,12 +25,9 @@ export function SettingsPanel() {
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       const meta = e.metaKey || e.ctrlKey
-      if (meta && e.key === ",") {
+      if (meta && !e.altKey && e.key === "," && !e.defaultPrevented && !hasBlockingDialog(dialogRef.current)) {
         e.preventDefault()
         setOpen(!useStore.getState().settingsOpen)
-      }
-      if (e.key === "Escape" && useStore.getState().settingsOpen) {
-        setOpen(false)
       }
     }
     document.addEventListener("keydown", onKey)
@@ -36,8 +36,10 @@ export function SettingsPanel() {
 
   // Native menu bridge — opens Settings when the user clicks the menu item.
   useEffect(() => {
-    const unlistenP = listenForThisWindow("menu:settings", () => setOpen(true))
-    return () => { unlistenP.then((u) => u()) }
+    const unlistenP = listenForThisWindow("menu:settings", () => {
+      if (!hasBlockingDialog()) setOpen(true)
+    }).catch(() => null)
+    return () => { void unlistenP.then((u) => u?.()) }
   }, [setOpen])
 
   function handle<K extends keyof typeof settings>(key: K, value: (typeof settings)[K]) {
@@ -56,12 +58,16 @@ export function SettingsPanel() {
       onClick={() => setOpen(false)}
     >
       <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-title"
         className="w-[560px] max-w-[92vw] max-h-[80vh] flex flex-col rounded-xl bg-elevated border border-border-strong overflow-hidden"
         onClick={(e) => e.stopPropagation()}
         style={{ boxShadow: "0 24px 48px -12px oklch(0 0 0 / 0.6), 0 4px 8px oklch(0 0 0 / 0.3)" }}
       >
         <header className="flex items-center justify-between px-5 py-3 border-b border-border">
-          <h2 className="text-[14px] font-semibold text-text">Settings</h2>
+          <h2 id="settings-title" className="text-[14px] font-semibold text-text">Settings</h2>
           <button
             onClick={() => setOpen(false)}
             className="p-1 rounded text-text-subtle hover:text-text hover:bg-surface transition-colors"

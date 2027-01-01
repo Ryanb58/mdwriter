@@ -43,8 +43,8 @@ const stack: TrapEntry[] = []
 /** Workspace shortcuts can run over a responsive drawer, but shouldn't
  * change the document or open a second dialog behind a modal. */
 export function hasBlockingDialog(owner?: HTMLElement | null): boolean {
-  const modal = document.querySelector('[aria-modal="true"]:not(.layout-panel)')
-  return modal !== null && modal !== owner
+  const modals = document.querySelectorAll('[aria-modal="true"]:not(.layout-panel)')
+  return Array.from(modals).some((modal) => modal !== owner)
 }
 
 function topTrap(): TrapEntry | undefined {

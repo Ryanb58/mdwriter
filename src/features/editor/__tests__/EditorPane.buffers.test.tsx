@@ -89,6 +89,15 @@ describe("EditorPane buffer wiring", () => {
     expect(useStore.getState().openDoc?.text).toBe(`${frontmatter}Edited body`)
   })
 
+  it.each(["\n", "\r\n"])("counts the closing fence at EOF in the search offset (EOL %j)", async (eol) => {
+    const text = ["---", "title: x", "---"].join(eol)
+    useStore.getState().openAnalyzedDocument("/vault/note.md", text, "disk")
+    render(<EditorPane />)
+
+    expect(await screen.findByTestId("frontmatter-lines")).toHaveTextContent("3")
+    expect(screen.getByTestId("block-value")).toBeEmptyDOMElement()
+  })
+
   it("shows the retry state without mounting an editor after an initial read failure", () => {
     useStore.setState({
       loadError: { path: "/vault/missing.md", message: "missing file" },

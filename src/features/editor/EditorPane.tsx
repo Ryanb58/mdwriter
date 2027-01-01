@@ -133,7 +133,9 @@ function ProsemarkEditorHost({ docRev }: { docRev: number }) {
   const fmEnd = findFrontmatterEnd(text)
   const body = text.slice(fmEnd)
   const eol = lineEnding(body.includes("\n") ? body : text)
-  const frontmatterLines = text.slice(0, fmEnd).split("\n").length - 1
+  // A closing fence at EOF still occupies a searchable line.
+  const frontmatterLines = fmEnd === 0 ? 0
+    : text.slice(0, fmEnd).split("\n").length - (text[fmEnd - 1] === "\n" ? 1 : 0)
 
   const onChange = useCallback((nextBody: string) => {
     const state = useStore.getState()

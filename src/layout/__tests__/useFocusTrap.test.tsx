@@ -2,7 +2,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react"
 import { useRef, useState, type ReactNode } from "react"
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest"
-import { useFocusTrap } from "../useFocusTrap"
+import { hasBlockingDialog, useFocusTrap } from "../useFocusTrap"
 
 beforeAll(() => {
   // jsdom has no layout, so offsetParent is always null; the hook filters on it.
@@ -14,6 +14,30 @@ beforeAll(() => {
   })
 })
 afterEach(() => vi.useRealTimers())
+
+describe("hasBlockingDialog", () => {
+  it("blocks palette shortcuts when a save conflict appears later in DOM order", () => {
+    render(
+      <>
+        <div role="dialog" aria-modal="true" aria-label="Palette" />
+        <div role="alertdialog" aria-modal="true" aria-label="Save conflict" />
+      </>,
+    )
+    expect(hasBlockingDialog(screen.getByRole("dialog"))).toBe(true)
+    expect(hasBlockingDialog(screen.getByRole("alertdialog"))).toBe(true)
+  })
+
+  it("allows a lone dialog's own shortcuts but blocks workspace shortcuts", () => {
+    render(<div role="dialog" aria-modal="true" />)
+    expect(hasBlockingDialog(screen.getByRole("dialog"))).toBe(false)
+    expect(hasBlockingDialog()).toBe(true)
+  })
+
+  it("allows workspace shortcuts over a responsive drawer", () => {
+    render(<div role="dialog" aria-modal="true" className="layout-panel" />)
+    expect(hasBlockingDialog()).toBe(false)
+  })
+})
 
 function Host({ onEscape, buttons = 2 }: { onEscape?: () => void; buttons?: number }) {
   const [active, setActive] = useState(false)

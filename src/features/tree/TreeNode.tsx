@@ -9,7 +9,7 @@ import { useStore } from "../../lib/store"
 import { errorText, showToast } from "../../lib/toast"
 import { useTreeActions } from "./useTreeActions"
 import { TreeContextMenu, type ContextActionGroup } from "./TreeContextMenu"
-import { isMarkdown, parent, relativeTo } from "../../lib/paths"
+import { fileExtension, isMarkdown, parent, relativeTo } from "../../lib/paths"
 import { handleRowClick } from "./selection"
 import { useRowDnd } from "./useTreeDnd"
 import { loadDirectory } from "./treeLoader"
@@ -350,7 +350,10 @@ function TreeNodeViewImpl({
           <input
             autoFocus
             aria-label={isDir ? "Rename folder" : "Rename file"}
-            onFocus={(e) => e.currentTarget.select()}
+            onFocus={({ currentTarget: input }) => {
+              const suffix = isDir || isMarkdown(node.name) ? "" : fileExtension(input.value)
+              input.setSelectionRange(0, input.value.length - suffix.length)
+            }}
             value={draftName}
             onChange={(e) => setDraftName(e.target.value)}
             onBlur={commitRename}

@@ -70,6 +70,17 @@ describe("targeted sidebar refresh", () => {
     expect(harness.refreshDirectories).toHaveBeenCalledWith(["/vault/inbox"])
   })
 
+  it.each([
+    ["photo.v2.PNG", "cover", "cover.PNG"],
+    ["photo.png", "cover.jpg", "cover.jpg"],
+    ["photo.png", "cover.png", "cover.png"],
+    [".env", "config", "config"],
+    ["README", "intro", "intro"],
+  ])("renames %s with input %s to %s", async (oldName, input, expected) => {
+    await useTreeActions().rename(`/vault/${oldName}`, input)
+    expect(harness.renamePath).toHaveBeenCalledWith(`/vault/${oldName}`, `/vault/${expected}`)
+  })
+
   it("preserves hidden markdown suffixes but never appends a suffix to a folder", async () => {
     const folder = { kind: "dir" as const, name: "v1.0", path: "/vault/v1.0", loaded: false, children: [] }
     useStore.setState({

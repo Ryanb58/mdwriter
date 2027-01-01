@@ -17,6 +17,12 @@ export function isMarkdown(p: string): boolean {
   return /\.(md|markdown)$/i.test(p)
 }
 
+/** Includes the dot; a leading dot alone doesn't give a dotfile an extension. */
+export function fileExtension(name: string): string {
+  const dot = name.lastIndexOf(".")
+  return dot > 0 && dot < name.length - 1 ? name.slice(dot) : ""
+}
+
 /** Rename inputs hide the Markdown suffix. A dot in the title (e.g.
  * "Release 2.1") isn't a request to turn a note into a non-Markdown file. */
 export function markdownFileName(oldName: string, title: string): string {

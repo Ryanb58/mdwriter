@@ -21,9 +21,9 @@ function Tree({ node }: { node: TreeNode }) {
   )
 }
 
-function startRename() {
-  act(() => useStore.getState().setRenamingPath(a.path))
-  const input = screen.getByRole("textbox")
+function startRename(path = a.path) {
+  act(() => useStore.getState().setRenamingPath(path))
+  const input = screen.getByRole<HTMLInputElement>("textbox")
   expect(document.activeElement).toBe(input)
   return input
 }
@@ -40,6 +40,22 @@ describe("TreeNodeView inline rename focus", () => {
       pinnedPaths: [],
       renamingPath: null,
     })
+  })
+
+  it.each([
+    ["file", "photo.v2.PNG", "photo.v2.PNG", "photo.v2"],
+    ["file", "Release 2.1.md", "Release 2.1", "Release 2.1"],
+    ["file", ".env", ".env", ".env"],
+    ["dir", "v1.0", "v1.0", "v1.0"],
+  ] as const)("selects the editable stem for %s %s", (kind, name, value, selected) => {
+    const path = `/vault/${name}`
+    const node: TreeNode = kind === "dir"
+      ? { kind, name, path, loaded: false, children: [] }
+      : { kind, name, path }
+    render(<Tree node={node} />)
+    const input = startRename(path)
+    expect(input.value).toBe(value)
+    expect([input.selectionStart, input.selectionEnd]).toEqual([0, selected.length])
   })
 
   it("Escape returns focus to the row", () => {

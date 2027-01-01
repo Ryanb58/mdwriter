@@ -18,6 +18,9 @@ test.beforeEach(async ({ page }) => {
       return path
     }
     ipc.listChats = async () => []
+    ipc.listMarkdownNotes = async () => [...notes.keys()].map((path) => ({
+      path, rel: path.slice("/vault/".length), name: path.slice("/vault/".length, -3),
+    }))
     ipc.searchVault = async () => ({
       hits: [
         { path: "/vault/Alpha.md", line: 6, colStart: 0, colEnd: 6, snippet: "needle needle" },
@@ -40,7 +43,7 @@ test.beforeEach(async ({ page }) => {
 test("editing and switching files preserves the heading, YAML and Windows line breaks", async ({ page }) => {
   const editor = page.locator(".cm-content")
   await expect(editor).not.toContainText("title:")
-  await editor.press("Control+End")
+  await editor.press("ControlOrMeta+End")
   await page.keyboard.type(" edited")
   await page.getByRole("treeitem", { name: /Beta/ }).click()
   await expect(editor).toContainText("Other note")
@@ -118,6 +121,28 @@ test("a failed read names the inaccessible file and lets you return to the prior
   await page.getByRole("button", { name: "Back to note" }).click()
   await expect(page.locator(".cm-content")).toContainText("last needle")
   await expect(page.getByRole("treeitem", { name: /Alpha/ })).toHaveAttribute("aria-selected", "true")
+})
+
+test("a save conflict keeps shortcuts and focus out of the palette underneath", async ({ page }) => {
+  await page.keyboard.press("ControlOrMeta+p")
+  const palette = page.getByRole("dialog", { name: "Open file" })
+  const input = palette.getByRole("combobox")
+  await input.fill("Alpha")
+
+  // Deliver the conflict after the palette opens without racing the autosave timer.
+  await page.evaluate(async () => {
+    const { useStore } = await import("/src/lib/store.ts")
+    useStore.getState().setSaveConflict({
+      path: "/vault/Alpha.md", expectedDigest: "original", actualDigest: "external", dismissed: false,
+    })
+  })
+  const keepEditing = page.getByRole("button", { name: "Keep editing" })
+  await expect(keepEditing).toBeFocused()
+  await page.keyboard.press("ControlOrMeta+Shift+f")
+  await expect(keepEditing).toBeFocused()
+  await page.keyboard.press("Escape")
+  await expect(input).toBeFocused()
+  await expect(input).toHaveValue("Alpha")
 })
 
 test("Settings owns focus and restores it without opening a second dialog", async ({ page }) => {

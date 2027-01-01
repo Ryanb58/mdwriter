@@ -1,7 +1,7 @@
 import { ipc } from "../../lib/ipc"
 import { useStore } from "../../lib/store"
 import { errorText, showToast } from "../../lib/toast"
-import { joinPath, parent, basename, markdownFileName } from "../../lib/paths"
+import { joinPath, parent, basename, fileExtension, isMarkdown, markdownFileName } from "../../lib/paths"
 import { findNode } from "./findNode"
 import { beginOpenDocPathMutation } from "../../lib/writeDoc"
 import {
@@ -99,6 +99,11 @@ export async function createNewFile(parentDir: string) {
   useStore.getState().setSelected(candidate)
 }
 
+function renamedFileName(oldName: string, newName: string): string {
+  if (isMarkdown(oldName)) return markdownFileName(oldName, newName)
+  return fileExtension(newName) ? newName : newName + fileExtension(oldName)
+}
+
 const treeActions = {
     newFile: createNewFile,
     async newFolder(parentDir: string) {
@@ -127,7 +132,7 @@ const treeActions = {
     async rename(from: string, newBasename: string): Promise<string> {
       const oldName = basename(from)
       const isFolder = findNode(useStore.getState().tree, from)?.kind === "dir"
-      const normalized = isFolder ? newBasename : markdownFileName(oldName, newBasename)
+      const normalized = isFolder ? newBasename : renamedFileName(oldName, newBasename)
       const to = joinPath(parent(from), normalized)
       if (to === from) return from
       const guard = await beginOpenDocPathMutation([from])

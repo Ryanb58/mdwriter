@@ -14,6 +14,7 @@ import { useRawImagePaste } from "./useRawImagePaste"
 import { useLinkActivation } from "./useLinkActivation"
 import { useLoadedVaultNotes, useOnDemandVaultNotes } from "../../lib/vaultNotes"
 import { useStore } from "../../lib/store"
+import { showToast } from "../../lib/toast"
 import { headingCommitRelevant } from "./useAutoRename"
 import { rawHeadingCommitted } from "./headingSync"
 import { scrollViewToMatch } from "./scrollViewToMatch"
@@ -332,21 +333,14 @@ function useConsumePendingCursorAtEnd(
   }, [pending, openPath, value, viewRef, clear, hostRef])
 }
 
-const FIND_HIGHLIGHT_MS = 1700
-
-function usePendingScroll(viewRef: React.RefObject<EditorView | null>) {
+export function usePendingScroll(viewRef: React.RefObject<EditorView | null>, frontmatterLines = 0) {
   const pending = useStore((s) => s.pendingScroll)
   const setPending = useStore((s) => s.setPendingScroll)
   const openPath = useStore((s) => s.openDoc?.path ?? null)
   const activeRequest = useRef<number | null>(null)
-  const clearTimer = useRef<number | null>(null)
 
   useEffect(() => {
     const view = viewRef.current
-    if (clearTimer.current !== null) {
-      window.clearTimeout(clearTimer.current)
-      clearTimer.current = null
-    }
     if (!pending || !openPath || pending.path !== openPath) {
       if (view && activeRequest.current !== null) applyRawFindHighlight(view, null)
       activeRequest.current = null
@@ -360,13 +354,6 @@ function usePendingScroll(viewRef: React.RefObject<EditorView | null>) {
       if (pending.kind === "find-raw") {
         activeRequest.current = pending.requestId
         applyRawFindHighlight(view, { from: pending.from, to: pending.to })
-        clearTimer.current = window.setTimeout(() => {
-          if (activeRequest.current !== pending.requestId) return
-          const currentView = viewRef.current
-          if (currentView) applyRawFindHighlight(currentView, null)
-          activeRequest.current = null
-          clearTimer.current = null
-        }, FIND_HIGHLIGHT_MS)
         return
       }
       if (pending.kind !== "vault-reveal") return
@@ -374,24 +361,36 @@ function usePendingScroll(viewRef: React.RefObject<EditorView | null>) {
         applyRawFindHighlight(view, null)
         activeRequest.current = null
       }
-      const pos = pending.caseSensitive === undefined
-        ? scrollViewToMatch(view, pending.matchText, pending.occurrence, pending.line)
-        : scrollViewToMatch(view, pending.matchText, pending.occurrence, pending.line, {
-            caseSensitive: pending.caseSensitive,
-          })
+      if (pending.line <= frontmatterLines) {
+        // The requested hit isn't rendered in block view. Let the user
+        // choose source mode rather than jumping to unrelated body text.
+        setPending(null)
+        const rev = useStore.getState().docRev
+        showToast("This match is in the note’s frontmatter.", {
+          action: { label: "View source", onClick: () => {
+            const state = useStore.getState()
+            if (state.docRev !== rev || state.openDoc?.path !== openPath) return
+            state.requestEditorMode("raw")
+            state.setPendingScroll(pending)
+          } },
+        })
+        return
+      }
+      const line = pending.line - frontmatterLines
+      const pos = scrollViewToMatch(view, pending.matchText, pending.occurrence, line, {
+        caseSensitive: pending.caseSensitive,
+        preferLine: true,
+      })
       if (pos) {
+        const doc = view.state.doc
         requestAnimationFrame(() => {
           const v = viewRef.current
-          if (!v) return
+          if (!v || v.state.doc !== doc) return
           flashHighlight(findLineElement(v, pos.from))
         })
       }
       setPending(null)
     })
     return () => cancelAnimationFrame(raf)
-  }, [pending, openPath, viewRef, setPending])
-
-  useEffect(() => () => {
-    if (clearTimer.current !== null) window.clearTimeout(clearTimer.current)
-  }, [])
+  }, [pending, openPath, viewRef, setPending, frontmatterLines])
 }

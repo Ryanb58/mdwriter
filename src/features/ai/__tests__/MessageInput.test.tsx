@@ -30,6 +30,7 @@ vi.mock("../../../lib/ipc", async (importOriginal) => {
 })
 
 import { ipc } from "../../../lib/ipc"
+import { sendPrompt } from "../useAiSession"
 import { useStore } from "../../../lib/store"
 import { MessageInput, textRangeFor } from "../MessageInput"
 import { readEditorState, renderTextToEditor, setCaretAtTextOffset } from "../composerDOM"
@@ -87,6 +88,16 @@ describe("textRangeFor (4.C8)", () => {
 })
 
 describe("MessageInput composer", () => {
+  it("keeps the draft while Enter confirms an IME candidate", () => {
+    vi.mocked(sendPrompt).mockClear()
+    render(<MessageInput />)
+    const el = editor()
+    typeInto(el, "東京")
+    fireEvent.keyDown(el, { key: "Enter", isComposing: true })
+    expect(sendPrompt).not.toHaveBeenCalled()
+    expect(readEditorState(el).text).toBe("東京")
+  })
+
   it("replaces an @ trigger that follows a skill pill at the right offsets (4.C8)", () => {
     render(<MessageInput />)
     const el = editor()

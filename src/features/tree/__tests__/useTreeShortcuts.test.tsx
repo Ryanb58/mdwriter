@@ -60,6 +60,19 @@ afterEach(() => {
 })
 
 describe("tree Delete/Backspace still works where it belongs", () => {
+  it.each([
+    ["/vault/Other.md", "Move 2 items to trash?"],
+    ["/vault/Outside.md", 'Move "Outside.md" to trash?'],
+  ])("uses the multi-selection only when it contains the focused row %s", (path, message) => {
+    useStore.setState({ selectedPaths: new Set(["/vault/Important.md", "/vault/Other.md"]) })
+    render(<><Shortcuts /><Tree /></>)
+    const row = screen.getByTestId("row")
+    row.dataset.path = path
+    row.focus()
+    fireEvent.keyDown(row, { key: "Delete" })
+    expect(usePromptStore.getState().confirm?.message).toBe(message)
+  })
+
   for (const key of ["Delete", "Backspace"]) {
     it(`${key} with focus on a tree row asks to trash the selection`, () => {
       render(<><Shortcuts /><Tree /></>)

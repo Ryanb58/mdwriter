@@ -16,11 +16,23 @@ export function scrollViewToMatch(
   needle: string,
   occurrence: number,
   fallbackLine: number,
-  options?: TextMatchOptions,
+  options?: TextMatchOptions & { preferLine?: boolean },
 ): { from: number; to: number } | null {
   if (!needle) {
     scrollViewToLine(view, fallbackLine)
     return null
+  }
+  // Rust returns the first hit per matching line. Earlier lines can
+  // contain multiple matches, or be hidden frontmatter in live preview.
+  // Only fall back to a full walk if the line no longer matches.
+  if (options?.preferLine && fallbackLine >= 1 && fallbackLine <= view.state.doc.lines) {
+    const line = view.state.doc.line(fallbackLine)
+    const first = findRanges(line.text, needle, options)[0]
+    if (first) {
+      const from = line.from + first.from
+      jumpTo(view, from)
+      return { from, to: line.from + first.to }
+    }
   }
   const target = Math.max(0, Math.floor(occurrence))
   // Same matcher as in-note Find (4.C4): ranges are in original-document

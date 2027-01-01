@@ -1,7 +1,12 @@
 import { describe, it, expect } from "vitest"
 import { inferType } from "../inferType"
+import { getFrontmatterValues, setFrontmatterField } from "../../../lib/doc"
 
 describe("inferType", () => {
+  it("keeps the list editor after removing its last item", () => {
+    const text = setFrontmatterField("---\r\ntags:\r\n  - only\r\n---\r\n", "tags", [])
+    expect(inferType(getFrontmatterValues(text).tags)).toBe("list")
+  })
   it("detects primitives", () => {
     expect(inferType("hello")).toBe("string")
     expect(inferType(42)).toBe("number")

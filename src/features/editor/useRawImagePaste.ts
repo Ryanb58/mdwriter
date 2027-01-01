@@ -35,11 +35,15 @@ function firstImageFromItems(items: DataTransferItemList | null): File | null {
 
 async function insertImageBytes(
   view: EditorView,
-  bytes: Uint8Array,
+  readBytes: () => Promise<Uint8Array | null>,
   mime: string,
 ): Promise<void> {
   const { rootPath, openDoc, settings, docRev } = useStore.getState()
   if (!rootPath || !openDoc) return
+  // Capture the destination before the first await, including clipboard
+  // and File reads. The same CodeMirror view is reused across notes.
+  const bytes = await readBytes()
+  if (!bytes || !view.dom.isConnected || useStore.getState().docRev !== docRev) return
   const result = await saveImage({
     bytes,
     mime,
@@ -67,13 +71,11 @@ async function insertImageBytes(
     changes: { from, to, insert },
     selection: { anchor: from + insert.length },
   })
-  view.focus()
 }
 
 async function insertImage(view: EditorView, file: File): Promise<void> {
-  const bytes = new Uint8Array(await file.arrayBuffer())
   const mime = file.type || guessMimeFromName(file.name) || "application/octet-stream"
-  await insertImageBytes(view, bytes, mime)
+  await insertImageBytes(view, async () => new Uint8Array(await file.arrayBuffer()), mime)
 }
 
 export function useRawImagePaste(
@@ -86,7 +88,7 @@ export function useRawImagePaste(
 
     function onPaste(e: ClipboardEvent) {
       const cd = e.clipboardData
-      const file = firstImageFromItems(cd?.items ?? null)
+      const file = firstImageFromItems(cd?.items ?? null) ?? firstImageFromFiles(cd?.files ?? null)
       if (file) {
         e.preventDefault()
         void insertImage(view!, file).catch((err) => {
@@ -105,8 +107,7 @@ export function useRawImagePaste(
         e.preventDefault()
         void (async () => {
           try {
-            const bytes = await readClipboardImageAsPng()
-            if (bytes) await insertImageBytes(view!, bytes, "image/png")
+            await insertImageBytes(view!, readClipboardImageAsPng, "image/png")
           } catch (err) {
             console.error("[image paste] raw clipboard fallback failed:", err)
             showToast(`Couldn't paste image: ${errorText(err)}`, { kind: "error" })

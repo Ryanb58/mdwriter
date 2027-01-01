@@ -2,11 +2,12 @@
 import { createEvent, fireEvent, render, renderHook, screen } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { useStore } from "../../../lib/store"
-import { flushOpenDocSave } from "../../../lib/writeDoc"
+import { flushOpenDocSave, retryOpenDocSave } from "../../../lib/writeDoc"
 import { useAutoSave } from "../useAutoSave"
 
 vi.mock("../../../lib/writeDoc", () => ({
   flushOpenDocSave: vi.fn().mockResolvedValue(undefined),
+  retryOpenDocSave: vi.fn().mockResolvedValue(undefined),
   scheduleOpenDocSave: vi.fn(),
 }))
 vi.mock("@tauri-apps/api/window", () => ({
@@ -45,6 +46,14 @@ describe("useAutoSave save-now shortcut", () => {
 
     expect(fireEvent.keyDown(screen.getByRole("textbox"), { metaKey: true, key: "s" })).toBe(false)
     expect(flushOpenDocSave).not.toHaveBeenCalled()
+  })
+
+  it("retries a failed save without requiring another edit first", () => {
+    useStore.getState().openAnalyzedDocument(path, "draft", "disk")
+    useStore.getState().patchOpenDoc({ saveStatus: "error", dirty: true })
+    renderHook(useAutoSave)
+    pressKey({ ctrlKey: true, key: "s" })
+    expect(retryOpenDocSave).toHaveBeenCalledOnce()
   })
 
   it("ignores Cmd+S while a modal is open", () => {

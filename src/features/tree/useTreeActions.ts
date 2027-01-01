@@ -1,7 +1,8 @@
 import { ipc } from "../../lib/ipc"
 import { useStore } from "../../lib/store"
 import { errorText, showToast } from "../../lib/toast"
-import { joinPath, parent, basename } from "../../lib/paths"
+import { joinPath, parent, basename, markdownFileName } from "../../lib/paths"
+import { findNode } from "./findNode"
 import { beginOpenDocPathMutation } from "../../lib/writeDoc"
 import {
   remapOpenDocumentPath,
@@ -73,6 +74,7 @@ function isAlreadyExistsError(e: unknown): boolean {
 }
 
 export async function createNewFile(parentDir: string) {
+  const root = useStore.getState().rootPath
   let n = 1
   let candidate = joinPath(parentDir, "untitled.md")
   while (true) {
@@ -88,6 +90,7 @@ export async function createNewFile(parentDir: string) {
     }
   }
   await refreshDirectories([parentDir])
+  if (useStore.getState().rootPath !== root) return
   useStore.getState().toggleFolderExpanded(parentDir, true)
   // Flag this path so the editor that opens it lands the cursor at end
   // of the seeded `# ` heading. Must be set before setSelected so the
@@ -99,6 +102,7 @@ export async function createNewFile(parentDir: string) {
 const treeActions = {
     newFile: createNewFile,
     async newFolder(parentDir: string) {
+      const root = useStore.getState().rootPath
       let n = 1
       let candidate = joinPath(parentDir, "untitled folder")
       while (true) {
@@ -114,6 +118,7 @@ const treeActions = {
         }
       }
       await refreshDirectories([parentDir])
+      if (useStore.getState().rootPath !== root) return
       useStore.getState().toggleFolderExpanded(parentDir, true)
       useStore.getState().setSelected(candidate)
       useStore.getState().setRenamingPath(candidate)
@@ -121,10 +126,10 @@ const treeActions = {
     /** Resolves with the renamed item's new path. */
     async rename(from: string, newBasename: string): Promise<string> {
       const oldName = basename(from)
-      const dot = oldName.lastIndexOf(".")
-      const oldExt = dot > 0 ? oldName.slice(dot) : ""
-      const normalized = newBasename.includes(".") || !oldExt ? newBasename : newBasename + oldExt
+      const isFolder = findNode(useStore.getState().tree, from)?.kind === "dir"
+      const normalized = isFolder ? newBasename : markdownFileName(oldName, newBasename)
       const to = joinPath(parent(from), normalized)
+      if (to === from) return from
       const guard = await beginOpenDocPathMutation([from])
       try {
         noteSelfWrite(from)

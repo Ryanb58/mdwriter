@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react"
 import { X } from "@phosphor-icons/react"
-import { useFocusTrap } from "../../layout/useFocusTrap"
+import { hasBlockingDialog, useFocusTrap } from "../../layout/useFocusTrap"
 
 type Shortcut = { keys: string[]; label: string }
 type Group = { title: string; shortcuts: Shortcut[] }
@@ -77,7 +77,7 @@ export function ShortcutsModal() {
       if (meta && !e.altKey && (e.key === "/" || e.key === "?")) {
         // CodeMirror binds Mod-/ to toggle-comment in raw mode; if the
         // editor already claimed the keystroke, yield to it.
-        if (e.defaultPrevented) return
+        if (e.defaultPrevented || hasBlockingDialog(cardRef.current)) return
         e.preventDefault()
         setOpen((o) => !o)
       }

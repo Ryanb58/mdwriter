@@ -3,6 +3,7 @@ import { useStore } from "../../lib/store"
 import {
   scheduleOpenDocSave,
   flushOpenDocSave,
+  retryOpenDocSave,
 } from "../../lib/writeDoc"
 import { ipc } from "../../lib/ipc"
 
@@ -32,7 +33,10 @@ export function useAutoSave() {
       const current = useStore.getState().openDoc
       if (!current) return
       e.preventDefault()
-      void flushOpenDocSave(current.path).catch(() => {})
+      const save = current.saveStatus === "error"
+        ? retryOpenDocSave()
+        : flushOpenDocSave(current.path)
+      void save.catch(() => {})
     }
 
     document.addEventListener("keydown", onKeyDown)

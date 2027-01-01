@@ -6,6 +6,9 @@ import {
 } from "../headingSync"
 
 describe("extractFirstH1", () => {
+  it("ignores example headings inside a longer Markdown fence", () => {
+    expect(extractFirstH1("````md\n```\n# Example\n```\n````\n  # Real")).toBe("Real")
+  })
   it("skips fenced code blocks", () => {
     expect(extractFirstH1("```bash\n# comment\n```\n\nbody")).toBeNull()
     expect(extractFirstH1("~~~\n# c\n~~~\n# Real")).toBe("Real")
@@ -23,6 +26,9 @@ describe("extractFirstH1", () => {
 })
 
 describe("deriveH1SyncTarget", () => {
+  it("keeps non-Latin words in the filename", () => {
+    expect(deriveH1SyncTarget("# 東京 Notes", "untitled.md")?.fileName).toBe("東京-notes.md")
+  })
   it("returns the slug with the current extension", () => {
     expect(deriveH1SyncTarget("# 2026-11-30\n", "untitled.markdown")?.fileName).toBe("2026-11-30.markdown")
   })

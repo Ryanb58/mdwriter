@@ -119,7 +119,7 @@ describe("EditorPane header", () => {
       await act(async () => {})
 
       expect(harness.renameOpenDoc).toHaveBeenCalledTimes(1)
-      expect(harness.renameOpenDoc).toHaveBeenCalledWith("renamed")
+      expect(harness.renameOpenDoc).toHaveBeenCalledWith("renamed.md")
     })
 
     it("caps the input width and surfaces failures as an error toast", async () => {

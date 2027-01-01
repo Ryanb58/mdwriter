@@ -1,7 +1,22 @@
 import { useFolderPicker } from "./useFolderPicker"
+import { errorText, showToast } from "../../lib/toast"
+import { useState } from "react"
+import { isMacPlatform } from "../editor/useEditorMode"
 
 export function EmptyFolderState() {
   const pick = useFolderPicker()
+  const [opening, setOpening] = useState(false)
+  const modifier = isMacPlatform() ? "⌘" : "Ctrl+"
+  async function chooseFolder() {
+    setOpening(true)
+    try {
+      await pick()
+    } catch (error) {
+      showToast(`Couldn't open folder: ${errorText(error)}`, { kind: "error" })
+    } finally {
+      setOpening(false)
+    }
+  }
   return (
     <div className="flex h-screen w-full items-center justify-center bg-bg text-text">
       <div className="max-w-md px-8">
@@ -14,15 +29,16 @@ export function EmptyFolderState() {
           remembers it for next time.
         </p>
         <button
-          onClick={pick}
+          onClick={chooseFolder}
+          disabled={opening}
           className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-accent text-accent-fg font-medium text-sm hover:opacity-90 transition-opacity"
         >
-          Choose folder…
+          {opening ? "Opening…" : "Choose folder…"}
         </button>
         <div className="mt-10 text-xs text-text-subtle">
-          <span className="font-mono">⌘P</span> to jump between files ·
-          <span className="font-mono ml-2">⌘N</span> for a new note ·
-          <span className="font-mono ml-2">⌘E</span> for raw markdown
+          <span className="font-mono">{modifier}P</span> to jump between files ·
+          <span className="font-mono ml-2">{modifier}N</span> for a new note ·
+          <span className="font-mono ml-2">{modifier}E</span> for raw markdown
         </div>
       </div>
     </div>

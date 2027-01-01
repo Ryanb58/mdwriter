@@ -1,4 +1,5 @@
 import { useEffect } from "react"
+import { hasBlockingDialog } from "../../layout/useFocusTrap"
 import { useStore } from "../../lib/store"
 import { usePromptStore } from "./dndPrompts"
 import { createNewFile } from "./useTreeActions"
@@ -19,8 +20,7 @@ import { targetParentDir } from "./targetDir"
  * listbox, a modal) belongs to that widget: before this rule, Delete on a
  * highlighted chat also queued "Move <open note> to Trash" (RTC-1), and Escape
  * in a modal collapsed the tree's multi-selection instead of closing the
- * modal (RTC-3). Cmd+N always fires — users expect it to work even while
- * typing.
+ * modal (RTC-3). Cmd+N works while typing, outside modal dialogs.
  */
 export function useTreeShortcuts() {
   useEffect(() => {
@@ -54,12 +54,14 @@ export function useTreeShortcuts() {
     }
 
     function onKey(e: KeyboardEvent) {
+      if (e.defaultPrevented || e.isComposing) return
       // Cmd/Ctrl+N runs before the editable-target gate so it works while
       // the editor is focused. Target dir follows the tree-selection rules
       // in `targetParentDir`: selected folder → that folder, selected file
       // → its parent, otherwise the vault root.
       const meta = e.metaKey || e.ctrlKey
       if (meta && !e.shiftKey && !e.altKey && (e.key === "n" || e.key === "N")) {
+        if (hasBlockingDialog()) return
         const s = useStore.getState()
         const target = targetParentDir(s.tree, s.selectedPath, s.rootPath)
         if (target) {
@@ -72,7 +74,6 @@ export function useTreeShortcuts() {
 
       // Another widget (chat list, picker, modal, rename input) already
       // handled this key, or it was pressed outside the tree.
-      if (e.defaultPrevented) return
       if (!isTreeScopedTarget(e.target)) return
       // A confirm / collision prompt is up: its keys are its own, and a second
       // request would replace the one the user is looking at.
@@ -88,7 +89,11 @@ export function useTreeShortcuts() {
         }
       }
 
-      const sel = useStore.getState().selectedPath
+      // Arrow keys move focus independently of the open note. Target the
+      // focused row, matching the context menu's multi-select rules.
+      const row = e.target instanceof Element ? e.target.closest<HTMLElement>('[role="treeitem"]') : null
+      const { selectedPath, selectedPaths } = useStore.getState()
+      const sel = row?.dataset.path ?? selectedPath
       if (!sel) return
       // Avoid clobbering Cmd-/Ctrl- combos for the remaining shortcuts.
       if (e.metaKey || e.ctrlKey || e.altKey) return
@@ -98,8 +103,8 @@ export function useTreeShortcuts() {
         useStore.getState().setRenamingPath(sel)
       } else if (e.key === "Delete" || e.key === "Backspace") {
         e.preventDefault()
-        const selectedPaths = useStore.getState().selectedPaths
-        void confirmAndTrash(selectedPaths.size > 1 ? Array.from(selectedPaths) : [sel])
+        const multi = selectedPaths.size > 1 && selectedPaths.has(sel)
+        void confirmAndTrash(multi ? Array.from(selectedPaths) : [sel])
       }
     }
 

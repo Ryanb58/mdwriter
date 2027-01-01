@@ -17,6 +17,13 @@ export function isMarkdown(p: string): boolean {
   return /\.(md|markdown)$/i.test(p)
 }
 
+/** Rename inputs hide the Markdown suffix. A dot in the title (e.g.
+ * "Release 2.1") isn't a request to turn a note into a non-Markdown file. */
+export function markdownFileName(oldName: string, title: string): string {
+  if (!isMarkdown(oldName) || isMarkdown(title)) return title
+  return title + oldName.slice(oldName.lastIndexOf("."))
+}
+
 // Returns `path` relative to `root`. If `path` does not live under `root`
 // (or equals it without a separator before the rest), returns `path`
 // unchanged so callers can fall back to the absolute path.

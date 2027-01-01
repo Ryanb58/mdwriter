@@ -63,7 +63,7 @@ export function PropertyField({
       editor = <BooleanField value={value as boolean} onChange={edit} />
       break
     case "date":
-      editor = <DateField value={typeof value === "string" ? value : ""} onChange={edit} />
+      editor = <DateField label={`${name} value`} value={typeof value === "string" ? value : ""} onChange={edit} />
       break
     case "list":
       editor = <ListField value={value as unknown[]} onChange={edit} />
@@ -124,6 +124,7 @@ function KeyLabel({
           onChange={(e) => setDraft(e.target.value)}
           onBlur={() => commit(true)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return
             if (e.key === "Enter") { e.preventDefault(); commit(false) }
             if (e.key === "Escape") { e.preventDefault(); setEditing(false) }
           }}

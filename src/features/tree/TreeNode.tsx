@@ -80,6 +80,14 @@ function TreeNodeViewImpl({
   const actions = useTreeActions()
   const dnd = useRowDnd(node)
 
+  // A create, move or rename can expand a folder without a row click.
+  // Its new path may have only a lazy placeholder in the parent listing.
+  useEffect(() => {
+    if (node.kind === "dir" && expanded && !node.loaded && !loading && !loadError) {
+      void loadDirectory(node.path)
+    }
+  }, [node, expanded, loading, loadError])
+
   // Strip .md/.markdown from display and rename-input; extension is re-appended in useTreeActions.rename
   const displayName = !isDir && /\.(md|markdown)$/i.test(node.name)
     ? node.name.replace(/\.(md|markdown)$/i, "")
@@ -220,7 +228,6 @@ function TreeNodeViewImpl({
     if (isDir && !mods.meta && !mods.shift) {
       const opening = !expanded
       useStore.getState().toggleFolderExpanded(node.path, opening)
-      if (opening && !node.loaded) void loadDirectory(node.path)
     }
   }
 
@@ -254,9 +261,11 @@ function TreeNodeViewImpl({
         e.preventDefault()
         if (!expanded) {
           useStore.getState().toggleFolderExpanded(node.path, true)
-          if (!node.loaded) void loadDirectory(node.path)
         } else {
-          focusTreeItem(el, (items, i) => items[i + 1])
+          focusTreeItem(el, (items, i) => {
+            const next = items[i + 1]
+            return Number(next?.getAttribute("aria-level")) === depth + 2 ? next : undefined
+          })
         }
         break
       case "ArrowLeft":
@@ -340,10 +349,13 @@ function TreeNodeViewImpl({
         {renaming ? (
           <input
             autoFocus
+            aria-label={isDir ? "Rename folder" : "Rename file"}
+            onFocus={(e) => e.currentTarget.select()}
             value={draftName}
             onChange={(e) => setDraftName(e.target.value)}
             onBlur={commitRename}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return
               if (e.key === "Enter") {
                 refocusRowAfterRename.current = true
                 commitRename()

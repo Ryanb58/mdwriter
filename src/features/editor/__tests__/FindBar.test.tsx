@@ -78,6 +78,19 @@ describe("FindBar exact editor targets", () => {
     expect(input).toHaveFocus()
   })
 
+  it("starts reverse navigation on the last match using CodeMirror line offsets", () => {
+    useStore.getState().openAnalyzedDocument("/vault/raw.md", "one\r\ntwo\r\ntwo", "disk")
+    render(<FindBar />)
+    const input = openFind()
+    fireEvent.change(input, { target: { value: "two" } })
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true })
+    runDebounce()
+    expect(screen.getByText("2/2")).toBeInTheDocument()
+    expect(useStore.getState().pendingScroll).toMatchObject({ from: 8, to: 11 })
+    fireEvent.keyDown(input, { key: "ArrowUp" })
+    expect(useStore.getState().pendingScroll).toMatchObject({ from: 4, to: 7 })
+  })
+
   it("keeps the Find input focused when pointer navigation is clicked", () => {
     useStore.getState().openAnalyzedDocument(
       "/vault/raw.md",
